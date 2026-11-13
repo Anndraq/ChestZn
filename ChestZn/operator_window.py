@@ -529,6 +529,7 @@ class OperatorWindow(QWidget):
             return
         self._refresh_header_route()
         self._refresh_batch_progress()
+        self._refresh_counter()
 
     # ==========================================================================
     # СИНХРОНИЗАЦИЯ И ВЫБОР ПАРТИИ ПРЯМО В ОКНЕ ОПЕРАТОРА
@@ -881,6 +882,9 @@ class OperatorWindow(QWidget):
             self._record_kpi(is_error=True)
             return
 
+        # Успешно связанный скан учитывается и при последующем сбое печати.
+        self._record_kpi(is_scan=True)
+
         # 3. Печать кода маркировки
         cz_code = res.get("code")
         gtin_val = res.get("gtin", "")
@@ -936,7 +940,8 @@ class OperatorWindow(QWidget):
         self.lbl_last_dm.setText(f"DataMatrix: {short_dm}")
 
         self._add_history_row(item_data)
-        self._record_kpi(is_scan=True, is_print=True)
+        self.store.mark_printed(cz_code, point=res.get("point") or self.store.current_point)
+        self._record_kpi(is_print=True)
         self._refresh_batch_progress()
         self._auto_push_printed_async(cz_code, gtin_val, sn_val)
 
@@ -1070,16 +1075,16 @@ class OperatorWindow(QWidget):
             t.removeRow(t.rowCount() - 1)
 
     def _record_kpi(self, is_scan=False, is_print=False, is_error=False, print_count=1):
-        c = self.store.counter
         if is_scan:
-            c["scans"] = c.get("scans", 0) + 1
+            self.store.increment_counter("scans")
         if is_print:
-            c["prints"] = c.get("prints", 0) + print_count
+            self.store.increment_counter("prints", print_count)
         if is_error:
-            c["errors"] = c.get("errors", 0) + 1
+            self.store.increment_counter("errors")
         self._refresh_counter()
 
     def _refresh_counter(self):
+        self.store.counter.update(self.store._load_counter())
         c = self.store.counter
         self.kpi_prints.setText(str(c.get("prints", 0)))
         self.kpi_scans.setText(str(c.get("scans", 0)))

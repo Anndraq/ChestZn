@@ -559,6 +559,11 @@ def resolve_label_field_values(code: str, cfg: Optional[Dict[str, Any]] = None) 
     for k, v in cfg.items():
         if isinstance(v, (str, int, float)) and k.lower() not in values:
             values[k.lower()] = str(v)
+    from product_catalog import load_fields
+    fields = load_fields(gtin)
+    if fields.get("name_ru"):
+        values["name"] = fields["name_ru"]
+    values.update(fields)
     return values
 
 
@@ -964,9 +969,11 @@ def render_template_section_to_qimage(
 
         sx = max(left_px, min(sx, right_px - box_w))
         sy = max(top_px, min(sy, bottom_px - box_h))
+        if natural_h > box_h:
+            painter.end()
+            raise ValueError(f"Текст поля «{f.get('label') or f.get('name')}» не помещается в рамку даже при 6 pt. Увеличьте рамку в шаблоне.")
         ascent = fm.ascent()
 
-        box_h = max(box_h, fm.height() + 6)
         rect = QRect(sx, sy, box_w, box_h)
         painter.save()
         painter.setClipRect(rect, Qt.IntersectClip)
@@ -1077,11 +1084,14 @@ def _print_sections_via_windows_gdi(
     qprinter.setDocName("Dotmark Label")
     qprinter.setResolution(dpi)
     qprinter.setCopyCount(max(1, int(copies or 1)))
-    qprinter.setFullPage(True)
+    qprinter.setFullPage(False)
 
     page_size = QPageSize(QSizeF(w_mm, h_mm), QPageSize.Millimeter, f"{int(w_mm)}x{int(h_mm)}mm", QPageSize.ExactMatch)
     qprinter.setPageSize(page_size)
-    qprinter.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Millimeter)
+    # Драйвер сообщает аппаратные поля; начало координат — печатная область.
+    layout = qprinter.pageLayout()
+    layout.setUnits(QPageLayout.Millimeter)
+    qprinter.setPageMargins(layout.minimumMargins(), QPageLayout.Millimeter)
 
     if not qprinter.isValid():
         return {
@@ -1107,22 +1117,25 @@ def _print_sections_via_windows_gdi(
                     qprinter.setPageSize(
                         QPageSize(QSizeF(sec_w, sec_h), QPageSize.Millimeter, f"{int(sec_w)}x{int(sec_h)}mm", QPageSize.ExactMatch)
                     )
-                qprinter.newPage()
+                layout = qprinter.pageLayout()
+                layout.setUnits(QPageLayout.Millimeter)
+                qprinter.setPageMargins(layout.minimumMargins(), QPageLayout.Millimeter)
+                if not qprinter.newPage():
+                    return {"ok": False, "info": "Не удалось создать страницу печати", "error_code": "SPOOLER_ERROR"}
 
             img = render_template_section_to_qimage(code, sec, field_values)
             painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
             target_rect = painter.viewport()
             sec_w_mm = float(sec.get("w") or w_mm)
             sec_h_mm = float(sec.get("h") or h_mm)
-            actual_dpi = max(72, int(qprinter.resolution() or dpi))
-            phys_w = sec_w_mm / 25.4 * actual_dpi
-            phys_h = sec_h_mm / 25.4 * actual_dpi
-            # Если принтер оставил большой лист (например А4 у лазерного принтера), печатаем этикетку 1-в-1 в её реальных миллиметрах
-            if target_rect.width() > phys_w * 1.4 or target_rect.height() > phys_h * 1.4:
-                margin_px = 5.0 / 25.4 * actual_dpi
-                draw_rect = QRectF(margin_px, margin_px, phys_w, phys_h)
-            else:
-                draw_rect = QRectF(target_rect)
+            # Масштаб в миллиметрах определяется драйвером, DPI шаблона влияет
+            # только на разрешение исходного изображения. Уменьшение — равномерное.
+            phys_w = sec_w_mm / 25.4 * qprinter.logicalDpiX()
+            phys_h = sec_h_mm / 25.4 * qprinter.logicalDpiY()
+            scale = min(1.0, target_rect.width() / phys_w, target_rect.height() / phys_h)
+            if scale <= 0:
+                return {"ok": False, "info": "У принтера нет доступной области печати", "error_code": "PAGE_SIZE_ERROR"}
+            draw_rect = QRectF(0, 0, phys_w * scale, phys_h * scale)
             painter.drawImage(draw_rect, img, QRectF(img.rect()))
     finally:
         painter.end()
@@ -1250,7 +1263,8 @@ def print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs)
             if res_gdi.get("ok"):
                 res_gdi["template_name"] = tpl_spec.get("template_name")
                 return res_gdi
-            log.warning("Fallback после QPrinter GDI на RAW-печать (%s): %s", pr_name, res_gdi.get("info"))
+            # Обычный Windows-принтер не понимает команды термопринтера.
+            return res_gdi
 
         # 4. Для термопринтеров в режимах ZPL / TSPL / EZPL формируем команды принтера:
         #    для ZPL и TSPL по умолчанию используем WYSIWYG-битмап 1-в-1 (гарантирует кириллицу и точные отступы)

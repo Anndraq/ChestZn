@@ -1003,7 +1003,11 @@ class LabelPreviewWidget(QWidget):
         elif fname_l == "shk" and self._current_shk:
             sample_val = self._current_shk
         else:
-            sample_val = SAMPLE_FIELD_VALUES.get(fname_l, "")
+            if self._current_gtin:
+                from product_catalog import load_fields
+                sample_val = load_fields(self._current_gtin).get(fname_l, "")
+            else:
+                sample_val = SAMPLE_FIELD_VALUES.get(fname_l, "")
 
         if flabel and sample_val and fname_l not in ("name", "name_ru"):
             text_str = f"{flabel}: {sample_val}"

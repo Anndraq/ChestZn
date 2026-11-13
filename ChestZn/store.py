@@ -135,6 +135,37 @@ class Store:
                 return p
         return None
 
+    def delete_point(self, point_id: str) -> dict:
+        """Удалить точку и скрыть её оборудование, сохранив историю и коды."""
+        if point_id == self.current_point:
+            return {"ok": False, "info": "Нельзя удалить текущую рабочую точку"}
+        try:
+            with db.get_conn() as conn:
+                point = conn.execute(
+                    "SELECT name FROM points WHERE id = ?", (point_id,)
+                ).fetchone()
+                if point is None:
+                    return {"ok": False, "info": "Точка не найдена"}
+                if conn.execute("SELECT COUNT(*) FROM points").fetchone()[0] <= 1:
+                    return {"ok": False, "info": "Нельзя удалить последнюю точку"}
+                for table in ("scanners", "printers"):
+                    conn.execute(
+                        f"UPDATE {table} SET deleted = 1, "
+                        "updated_at = datetime('now','localtime') "
+                        "WHERE computer_id IN (SELECT id FROM computers WHERE point_id = ?)",
+                        (point_id,),
+                    )
+                conn.execute(
+                    "UPDATE computers SET deleted = 1, sync_enabled = 0, "
+                    "updated_at = datetime('now','localtime') WHERE point_id = ?",
+                    (point_id,),
+                )
+                conn.execute("DELETE FROM points WHERE id = ?", (point_id,))
+            self.points = self._load_points()
+            return {"ok": True, "info": f"Точка «{point['name']}» удалена"}
+        except Exception as e:
+            return {"ok": False, "info": str(e)}
+
     def update_point(self, point_id: str, **kwargs) -> dict:
         """Обновить точку. Принимает name, address, ip, printer,
         operator, online, template, computers."""
@@ -586,6 +617,19 @@ class Store:
                 "code": row["code"], "sn": row["sn"],
                 "used": True, "point": point,
             }
+
+    def dashboard_point_stats(self) -> dict:
+        """Остатки и использованные коды по точкам, независимо от сброса смены."""
+        with db.get_conn() as conn:
+            rows = conn.execute(
+                "SELECT COALESCE(NULLIF(assigned_point, ''), NULLIF(used_point, ''), point) AS point_id, "
+                "COUNT(*) AS total, "
+                "SUM(CASE WHEN used=0 THEN 1 ELSE 0 END) AS free, "
+                "SUM(CASE WHEN used=1 THEN 1 ELSE 0 END) AS scanned, "
+                "SUM(CASE WHEN printed=1 THEN 1 ELSE 0 END) AS printed "
+                "FROM pool_codes GROUP BY 1"
+            ).fetchall()
+        return {r["point_id"]: dict(r) for r in rows}
 
     def mark_printed(self, code: str, point: str = None):
         if point is None:

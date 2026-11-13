@@ -147,6 +147,9 @@ def inbox_path(folder: Path, point_id: str) -> Path:
 
 def _write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(data, dict) and isinstance(data.get("codes"), list):
+        from product_catalog import enrich_codes
+        enrich_codes(data["codes"])
     tmp = path.with_suffix(".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
@@ -525,6 +528,10 @@ def save_codes_and_shk_links_to_db(
                         pass
 
         # 2. Сохраняем коды DataMatrix и автоматически создаём связку ШК <-> GTIN ЧЗ
+        from product_catalog import save_fields
+        for item in codes:
+            if isinstance(item.get("label_fields"), dict):
+                save_fields(conn, item.get("gtin"), item["label_fields"])
         seen_pairs = set()
         for idx, c in enumerate(codes):
             raw_code = str(c.get("code") or c.get("mark_code") or "").strip()

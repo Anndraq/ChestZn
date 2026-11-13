@@ -99,6 +99,10 @@ class AdminWindow(QWidget):
         self._tpl_preview_timer.setSingleShot(True)
         self._tpl_preview_timer.setInterval(30)
         self._tpl_preview_timer.timeout.connect(self._tpl_refresh_preview_now)
+        self._dashboard_metrics_timer = QTimer(self)
+        self._dashboard_metrics_timer.setInterval(3000)
+        self._dashboard_metrics_timer.timeout.connect(self._refresh_dashboard_metrics)
+        self._dashboard_metrics_timer.start()
 
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -446,7 +450,7 @@ class AdminWindow(QWidget):
 
         self.dash_points_table = table([
             "Точка", "Наименование", "Сканер (Пост)", "Привязанный принтер",
-            "Всего кодов ЧЗ", "Свободно ЧЗ", "Напечатано ЧЗ"
+            "Всего кодов ЧЗ", "Свободно ЧЗ", "Напечатано ЧЗ", "Использовано ЧЗ"
         ])
         pv.addWidget(self.dash_points_table, stretch=1)
         v.addWidget(pts_card, stretch=1)
@@ -736,9 +740,27 @@ class AdminWindow(QWidget):
 
         return rows_out
 
+    def _refresh_dashboard_metrics(self):
+        if not self.isVisible() or self.stack.currentIndex() != 0:
+            return
+        self.store.counter.update(self.store._load_counter())
+        for key in ("scans", "prints", "errors"):
+            self.kpi_labels[key].setText(str(self.store.counter.get(key, 0)))
+        stats = self.store.dashboard_point_stats()
+        for row in range(self.dash_points_table.rowCount()):
+            # Итоги точки показываются только на первой строке её оборудования.
+            total_item = self.dash_points_table.item(row, 4)
+            if total_item is None or not total_item.text():
+                continue
+            point_id = self.dash_points_table.item(row, 0).text()
+            st = stats.get(point_id, {})
+            for column, key in ((4, "total"), (5, "free"), (6, "printed"), (7, "scanned")):
+                self.dash_points_table.item(row, column).setText(str(st.get(key, 0)))
+
     def _refresh_dashboard(self):
         self._clean_legacy_demo_points_in_db()
 
+        self.store.counter.update(self.store._load_counter())
         c = self.store.counter
         self.kpi_labels["scans"].setText(str(c.get("scans", 0)))
         self.kpi_labels["prints"].setText(str(c.get("prints", 0)))
@@ -787,22 +809,9 @@ class AdminWindow(QWidget):
             t.setRowCount(0)
 
             if not live_rows:
-                return
+                live_rows = [("", "", False)]
 
-            import db
-            stats_by_pt = {}
-            try:
-                with db.get_conn() as conn:
-                    rows = conn.execute(
-                        "SELECT assigned_point, COUNT(*) AS total, "
-                        "SUM(CASE WHEN used=0 THEN 1 ELSE 0 END) AS free, "
-                        "SUM(CASE WHEN printed=1 THEN 1 ELSE 0 END) AS printed "
-                        "FROM pool_codes GROUP BY assigned_point"
-                    ).fetchall()
-                    for r in rows:
-                        stats_by_pt[r["assigned_point"]] = dict(r)
-            except Exception:
-                pass
+            stats_by_pt = self.store.dashboard_point_stats()
 
             cur_pt_id = self.store.current_point or "Т-01"
             cur_pt_obj = self.store.get_point(cur_pt_id) or {}
@@ -830,6 +839,7 @@ class AdminWindow(QWidget):
                 t.setItem(r, 4, cell(st.get("total", 0) if idx_row == 0 else "", mono=True))
                 t.setItem(r, 5, cell(st.get("free", 0) if idx_row == 0 else "", "#22c55e", mono=True))
                 t.setItem(r, 6, cell(st.get("printed", 0) if idx_row == 0 else "", "#38bdf8", mono=True))
+                t.setItem(r, 7, cell(st.get("scanned", 0) if idx_row == 0 else "", "#38bdf8", mono=True))
 
     # ==================================================================
     # QUEUE
@@ -1287,6 +1297,10 @@ class AdminWindow(QWidget):
         btn_add_point = QPushButton("➕ Добавить точку")
         btn_add_point.clicked.connect(self._devices_add_point)
         actions.addWidget(btn_add_point)
+
+        btn_delete_point = QPushButton("🗑 Удалить точку")
+        btn_delete_point.clicked.connect(self._devices_delete_point)
+        actions.addWidget(btn_delete_point)
 
         btn_add_pc = QPushButton("➕ Добавить ПК")
         btn_add_pc.setProperty("primary", True)
@@ -1822,6 +1836,33 @@ class AdminWindow(QWidget):
         if not data:
             return (None, None)
         return data
+
+    def _devices_delete_point(self):
+        kind, point_id = self._devices_get_selected()
+        if kind != "point":
+            self.toast.show_message("Выберите точку в дереве", "warn")
+            return
+        point = self.store.get_point(point_id)
+        if not point:
+            return
+        if point_id == self.store.current_point or len(self.store.points) <= 1:
+            self.toast.show_message("Нельзя удалить текущую или последнюю точку", "warn")
+            return
+        answer = QMessageBox.question(
+            self, "Удаление точки",
+            f"Удалить точку «{point_id} — {point['name']}»?\n\n"
+            "Все привязанные ПК, принтеры и сканеры будут удалены из списка.\n"
+            "История операций и коды сохранятся.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        result = self.store.delete_point(point_id)
+        self.toast.show_message(result["info"], "ok" if result["ok"] else "err")
+        if result["ok"]:
+            self._refresh_devices()
+            if hasattr(self, "points_tree"):
+                self._refresh_points()
 
     def _devices_add_point(self):
         """Добавление новой рабочей точки (склада / поста) в разделе «Точки и ПК»."""
@@ -3761,6 +3802,9 @@ class AdminWindow(QWidget):
         btn_import_xlsx.setProperty("primary", True)
         btn_import_xlsx.clicked.connect(self._import_codes_xlsx)
         toolbar2.addWidget(btn_import_xlsx)
+        btn_catalog = QPushButton("Данные товаров (Excel)")
+        btn_catalog.clicked.connect(self._import_product_catalog)
+        toolbar2.addWidget(btn_catalog)
 
         btn_import = QPushButton("⬆ Импорт CSV")
         btn_import.clicked.connect(self._import_pool)
@@ -4236,6 +4280,11 @@ class AdminWindow(QWidget):
             self.toast.show_message(result["info"], "ok")
         elif result["info"] != "Отменено":
             self.toast.show_message(f"Ошибка: {result['info']}", "err")
+
+    def _import_product_catalog(self):
+        from product_catalog import import_dialog
+        import_dialog(self)
+        sync_mod.ensure_packages_from_local_pool(self.store)
 
     def _import_codes_xlsx(self):
         from import_codes_window import ImportCodesWindow
