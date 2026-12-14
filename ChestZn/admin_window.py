@@ -30,7 +30,8 @@ from printer import (list_printers, detect_language, load_config,
                      get_printer_for_point, set_printer_for_point)
 from logger import log_file_path, log_dir_path, get_logger
 log = get_logger("admin")
-from backup import (create_backup, list_backups, restore_backup,
+from backup import (
+    purge_old_db_records,create_backup, list_backups, restore_backup,
                     BACKUP_DIR, MAX_BACKUPS, AUTO_BACKUP_INTERVAL_DAYS,
                     BACKUP_RETENTION_DAYS, cleanup_old_backups,
                     auto_backup_if_needed)
@@ -3857,6 +3858,11 @@ class AdminWindow(QWidget):
         btn_reassign.clicked.connect(self._pool_reassign_point_for_gtin)
         toolbar2.addWidget(btn_reassign)
 
+        btn_distribute = QPushButton("🚚 Распределить по точкам")
+        btn_distribute.setToolTip("Разделить свободные коды партии/фуры между несколькими точками и ПК")
+        btn_distribute.clicked.connect(self._pool_distribute_across_points)
+        toolbar2.addWidget(btn_distribute)
+
         btn_del_free = QPushButton("🗑 Удалить свободные коды GTIN")
         btn_del_free.clicked.connect(self._pool_delete_free_for_gtin)
         toolbar2.addWidget(btn_del_free)
@@ -4211,6 +4217,146 @@ class AdminWindow(QWidget):
         btn_print_sel.clicked.connect(_print_selected_code)
         lay.addWidget(codes_tbl, stretch=1)
         _load_codes()
+        dlg.exec()
+
+
+    def _pool_distribute_across_points(self):
+        """Распределяет свободные коды выбранного GTIN или всей текущей точки между несколькими точками/ПК."""
+        from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QCheckBox, QSpinBox, QRadioButton, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QMessageBox
+        row = self.pool_table.currentRow()
+        selected_gtin = self.pool_table.item(row, 0).text().strip() if (row >= 0 and self.pool_table.item(row, 0)) else ""
+        src_point = self.pool_point_combo.currentData() or (self.store.current_point or "T-01")
+        points = list(self.store.points or [])
+        if len(points) < 2:
+            QMessageBox.information(self, "Мало точек", "Для распределения добавьте хотя бы 2 точки во вкладке «Точки и ПК».")
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Распределение партии (фуры) по точкам и ПК")
+        dlg.setMinimumWidth(620)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        hdr = QLabel(f"Источник кодов: точка {src_point}" + (f" · выбранный GTIN {selected_gtin}" if selected_gtin else ""))
+        hdr.setStyleSheet("font-size:15px; font-weight:700;")
+        lay.addWidget(hdr)
+
+        rb_all = QRadioButton(f"Все свободные коды точки {src_point}")
+        rb_gtin = QRadioButton(f"Только выбранный GTIN ({selected_gtin or 'не выбран'})")
+        if selected_gtin:
+            rb_gtin.setChecked(True)
+        else:
+            rb_all.setChecked(True)
+            rb_gtin.setEnabled(False)
+        lay.addWidget(rb_gtin)
+        lay.addWidget(rb_all)
+
+        lbl_avail = QLabel("")
+        lbl_avail.setStyleSheet("color:#3b82f6; font-weight:600;")
+        lay.addWidget(lbl_avail)
+
+        tbl = QTableWidget(len(points), 3)
+        tbl.setHorizontalHeaderLabels(["Участвует", "Точка / Пост", "Количество кодов (шт.)"])
+        tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        tbl.verticalHeader().setVisible(False)
+        tbl.verticalHeader().setDefaultSectionSize(36)
+        tbl.setMaximumHeight(240)
+        lay.addWidget(tbl)
+
+        row_widgets = []
+        for idx_p, pt in enumerate(points):
+            chk = QCheckBox()
+            chk.setChecked(True)
+            spn = QSpinBox()
+            spn.setRange(0, 10000000)
+            tbl.setCellWidget(idx_p, 0, chk)
+            tbl.setItem(idx_p, 1, QTableWidgetItem(f"{pt['id']} — {pt['name']}"))
+            tbl.setCellWidget(idx_p, 2, spn)
+            row_widgets.append((pt["id"], chk, spn))
+
+        def _get_free_ids() -> list:
+            import db
+            with db.get_conn() as conn:
+                if rb_gtin.isChecked() and selected_gtin:
+                    rs = conn.execute(
+                        "SELECT id FROM pool_codes WHERE assigned_point = ? AND gtin = ? AND used = 0 ORDER BY id ASC",
+                        (src_point, selected_gtin),
+                    ).fetchall()
+                else:
+                    rs = conn.execute(
+                        "SELECT id FROM pool_codes WHERE assigned_point = ? AND used = 0 ORDER BY gtin ASC, id ASC",
+                        (src_point,),
+                    ).fetchall()
+                return [r[0] if isinstance(r, (list, tuple)) else r["id"] for r in rs]
+
+        def _split_evenly():
+            ids = _get_free_ids()
+            total = len(ids)
+            lbl_avail.setText(f"Доступно свободных кодов для распределения: {total} шт.")
+            active = [(pid, spn) for pid, chk, spn in row_widgets if chk.isChecked()]
+            for _, _, spn in row_widgets:
+                spn.setValue(0)
+            if not active or total == 0:
+                return
+            base, rem = divmod(total, len(active))
+            for i_a, (_, spn) in enumerate(active):
+                spn.setValue(base + (1 if i_a < rem else 0))
+
+        rb_all.toggled.connect(lambda _c: _split_evenly())
+        rb_gtin.toggled.connect(lambda _c: _split_evenly())
+        _split_evenly()
+
+        b_row = QHBoxLayout()
+        b_even = QPushButton("⚖️ Поделить поровну")
+        b_even.clicked.connect(_split_evenly)
+        b_cancel = QPushButton("Отмена")
+        b_cancel.clicked.connect(dlg.reject)
+        b_apply = QPushButton("✅ Распределить")
+        b_apply.setProperty("primary", True)
+        b_row.addWidget(b_even)
+        b_row.addStretch(1)
+        b_row.addWidget(b_cancel)
+        b_row.addWidget(b_apply)
+        lay.addLayout(b_row)
+
+        def _apply():
+            ids = _get_free_ids()
+            total = len(ids)
+            if total == 0:
+                QMessageBox.warning(dlg, "Нет кодов", "Нет свободных кодов для распределения.")
+                return
+            plan = [(pid, spn.value()) for pid, chk, spn in row_widgets if chk.isChecked() and spn.value() > 0]
+            if not plan:
+                QMessageBox.warning(dlg, "Внимание", "Выберите хотя бы одну точку и укажите количество > 0.")
+                return
+            import db
+            offset = 0
+            moved_summary = []
+            with db.get_conn() as conn:
+                for pid, qty in plan:
+                    chunk = ids[offset:offset + qty]
+                    offset += qty
+                    if not chunk:
+                        break
+                    for i_c in range(0, len(chunk), 500):
+                        sub_ids = chunk[i_c:i_c + 500]
+                        ph = ",".join("?" for _ in sub_ids)
+                        conn.execute(f"UPDATE pool_codes SET assigned_point = ? WHERE id IN ({ph})", (pid, *sub_ids))
+                    moved_summary.append(f"{pid}: {len(chunk)} шт.")
+                conn.commit()
+            try:
+                sync_mod.ensure_packages_from_local_pool(self.store)
+            except Exception:
+                pass
+            self._refresh_pool()
+            self._refresh_dashboard()
+            self.toast.show_message("Распределено: " + ", ".join(moved_summary), "ok")
+            dlg.accept()
+
+        b_apply.clicked.connect(_apply)
         dlg.exec()
 
     def _pool_reassign_point_for_gtin(self):

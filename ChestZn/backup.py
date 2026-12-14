@@ -213,6 +213,59 @@ def last_backup_time() -> Optional[datetime]:
     return files[0]["mtime"]
 
 
+
+def purge_old_db_records(retention_days: int = BACKUP_RETENTION_DAYS) -> Dict[str, Any]:
+    """
+    Удаляет из БД архивные записи старше retention_days (по умолчанию 180 дней):
+    - scanner_stats старше cutoff_date
+    - использованные/напечатанные коды pool_codes (used=1 AND printed=1) старше cutoff_ts
+      (свободные коды used=0 никогда не удаляются)
+    """
+    cutoff_dt = datetime.now() - timedelta(days=int(retention_days or BACKUP_RETENTION_DAYS))
+    cutoff_date = cutoff_dt.strftime("%Y-%m-%d")
+    cutoff_ts = cutoff_dt.strftime("%Y-%m-%d %H:%M:%S")
+    deleted_stats = 0
+    deleted_codes = 0
+    try:
+        if hasattr(db, "get_conn"):
+            with db.get_conn() as conn:
+                has_st = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='scanner_stats'"
+                ).fetchone()
+                if has_st is not None:
+                    cur1 = conn.execute("DELETE FROM scanner_stats WHERE date_str < ?", (cutoff_date,))
+                    deleted_stats = int(cur1.rowcount or 0)
+                has_pool = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='pool_codes'"
+                ).fetchone()
+                if has_pool is not None:
+                    cols = {
+                        (r[1] if isinstance(r, (list, tuple)) else r["name"])
+                        for r in conn.execute("PRAGMA table_info(pool_codes)").fetchall()
+                    }
+                    if "created_at" in cols:
+                        cur2 = conn.execute(
+                            "DELETE FROM pool_codes WHERE used = 1 AND printed = 1 AND created_at != '' AND created_at < ?",
+                            (cutoff_ts,),
+                        )
+                        deleted_codes = int(cur2.rowcount or 0)
+                conn.commit()
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:
+                    pass
+    except Exception as e:
+        log.warning("Ошибка очистки старых записей БД (>%s дн.): %s", retention_days, e)
+        return {"ok": False, "deleted_stats": 0, "deleted_codes": 0, "info": str(e)}
+
+    return {
+        "ok": True,
+        "deleted_stats": deleted_stats,
+        "deleted_codes": deleted_codes,
+        "info": f"Очищено старше {retention_days} дн.: статистика сканеров {deleted_stats}, архивных кодов {deleted_codes}",
+    }
+
+
 def auto_backup_if_needed(
     interval_days: int = AUTO_BACKUP_INTERVAL_DAYS,
     retention_days: int = BACKUP_RETENTION_DAYS,
@@ -225,6 +278,7 @@ def auto_backup_if_needed(
     """
     try:
         cleanup_old_backups(max_age_days=retention_days)
+        purge_old_db_records(retention_days=retention_days)
     except Exception as e:
         log.warning("Ошибка плановой очистки старых бэкапов: %s", e)
 
