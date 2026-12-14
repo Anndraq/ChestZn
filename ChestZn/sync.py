@@ -907,6 +907,7 @@ def publish_pc_heartbeat(store=None) -> Optional[Path]:
         printers_online = 0
         scanners_online = 0
         printer_names: List[str] = []
+        scanner_names: List[str] = []
         try:
             from device_discovery import detect_local_printers, detect_local_scanners
             pr_list = detect_local_printers(connected_only=True, force_refresh=False) or []
@@ -914,6 +915,11 @@ def publish_pc_heartbeat(store=None) -> Optional[Path]:
             printers_online = len(pr_list)
             scanners_online = len(sc_list)
             printer_names = [str(p.get("name") or "") for p in pr_list if p.get("name")]
+            scanner_names = [
+                f"{s.get('name')} ({s.get('connect_type', 'USB')})"
+                if s.get("connect_type") else str(s.get("name"))
+                for s in sc_list if s.get("name")
+            ]
         except Exception:
             pass
 
@@ -928,6 +934,7 @@ def publish_pc_heartbeat(store=None) -> Optional[Path]:
             "printers_online": printers_online,
             "scanners_online": scanners_online,
             "printer_names": printer_names,
+            "scanner_names": scanner_names,
             "ts": time.time(),
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
@@ -1214,6 +1221,7 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                             "printers_online": int(data.get("printers_online") or 0),
                             "scanners_online": int(data.get("scanners_online") or 0),
                             "printer_names": list(data.get("printer_names") or []),
+                            "scanner_names": list(data.get("scanner_names") or []),
                             "ts": time.time(),
                             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         }

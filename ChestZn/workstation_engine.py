@@ -1250,6 +1250,224 @@ def install_barcode_resolver_hooks():
     logger.info("Глобальный резолвер ШК -> ЧЗ (parse_foreign_barcode) установлен в %d модулях", len(target_modules))
 
 
+
+
+# ---------------------------------------------------------------------------
+# 4.1. ОПЕРАТОРЫ СМЕНЫ (ФИО + PIN + ШТРИХКОД-БЭЙДЖ OP-XXXX)
+# ---------------------------------------------------------------------------
+def _hash_pin(pin: str) -> str:
+    import hashlib
+    return hashlib.sha256(("dotmark_pin:" + str(pin or "").strip()).encode("utf-8")).hexdigest()
+
+
+def ensure_operators_table() -> None:
+    try:
+        import db
+        with db.get_conn() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS operators (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    full_name TEXT NOT NULL,
+                    pin_hash TEXT NOT NULL,
+                    badge_code TEXT UNIQUE,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+    except Exception as e:
+        logger.debug("ensure_operators_table: %s", e)
+
+
+def list_operators(active_only: bool = True) -> List[Dict[str, Any]]:
+    ensure_operators_table()
+    try:
+        import db
+        with db.get_conn() as conn:
+            q = "SELECT id, full_name, badge_code, active, created_at FROM operators"
+            if active_only:
+                q += " WHERE active = 1"
+            q += " ORDER BY full_name ASC"
+            return [dict(r) for r in conn.execute(q).fetchall()]
+    except Exception:
+        return []
+
+
+def add_operator(full_name: str, pin: str) -> Dict[str, Any]:
+    ensure_operators_table()
+    name = str(full_name or "").strip()
+    pin_s = str(pin or "").strip()
+    if not name:
+        return {"ok": False, "info": "Укажите ФИО оператора."}
+    if len(pin_s) < 4:
+        return {"ok": False, "info": "PIN-код должен содержать минимум 4 символа."}
+    try:
+        import db
+        from datetime import datetime
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with db.get_conn() as conn:
+            cur = conn.execute(
+                "INSERT INTO operators (full_name, pin_hash, active, created_at) VALUES (?, ?, 1, ?)",
+                (name, _hash_pin(pin_s), now),
+            )
+            op_id = cur.lastrowid
+            badge = f"OP-{int(op_id):04d}"
+            conn.execute("UPDATE operators SET badge_code = ? WHERE id = ?", (badge, op_id))
+            conn.commit()
+        return {"ok": True, "id": op_id, "full_name": name, "badge_code": badge}
+    except Exception as e:
+        return {"ok": False, "info": str(e)}
+
+
+def verify_operator_pin(operator_id: int, pin: str) -> Dict[str, Any]:
+    ensure_operators_table()
+    try:
+        import db
+        with db.get_conn() as conn:
+            row = conn.execute(
+                "SELECT id, full_name, pin_hash, badge_code, active FROM operators WHERE id = ?",
+                (int(operator_id),),
+            ).fetchone()
+        if not row or not row["active"]:
+            return {"ok": False, "info": "Оператор не найден или отключён."}
+        if row["pin_hash"] != _hash_pin(pin):
+            return {"ok": False, "info": "Неверный PIN-код."}
+        return {"ok": True, "id": row["id"], "full_name": row["full_name"], "badge_code": row["badge_code"]}
+    except Exception as e:
+        return {"ok": False, "info": str(e)}
+
+
+def find_operator_by_badge(badge_code: str) -> Optional[Dict[str, Any]]:
+    code = str(badge_code or "").strip().upper()
+    if not code.startswith("OP-"):
+        return None
+    ensure_operators_table()
+    try:
+        import db
+        with db.get_conn() as conn:
+            row = conn.execute(
+                "SELECT id, full_name, badge_code FROM operators WHERE UPPER(badge_code) = ? AND active = 1",
+                (code,),
+            ).fetchone()
+        return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def reset_operator_pin(operator_id: int, new_pin: str) -> Dict[str, Any]:
+    pin_s = str(new_pin or "").strip()
+    if len(pin_s) < 4:
+        return {"ok": False, "info": "Новый PIN должен быть не короче 4 символов."}
+    ensure_operators_table()
+    try:
+        import db
+        with db.get_conn() as conn:
+            conn.execute("UPDATE operators SET pin_hash = ? WHERE id = ?", (_hash_pin(pin_s), int(operator_id)))
+            conn.commit()
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "info": str(e)}
+
+
+def delete_operator(operator_id: int) -> Dict[str, Any]:
+    ensure_operators_table()
+    try:
+        import db
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM operators WHERE id = ?", (int(operator_id),))
+            conn.commit()
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "info": str(e)}
+
+
+def get_last_active_scanner_label(mode: str = "auto") -> str:
+    """Возвращает человекочитаемое имя активного сканера/поста для отчётности."""
+    if str(mode or "").lower() == "manual":
+        return "Ручной ввод"
+    key = str(_LAST_ACTIVE_SCANNER_KEY or "").strip()
+    if key:
+        try:
+            p = _resolve_config_path("devices_config.json")
+            if p.exists():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                for item in (data.get("pairs") or []):
+                    sp = str(item.get("scanner_port") or "").strip()
+                    if sp and sp.lower() == key.lower():
+                        nm = str(item.get("name") or "").strip()
+                        return f"{nm} ({sp})" if nm and sp not in nm else (nm or sp)
+        except Exception:
+            pass
+        return key
+    try:
+        from device_discovery import detect_local_scanners
+        scs = detect_local_scanners(connected_only=True, force_refresh=False) or []
+        if scs:
+            nm = str(scs[0].get("name") or "USB-HID").strip()
+            dev = str(scs[0].get("device") or "").strip()
+            return f"{nm} ({dev})" if dev and dev not in nm and len(dev) < 16 else nm
+    except Exception:
+        pass
+    return "USB-HID (Основной)"
+
+
+def record_scanner_stat(
+    scanner_name: str,
+    printer_name: str = "",
+    point_id: str = "T-01",
+    gtin: str = "",
+    sn: str = "",
+    status: str = "ok",
+    operator_name: str = "",
+) -> None:
+    """Сохраняет факт сканирования/печати в таблицу scanner_stats для отчёта по сканерам."""
+    try:
+        import db
+        from datetime import datetime
+        now = datetime.now()
+        with db.get_conn() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS scanner_stats (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    date_str TEXT NOT NULL,
+                    point_id TEXT NOT NULL,
+                    scanner_name TEXT NOT NULL,
+                    printer_name TEXT DEFAULT '',
+                    gtin TEXT DEFAULT '',
+                    sn TEXT DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    operator_name TEXT DEFAULT ''
+                )
+                """
+            )
+            try:
+                conn.execute("ALTER TABLE scanner_stats ADD COLUMN operator_name TEXT DEFAULT ''")
+            except Exception:
+                pass
+            conn.execute(
+                "INSERT INTO scanner_stats (ts, date_str, point_id, scanner_name, printer_name, gtin, sn, status, operator_name) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    now.strftime("%Y-%m-%d %H:%M:%S"),
+                    now.strftime("%Y-%m-%d"),
+                    str(point_id or "T-01"),
+                    str(scanner_name or "USB-HID (Основной)"),
+                    str(printer_name or ""),
+                    str(gtin or ""),
+                    str(sn or ""),
+                    str(status or "ok"),
+                    str(operator_name or ""),
+                ),
+            )
+            conn.commit()
+    except Exception as e:
+        logger.debug("record_scanner_stat: %s", e)
+
+
 def install_global_print_router(config_path: str = "devices_config.json"):
     """
     Устанавливает перехватчик на функции print_code, get_printer_for_point и parse_foreign_barcode
@@ -1408,7 +1626,9 @@ class DevicePairConfig:
         label_w: float = 58.0,
         label_h: float = 40.0,
         dpi: int = 203,
-        enabled: bool = True
+        enabled: bool = True,
+        operator_name: str = "",
+        operator_id: int = 0
     ):
         self.pair_id = pair_id
         self.name = name
@@ -1422,6 +1642,8 @@ class DevicePairConfig:
         self.label_h = label_h
         self.dpi = dpi
         self.enabled = enabled
+        self.operator_name = str(operator_name or "").strip()
+        self.operator_id = int(operator_id or 0)
 
         self.scans_count = 0
         self.prints_count = 0
@@ -1847,7 +2069,9 @@ class WorkstationEngine(QObject):
                             label_w=float(item.get("label_w", 58.0)),
                             label_h=float(item.get("label_h", 40.0)),
                             dpi=int(item.get("dpi", 203)),
-                            enabled=bool(item.get("enabled", True))
+                            enabled=bool(item.get("enabled", True)),
+                            operator_name=str(item.get("operator_name") or (data.get("bindings_operators") or {}).get(item.get("scanner_port", ""), {}).get("operator_name", "")),
+                            operator_id=int(item.get("operator_id") or (data.get("bindings_operators") or {}).get(item.get("scanner_port", ""), {}).get("operator_id", 0) or 0),
                         )
                         self.register_pair(cfg)
             except Exception as e:
@@ -1929,12 +2153,33 @@ class WorkstationEngine(QObject):
             return
 
         _LAST_ACTIVE_SCANNER_KEY = pair.scanner_port
+        # Проверка: не отсканирован ли персональный бэйдж оператора (OP-XXXX)
+        op_badge = find_operator_by_badge(scanned_barcode)
+        if op_badge is not None:
+            pair.operator_name = op_badge["full_name"]
+            pair.operator_id = int(op_badge["id"])
+            pair.last_status = f"👤 Вошёл оператор: {pair.operator_name}"
+            pair.last_active_time = time.time()
+            try:
+                cfg_p = _resolve_config_path("devices_config.json")
+                cfg_d = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.exists() else {}
+                b_ops = dict(cfg_d.get("bindings_operators") or {})
+                b_ops[pair.scanner_port] = {"operator_id": pair.operator_id, "operator_name": pair.operator_name}
+                cfg_d["bindings_operators"] = b_ops
+                cfg_p.write_text(json.dumps(cfg_d, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+            self._notify_pair_update(pair_id)
+            _notify_operator_ui(f"Пост {pair.name}: вошёл {pair.operator_name}", "ok", show_dialog=False)
+            return
+
         pair.scans_count += 1
         pair.last_barcode = scanned_barcode
         pair.last_active_time = time.time()
 
         op_win = _find_operator_window()
-        if op_win is not None and hasattr(op_win, "scan_input") and hasattr(op_win, "do_scan"):
+        # Если 1 пара — работаем через привычное окно оператора; если 2+ поста — параллельная печать по постам без конфликта фокуса!
+        if op_win is not None and len(self.pairs) <= 1 and hasattr(op_win, "scan_input") and hasattr(op_win, "do_scan"):
             _trigger_operator_scan(scanned_barcode, scanner_key=pair.scanner_port)
             self._notify_pair_update(pair_id)
             return
@@ -1976,6 +2221,13 @@ class WorkstationEngine(QObject):
         pair.last_status = f"Печать ЧЗ (GTIN {cz_res.get('gtin')}) на {pair.printer_name}..."
         self._notify_pair_update(pair_id)
 
+        if self.store is not None:
+            try:
+                t_code = self.store.get_setting("active_batch_template_code") or ""
+                if t_code:
+                    cz_res["template_code"] = str(t_code)
+            except Exception:
+                pass
         task = _AsyncPrintTask(
             pair_cfg=pair,
             datamatrix_code=dm_code,
@@ -2026,6 +2278,15 @@ class WorkstationEngine(QObject):
                         gtin=gtin,
                         sn=sn,
                         result=f"успех ({pair.printer_name})"
+                    )
+                    record_scanner_stat(
+                        scanner_name=f"{pair.name} ({pair.scanner_port})" if pair.scanner_port else pair.name,
+                        printer_name=pair.printer_name,
+                        point_id=point,
+                        gtin=gtin,
+                        sn=sn,
+                        status="ok",
+                        operator_name=getattr(pair, "operator_name", "") or pair.name,
                     )
                 except Exception as e:
                     logger.debug("Ошибка обновления статуса напечатанного кода в Store: %s", e)
