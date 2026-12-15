@@ -386,4 +386,5 @@ desktop.ini
 /agy.exe
 /ChestZn/build_exe.bat
 *.py
+!/ChestZn/product_catalog.py
 /ChestZn/setup_inno.iss

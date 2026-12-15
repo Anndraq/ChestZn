@@ -1399,11 +1399,11 @@ def maybe_auto_flush_pending_report(store, point_id: str = "T-01") -> None:
             cnt_s = 0
             with db.get_conn() as conn:
                 r1 = conn.execute("SELECT COUNT(*) FROM pool_codes WHERE used = 1 OR printed = 1").fetchone()
-                cnt_p = int((r1[0] if isinstance(r1, (list, tuple)) else list(r1.values())[0]) or 0) if r1 else 0
+                cnt_p = int(r1[0])
                 has_st = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='scanner_stats'").fetchone()
                 if has_st is not None:
                     r2 = conn.execute("SELECT COUNT(*) FROM scanner_stats").fetchone()
-                    cnt_s = int((r2[0] if isinstance(r2, (list, tuple)) else list(r2.values())[0]) or 0) if r2 else 0
+                    cnt_s = int(r2[0])
             sig = f"{cnt_p}:{cnt_s}"
             if (cnt_p == 0 and cnt_s == 0) or (not _PENDING_REPORT_FLUSH and sig == _LAST_SYNCED_REPORT_SIG):
                 return

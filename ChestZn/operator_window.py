@@ -593,6 +593,7 @@ class OperatorWindow(QWidget):
             return
         self._refresh_header_route()
         self._refresh_batch_progress()
+        self._refresh_counter()
         self._refresh_posts_panel()
 
     def _open_printer_select_menu(self):
@@ -640,7 +641,6 @@ class OperatorWindow(QWidget):
         else:
             self.toast.show_message("Включена авто-маршрутизация «Сканер ↔ Принтер»", "ok")
         self.scan_input.setFocus()
-        self._refresh_counter()
 
     # ==========================================================================
     # СИНХРОНИЗАЦИЯ И ВЫБОР ПАРТИИ ПРЯМО В ОКНЕ ОПЕРАТОРА
