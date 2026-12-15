@@ -914,6 +914,7 @@ def publish_pc_heartbeat(store=None) -> Optional[Path]:
         printers_online = 0
         scanners_online = 0
         printer_names: List[str] = []
+        scanner_names: List[str] = []
         try:
             from device_discovery import detect_local_printers, detect_local_scanners
             pr_list = detect_local_printers(connected_only=True, force_refresh=False) or []
@@ -921,6 +922,11 @@ def publish_pc_heartbeat(store=None) -> Optional[Path]:
             printers_online = len(pr_list)
             scanners_online = len(sc_list)
             printer_names = [str(p.get("name") or "") for p in pr_list if p.get("name")]
+            scanner_names = [
+                f"{s.get('name')} ({s.get('connect_type', 'USB')})"
+                if s.get("connect_type") else str(s.get("name"))
+                for s in sc_list if s.get("name")
+            ]
         except Exception:
             pass
 
@@ -935,6 +941,7 @@ def publish_pc_heartbeat(store=None) -> Optional[Path]:
             "printers_online": printers_online,
             "scanners_online": scanners_online,
             "printer_names": printer_names,
+            "scanner_names": scanner_names,
             "ts": time.time(),
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
@@ -1141,6 +1148,64 @@ def _auto_register_worker_in_master(store, hb: dict) -> None:
         log.debug("auto_register_worker_in_master: %s", e)
 
 
+
+def _merge_remote_scanner_stats(rows: list) -> int:
+    """Сохраняет на Мастер-ПК статистику сканеров от Рабочих ПК без дубликатов."""
+    if not rows:
+        return 0
+    inserted = 0
+    try:
+        import db
+        with db.get_conn() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS scanner_stats (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    date_str TEXT NOT NULL,
+                    point_id TEXT NOT NULL,
+                    scanner_name TEXT NOT NULL,
+                    printer_name TEXT DEFAULT '',
+                    gtin TEXT DEFAULT '',
+                    sn TEXT DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    operator_name TEXT DEFAULT ''
+                )
+                """
+            )
+            try:
+                conn.execute("ALTER TABLE scanner_stats ADD COLUMN operator_name TEXT DEFAULT ''")
+            except Exception:
+                pass
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                ts = str(r.get("ts") or "")
+                date_str = str(r.get("date_str") or ts[:10])
+                pt = str(r.get("point_id") or "T-01")
+                sc = str(r.get("scanner_name") or "USB-HID")
+                pr = str(r.get("printer_name") or "")
+                gtin = str(r.get("gtin") or "")
+                sn = str(r.get("sn") or "")
+                st = str(r.get("status") or "ok")
+                op = str(r.get("operator_name") or "")
+                exists = conn.execute(
+                    "SELECT 1 FROM scanner_stats WHERE ts = ? AND point_id = ? AND scanner_name = ? AND sn = ? LIMIT 1",
+                    (ts, pt, sc, sn),
+                ).fetchone()
+                if exists is None:
+                    conn.execute(
+                        "INSERT INTO scanner_stats (ts, date_str, point_id, scanner_name, printer_name, gtin, sn, status, operator_name) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (ts, date_str, pt, sc, pr, gtin, sn, st, op),
+                    )
+                    inserted += 1
+            conn.commit()
+    except Exception as e:
+        log.debug("merge_remote_scanner_stats: %s", e)
+    return inserted
+
+
 def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
     """Запускает встроенный HTTP/JSON-сервер на Мастер-ПК (порт 8765) в фоновом потоке."""
     global _HTTP_SERVER, _HTTP_SERVER_THREAD
@@ -1221,6 +1286,7 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                             "printers_online": int(data.get("printers_online") or 0),
                             "scanners_online": int(data.get("scanners_online") or 0),
                             "printer_names": list(data.get("printer_names") or []),
+                            "scanner_names": list(data.get("scanner_names") or []),
                             "ts": time.time(),
                             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         }
@@ -1264,6 +1330,8 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                         inbox_dir.mkdir(parents=True, exist_ok=True)
                         out_file = inbox_dir / f"from_{point_id}.json"
                         _write_json(out_file, data)
+                        if data.get("scanner_stats"):
+                            _merge_remote_scanner_stats(data.get("scanner_stats") or [])
                         if store is not None and hasattr(store, "set_setting"):
                             store.set_setting(
                                 f"last_report_{point_id}",
@@ -1308,15 +1376,66 @@ def stop_master_http_server() -> None:
             _HTTP_SERVER = None
 
 
+_LAST_SYNCED_REPORT_SIG = ""
+_LAST_FLUSH_CHECK_TS = 0.0
+_PENDING_REPORT_FLUSH = False
+
+
+def maybe_auto_flush_pending_report(store, point_id: str = "T-01") -> None:
+    """При восстановлении связи или появлении новых напечатанных кодов досылает отчёт на Мастер-ПК."""
+    global _LAST_SYNCED_REPORT_SIG, _LAST_FLUSH_CHECK_TS, _PENDING_REPORT_FLUSH
+    import time
+    import threading
+    now = time.time()
+    if not _PENDING_REPORT_FLUSH and (now - _LAST_FLUSH_CHECK_TS) < 30.0:
+        return
+    _LAST_FLUSH_CHECK_TS = now
+
+    def _bg():
+        global _LAST_SYNCED_REPORT_SIG, _PENDING_REPORT_FLUSH
+        try:
+            import db
+            cnt_p = 0
+            cnt_s = 0
+            with db.get_conn() as conn:
+                r1 = conn.execute("SELECT COUNT(*) FROM pool_codes WHERE used = 1 OR printed = 1").fetchone()
+                cnt_p = int((r1[0] if isinstance(r1, (list, tuple)) else list(r1.values())[0]) or 0) if r1 else 0
+                has_st = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='scanner_stats'").fetchone()
+                if has_st is not None:
+                    r2 = conn.execute("SELECT COUNT(*) FROM scanner_stats").fetchone()
+                    cnt_s = int((r2[0] if isinstance(r2, (list, tuple)) else list(r2.values())[0]) or 0) if r2 else 0
+            sig = f"{cnt_p}:{cnt_s}"
+            if (cnt_p == 0 and cnt_s == 0) or (not _PENDING_REPORT_FLUSH and sig == _LAST_SYNCED_REPORT_SIG):
+                return
+            res = send_report_via_http(store, point_id)
+            if isinstance(res, dict) and res.get("ok"):
+                _LAST_SYNCED_REPORT_SIG = sig
+                _PENDING_REPORT_FLUSH = False
+            else:
+                _PENDING_REPORT_FLUSH = True
+        except Exception:
+            _PENDING_REPORT_FLUSH = True
+
+    threading.Thread(target=_bg, daemon=True).start()
+
+
 def send_http_heartbeat(store, payload: dict) -> bool:
-    """Отправляет живой маячок от Рабочего ПК на Мастер-ПК по HTTP."""
+    """Отправляет живой маячок от Рабочего ПК на Мастер-ПК по HTTP и досылает отчёты после обрыва сети."""
+    global _PENDING_REPORT_FLUSH
     host, port = get_master_address(store)
     if not host:
         return False
     try:
         res = _http_json_request(host, port, "/api/heartbeat", method="POST", payload=payload, timeout=1.5)
-        return bool(res.get("ok"))
+        ok = bool(res.get("ok"))
+        if ok:
+            pt = str((payload or {}).get("point_id") or getattr(store, "current_point", None) or "T-01")
+            maybe_auto_flush_pending_report(store, point_id=pt)
+        else:
+            _PENDING_REPORT_FLUSH = True
+        return ok
     except Exception:
+        _PENDING_REPORT_FLUSH = True
         return False
 
 
@@ -1372,10 +1491,33 @@ def send_report_via_http(store, point_id: str) -> Optional[Dict[str, Any]]:
         "printed": r[4], "used_point": r[5], "created_at": r[6],
     } for r in rows]
 
+    scanner_stats_list = []
+    try:
+        with db.get_conn() as conn:
+            has_st = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='scanner_stats'").fetchone()
+            if has_st is not None:
+                try:
+                    st_rows = conn.execute(
+                        "SELECT ts, date_str, point_id, scanner_name, printer_name, gtin, sn, status, operator_name "
+                        "FROM scanner_stats ORDER BY id DESC LIMIT 5000"
+                    ).fetchall()
+                except Exception:
+                    st_rows = conn.execute(
+                        "SELECT ts, date_str, point_id, scanner_name, printer_name, gtin, sn, status, '' AS operator_name "
+                        "FROM scanner_stats ORDER BY id DESC LIMIT 5000"
+                    ).fetchall()
+                scanner_stats_list = [dict(r) if hasattr(r, "keys") else {
+                    "ts": r[0], "date_str": r[1], "point_id": r[2], "scanner_name": r[3],
+                    "printer_name": r[4], "gtin": r[5], "sn": r[6], "status": r[7], "operator_name": r[8],
+                } for r in st_rows]
+    except Exception:
+        scanner_stats_list = []
+
     payload = {
         "point_id": point_id,
         "exported_at": datetime.now().isoformat(timespec="seconds"),
         "printed": printed_list,
+        "scanner_stats": scanner_stats_list,
     }
     res = _http_json_request(host, port, "/api/report", method="POST", payload=payload, timeout=4.0)
     if res.get("ok"):

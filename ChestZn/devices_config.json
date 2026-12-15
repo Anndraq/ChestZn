@@ -36,5 +36,11 @@
       "online": true,
       "last_status": "Локальный узел (мастер)"
     }
-  ]
+  ],
+  "bindings_operators": {
+    "USB-HID": {
+      "operator_id": 2,
+      "operator_name": "Петренко"
+    }
+  }
 }

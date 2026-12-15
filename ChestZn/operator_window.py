@@ -22,7 +22,8 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QFrame, QTableWidget, QTableWidgetItem,
     QHeaderView, QAbstractItemView, QMenu, QProgressBar,
-    QDialog, QMessageBox, QApplication, QSizePolicy
+    QDialog, QMessageBox, QApplication, QSizePolicy,
+    QGridLayout, QComboBox
 )
 from PySide6.QtCore import Qt, QTimer, Slot, QSize
 from PySide6.QtGui import QFont, QColor, QBrush, QAction, QCursor
@@ -81,6 +82,7 @@ class OperatorWindow(QWidget):
 
         # Первичное заполнение
         self._refresh_header_route()
+        self._refresh_posts_panel()
         self._refresh_counter()
         self._restore_or_check_active_batch()
 
@@ -128,13 +130,17 @@ class OperatorWindow(QWidget):
         )
         h_lay.addWidget(self.lbl_op)
 
-        # Живой индикатор принтера (динамический зеленый / красный)
-        self.lbl_printer = QLabel("🖨 Принтер поста: Опрос...")
+        # Живой индикатор / кнопка выбора принтера
+        self._manual_printer_name = str(self.store.get_setting("operator_manual_printer") or "").strip()
+        self.lbl_printer = QPushButton("🖨 Принтер: Опрос... ▾")
         self.lbl_printer.setFixedHeight(32)
+        self.lbl_printer.setCursor(QCursor(Qt.PointingHandCursor))
+        self.lbl_printer.setToolTip("Нажмите, чтобы выбрать принтер вручную или включить авто-маршрутизацию по сканеру")
         self.lbl_printer.setStyleSheet(
-            f"background:{bg_card}; color:{text_sub}; font-size:13px; font-weight:600; "
-            f"padding:4px 10px; border-radius:6px; border:1px solid {border_card};"
+            f"QPushButton {{ background:{bg_card}; color:{text_sub}; font-size:13px; font-weight:600; "
+            f"padding:4px 10px; border-radius:6px; border:1px solid {border_card}; }}"
         )
+        self.lbl_printer.clicked.connect(self._open_printer_select_menu)
         h_lay.addWidget(self.lbl_printer)
 
         h_lay.addStretch(1)
@@ -150,6 +156,18 @@ class OperatorWindow(QWidget):
         )
         self.btn_bind_hw.clicked.connect(self._open_quick_bind_dialog)
         h_lay.addWidget(self.btn_bind_hw)
+
+        self.btn_posts_login = QPushButton("👥 Посты / PIN")
+        self.btn_posts_login.setFixedHeight(32)
+        self.btn_posts_login.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_posts_login.setToolTip("Закрепить операторов (ФИО + PIN) за сканерами и принтерами на этом ПК")
+        self.btn_posts_login.setStyleSheet(
+            f"QPushButton {{ background:{bg_card}; color:{text_main}; border:1px solid {border_card}; "
+            f"border-radius:6px; padding:4px 12px; font-size:13px; font-weight:600; }} "
+            f"QPushButton:hover {{ border-color:#3b82f6; color:#3b82f6; }}"
+        )
+        self.btn_posts_login.clicked.connect(self._open_posts_operators_dialog)
+        h_lay.addWidget(self.btn_posts_login)
 
         # Оператор смены
         self.lbl_operator_name = QLabel("👤 Оператор")
@@ -417,6 +435,39 @@ class OperatorWindow(QWidget):
         mid_row.addWidget(kpi_card, stretch=1)
         root.addLayout(mid_row)
 
+        # ---------------- 4.5. ТАБЛО АКТИВНЫХ ПОСТОВ (МУЛЬТИПОСТОВЫЙ РЕЖИМ) ----------------
+        self.posts_panel = QFrame()
+        self.posts_panel.setObjectName("postsPanel")
+        self.posts_panel.setStyleSheet(
+            f"QFrame#postsPanel {{ background:{bg_card}; border-radius:10px; border:1px solid {border_card}; }}"
+        )
+        pp_lay = QVBoxLayout(self.posts_panel)
+        pp_lay.setContentsMargins(14, 10, 14, 10)
+        pp_lay.setSpacing(6)
+
+        pp_hdr = QHBoxLayout()
+        pp_title = QLabel("👥 АКТИВНЫЕ ПОСТЫ НА ЭТОМ ПК (1 СКАНЕР = 1 ПРИНТЕР = 1 ОПЕРАТОР)")
+        pp_title.setStyleSheet(f"color:{text_sub}; font-size:11px; font-weight:700; letter-spacing:0.8px; border:none; background:transparent;")
+        pp_hdr.addWidget(pp_title)
+        pp_hdr.addStretch(1)
+        pp_lay.addLayout(pp_hdr)
+
+        self.posts_table = QTableWidget(0, 5)
+        self.posts_table.setHorizontalHeaderLabels(["Пост / Сканер", "Оператор (ФИО)", "Принтер", "Напечатано", "Статус"])
+        p_hdr = self.posts_table.horizontalHeader()
+        p_hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        p_hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        p_hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        p_hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        p_hdr.setSectionResizeMode(4, QHeaderView.Stretch)
+        self.posts_table.verticalHeader().setVisible(False)
+        self.posts_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.posts_table.setMaximumHeight(135)
+        self.posts_table.setStyleSheet("border:none;")
+        pp_lay.addWidget(self.posts_table)
+        self.posts_panel.setVisible(False)
+        root.addWidget(self.posts_panel)
+
         # ---------------- 5. ЛЕНТА ПОСЛЕДНИХ 5 НАПЕЧАТАННЫХ МАРОК ----------------
         hist_head = QHBoxLayout()
         self.hist_title = QLabel("ИСТОРИЯ ПОСЛЕДНИХ НАПЕЧАТАННЫХ МАРОК СМЕНЫ")
@@ -493,26 +544,39 @@ class OperatorWindow(QWidget):
                             f"padding:0 12px; border:1px solid {err_bd}; border-radius:8px;"
                         )
 
-            # 2. Проверка статуса принтера
+            # 2. Проверка статуса принтера (учитываем ручной выбор оператора или авто-режим)
+            manual_pr = str(getattr(self, "_manual_printer_name", "") or "").strip()
             live = get_currently_connected_printer(force_refresh=False)
             is_conn = bool(live and (live.get("connected") or live.get("online")))
             pr_name = live["name"] if is_conn else ""
+            if manual_pr:
+                try:
+                    from device_discovery import detect_local_printers
+                    all_prs = detect_local_printers(connected_only=False, force_refresh=False) or []
+                    matched = next((p for p in all_prs if str(p.get("name") or "").strip() == manual_pr), None)
+                    if matched:
+                        pr_name = manual_pr
+                        is_conn = bool(matched.get("online", True))
+                except Exception:
+                    pr_name = manual_pr
+                    is_conn = True
 
             if is_conn:
-                self.lbl_printer.setText(f"🖨 {pr_name}")
+                mode_tag = " · ручной" if manual_pr else ""
+                self.lbl_printer.setText(f"🖨 {pr_name}{mode_tag} ▾")
                 self.lbl_printer.setStyleSheet(
-                    f"background:{ok_bg}; color:{ok_fg}; font-size:13px; font-weight:700; "
-                    f"padding:0 12px; border-radius:8px; border:1px solid {ok_bd};"
+                    f"QPushButton {{ background:{ok_bg}; color:{ok_fg}; font-size:13px; font-weight:700; "
+                    f"padding:0 12px; border-radius:8px; border:1px solid {ok_bd}; }}"
                 )
                 if not self.scan_input.isEnabled():
                     self.scan_input.setEnabled(True)
                     self.scan_input.setPlaceholderText("Ожидание сканирования / ручного ввода...")
                     self._show_status("ready", "🟢 Ожидание сканирования / ручного ввода", sub="Поднесите штрихкод товара к сканеру или введите цифры вручную")
             else:
-                self.lbl_printer.setText("Принтер отключён")
+                self.lbl_printer.setText("Принтер отключён ▾")
                 self.lbl_printer.setStyleSheet(
-                    f"background:{err_bg}; color:{err_fg}; font-size:13px; font-weight:700; "
-                    f"padding:0 12px; border-radius:8px; border:1px solid {err_bd};"
+                    f"QPushButton {{ background:{err_bg}; color:{err_fg}; font-size:13px; font-weight:700; "
+                    f"padding:0 12px; border-radius:8px; border:1px solid {err_bd}; }}"
                 )
                 if self.scan_input.isEnabled():
                     self.scan_input.setEnabled(False)
@@ -529,6 +593,53 @@ class OperatorWindow(QWidget):
             return
         self._refresh_header_route()
         self._refresh_batch_progress()
+        self._refresh_posts_panel()
+
+    def _open_printer_select_menu(self):
+        """Позволяет оператору быстро выбрать принтер вручную или включить авто-режим по сканеру."""
+        menu = QMenu(self)
+        act_auto = menu.addAction("🔄 Авто (по привязке Сканер ↔ Принтер)")
+        act_auto.setCheckable(True)
+        act_auto.setChecked(not bool(getattr(self, "_manual_printer_name", "")))
+        act_auto.triggered.connect(lambda: self._set_manual_printer(""))
+        menu.addSeparator()
+
+        try:
+            from device_discovery import detect_local_printers
+            printers = detect_local_printers(connected_only=False, force_refresh=False) or []
+        except Exception:
+            printers = []
+
+        if not printers:
+            act_empty = menu.addAction("Принтеры не найдены")
+            act_empty.setEnabled(False)
+        else:
+            cur_m = str(getattr(self, "_manual_printer_name", "") or "").strip()
+            for pr in printers:
+                p_name = str(pr.get("name") or "").strip()
+                if not p_name:
+                    continue
+                st = "🟢" if pr.get("online") else "⚪"
+                act = menu.addAction(f"{st} {p_name}")
+                act.setCheckable(True)
+                act.setChecked(p_name == cur_m)
+                act.triggered.connect(lambda checked=False, name=p_name: self._set_manual_printer(name))
+
+        menu.exec(self.lbl_printer.mapToGlobal(self.lbl_printer.rect().bottomLeft()))
+        self.scan_input.setFocus()
+
+    def _set_manual_printer(self, printer_name: str):
+        self._manual_printer_name = str(printer_name or "").strip()
+        try:
+            self.store.set_setting("operator_manual_printer", self._manual_printer_name)
+        except Exception:
+            pass
+        self._refresh_header_route()
+        if self._manual_printer_name:
+            self.toast.show_message(f"Выбран принтер: {self._manual_printer_name}", "ok")
+        else:
+            self.toast.show_message("Включена авто-маршрутизация «Сканер ↔ Принтер»", "ok")
+        self.scan_input.setFocus()
         self._refresh_counter()
 
     # ==========================================================================
@@ -891,6 +1002,12 @@ class OperatorWindow(QWidget):
         sn_val = res.get("sn", "")
 
         cfg_print = get_printer_for_point(load_config(), self.store.current_point or "T-01")
+        if getattr(self, "_manual_printer_name", ""):
+            cfg_print = dict(cfg_print or {})
+            cfg_print["printer_name"] = self._manual_printer_name
+            cfg_print["name"] = self._manual_printer_name
+            cfg_print["printer_ip"] = ""
+            cfg_print["ip"] = ""
         cfg_print["_store"] = self.store
         cfg_print["gtin"] = gtin_val
         cfg_print["sn"] = sn_val
@@ -905,7 +1022,26 @@ class OperatorWindow(QWidget):
             cfg_print["template_code"] = str(tpl_code_active)
         print_res = print_code(cz_code, cfg_print)
 
+        try:
+            from workstation_engine import get_last_active_scanner_label, record_scanner_stat
+            _sc_lbl = get_last_active_scanner_label(mode=mode)
+        except Exception:
+            _sc_lbl = "Ручной ввод" if str(mode).lower() == "manual" else "USB-HID (Основной)"
+        _pr_lbl = str(cfg_print.get("printer_name") or cfg_print.get("name") or "Принтер")
+
         if not print_res.get("ok"):
+            try:
+                from workstation_engine import record_scanner_stat
+                record_scanner_stat(
+                    scanner_name=_sc_lbl,
+                    printer_name=_pr_lbl,
+                    point_id=self.store.current_point or "T-01",
+                    gtin=gtin_val,
+                    sn=sn_val,
+                    status="error",
+                )
+            except Exception:
+                pass
             self._show_status(
                 "error",
                 f"🔴 Сбой печати: {print_res.get('info')}",
@@ -914,6 +1050,19 @@ class OperatorWindow(QWidget):
             QApplication.beep()
             self._record_kpi(is_error=True)
             return
+
+        try:
+            from workstation_engine import record_scanner_stat
+            record_scanner_stat(
+                scanner_name=_sc_lbl,
+                printer_name=_pr_lbl,
+                point_id=self.store.current_point or "T-01",
+                gtin=gtin_val,
+                sn=sn_val,
+                status="ok",
+            )
+        except Exception:
+            pass
 
         # 4. Успех: красивый зелёный баннер и обновление истории
         self._show_status(
@@ -1032,6 +1181,12 @@ class OperatorWindow(QWidget):
 
         to_print = self._last_printed_codes[:count]
         cfg_print = get_printer_for_point(load_config(), self.store.current_point or "T-01")
+        if getattr(self, "_manual_printer_name", ""):
+            cfg_print = dict(cfg_print or {})
+            cfg_print["printer_name"] = self._manual_printer_name
+            cfg_print["name"] = self._manual_printer_name
+            cfg_print["printer_ip"] = ""
+            cfg_print["ip"] = ""
 
         reprinted = 0
         for item in reversed(to_print):
@@ -1281,8 +1436,8 @@ class OperatorWindow(QWidget):
         sub.setStyleSheet("color:#8b97a6; font-size:12px;")
         lay.addWidget(sub)
 
-        scanners = detect_local_scanners(connected_only=True, force_refresh=True) or []
-        printers = detect_local_printers(connected_only=False, force_refresh=True) or []
+        scanners = detect_local_scanners(connected_only=True, force_refresh=False) or []
+        printers = detect_local_printers(connected_only=False, force_refresh=False) or []
 
         cfg_p = _resolve_config_path("devices_config.json")
         cfg_data = {}
@@ -1293,6 +1448,10 @@ class OperatorWindow(QWidget):
                 cfg_data = {}
         bindings = dict(cfg_data.get("bindings") or {})
 
+        lbl_scan_status = QLabel("🔄 Обновление списка подключённых сканеров и принтеров...")
+        lbl_scan_status.setStyleSheet("color:#3b82f6; font-size:12px; font-weight:600;")
+        lay.addWidget(lbl_scan_status)
+
         card = QFrame()
         card.setObjectName("card")
         fg = QGridLayout(card)
@@ -1300,24 +1459,108 @@ class OperatorWindow(QWidget):
         fg.setSpacing(10)
 
         cmb_sc = QComboBox()
-        for sc in scanners:
-            key = sc.get("device") or sc.get("name") or ""
-            cmb_sc.addItem(f"📡 {sc.get('name', key)} ({sc.get('connect_type', 'USB')})", key)
-        if cmb_sc.count() == 0:
-            cmb_sc.addItem("USB-HID (любой подключённый сканер)", "USB-HID")
-
         cmb_pr = QComboBox()
-        for pr in printers:
-            st = "🟢" if pr.get("online") else "⚪"
-            cmb_pr.addItem(f"{st} {pr.get('name', 'Принтер')}", pr.get("name", ""))
-        if cmb_pr.count() == 0:
-            cmb_pr.addItem("Принтер не найден в системе", "")
+
+        def _populate_combos(sc_list, pr_list):
+            cur_sc = cmb_sc.currentData()
+            cur_pr = cmb_pr.currentData()
+            cmb_sc.clear()
+            for sc in (sc_list or []):
+                key = sc.get("device") or sc.get("name") or ""
+                cmb_sc.addItem(f"📡 {sc.get('name', key)} ({sc.get('connect_type', 'USB')})", key)
+            if cmb_sc.count() == 0:
+                cmb_sc.addItem("USB-HID (любой подключённый сканер)", "USB-HID")
+            if cur_sc:
+                i_sc = cmb_sc.findData(cur_sc)
+                if i_sc >= 0:
+                    cmb_sc.setCurrentIndex(i_sc)
+
+            cmb_pr.clear()
+            for pr in (pr_list or []):
+                st = "🟢" if pr.get("online") else "⚪"
+                cmb_pr.addItem(f"{st} {pr.get('name', 'Принтер')}", pr.get("name", ""))
+            if cmb_pr.count() == 0:
+                cmb_pr.addItem("Принтер не найден в системе", "")
+            if cur_pr:
+                i_pr = cmb_pr.findData(cur_pr)
+                if i_pr >= 0:
+                    cmb_pr.setCurrentIndex(i_pr)
+
+        _populate_combos(scanners, printers)
 
         fg.addWidget(QLabel("Сканер штрихкодов:"), 0, 0)
         fg.addWidget(cmb_sc, 0, 1)
         fg.addWidget(QLabel("Назначенный принтер:"), 1, 0)
         fg.addWidget(cmb_pr, 1, 1)
         lay.addWidget(card)
+
+        lbl_pairs = QLabel("Активные привязки на этом ПК:")
+        lbl_pairs.setStyleSheet("font-size:13px; font-weight:700;")
+        lay.addWidget(lbl_pairs)
+
+        pairs_tbl = QTableWidget(0, 3)
+        pairs_tbl.setHorizontalHeaderLabels(["Сканер", "Принтер", "Действие"])
+        pairs_tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        pairs_tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        pairs_tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.Fixed)
+        pairs_tbl.setColumnWidth(2, 120)
+        pairs_tbl.verticalHeader().setVisible(False)
+        pairs_tbl.verticalHeader().setDefaultSectionSize(42)
+        pairs_tbl.setMaximumHeight(180)
+        lay.addWidget(pairs_tbl)
+
+        def _render_pairs():
+            pairs_tbl.setRowCount(0)
+            for sc_k, pr_v in bindings.items():
+                r = pairs_tbl.rowCount()
+                pairs_tbl.insertRow(r)
+                pairs_tbl.setItem(r, 0, QTableWidgetItem(str(sc_k)))
+                pairs_tbl.setItem(r, 1, QTableWidgetItem(str(pr_v)))
+                pairs_tbl.setRowHeight(r, 42)
+                w_del = QWidget()
+                l_del = QHBoxLayout(w_del)
+                l_del.setContentsMargins(6, 0, 6, 0)
+                l_del.setAlignment(Qt.AlignCenter)
+                b_del = QPushButton("🗑 Удалить")
+                b_del.setFixedHeight(28)
+                b_del.setStyleSheet("padding:2px 10px; min-height:0px; max-height:28px; font-size:12px;")
+                b_del.clicked.connect(lambda checked=False, k=sc_k: _delete_pair(k))
+                l_del.addWidget(b_del)
+                pairs_tbl.setCellWidget(r, 2, w_del)
+
+        def _delete_pair(sc_k):
+            bindings.pop(sc_k, None)
+            cfg_data["bindings"] = bindings
+            try:
+                cfg_p.parent.mkdir(parents=True, exist_ok=True)
+                cfg_p.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
+                _render_pairs()
+                self.toast.show_message(f"Привязка удалена: {sc_k}", "ok")
+            except Exception as e:
+                QMessageBox.warning(dlg, "Ошибка", f"Не удалось обновить файл: {e}")
+
+        _render_pairs()
+
+        # Фоновое обновление устройств без зависания UI
+        import threading
+        _dlg_alive = {"open": True}
+        dlg.finished.connect(lambda _res=0: _dlg_alive.__setitem__("open", False))
+
+        def _bg_detect():
+            try:
+                sc_fresh = detect_local_scanners(connected_only=True, force_refresh=True) or []
+                pr_fresh = detect_local_printers(connected_only=False, force_refresh=True) or []
+            except Exception:
+                sc_fresh, pr_fresh = [], []
+            def _apply_ui():
+                if not _dlg_alive["open"]:
+                    return
+                _populate_combos(sc_fresh, pr_fresh)
+                lbl_scan_status.setText(f"✅ Найдено: сканеров {len(sc_fresh)}, принтеров {len(pr_fresh)}")
+                lbl_scan_status.setStyleSheet("color:#22c55e; font-size:12px; font-weight:600;")
+            QTimer.singleShot(0, _apply_ui)
+
+        threading.Thread(target=_bg_detect, daemon=True).start()
 
         btns = QHBoxLayout()
         btns.addStretch(1)
@@ -1340,6 +1583,7 @@ class OperatorWindow(QWidget):
             try:
                 cfg_p.parent.mkdir(parents=True, exist_ok=True)
                 cfg_p.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
+                _render_pairs()
                 self.toast.show_message(f"Привязано: {sc_key} → {pr_name}", "ok")
                 dlg.accept()
             except Exception as e:
@@ -1350,4 +1594,264 @@ class OperatorWindow(QWidget):
             if hasattr(self, "engine"):
                 self.engine.start_all()
             self._refresh_header_route()
+        self.scan_input.setFocus()
 
+    def _refresh_posts_panel(self):
+        if not hasattr(self, "posts_panel") or not hasattr(self, "posts_table"):
+            return
+        try:
+            from workstation_engine import _resolve_config_path
+            cfg_p = _resolve_config_path("devices_config.json")
+            cfg_d = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.exists() else {}
+            bindings = dict(cfg_d.get("bindings") or {})
+            b_ops = dict(cfg_d.get("bindings_operators") or {})
+            eng_pairs = list(getattr(getattr(self, "engine", None), "pairs", {}).values())
+
+            rows_data = []
+            if eng_pairs:
+                for p in eng_pairs:
+                    op_nm = getattr(p, "operator_name", "") or b_ops.get(p.scanner_port, {}).get("operator_name", "") or "Не назначен"
+                    rows_data.append((
+                        f"{p.name} ({p.scanner_port})",
+                        op_nm,
+                        p.printer_name or "—",
+                        str(getattr(p, "prints_count", 0)),
+                        getattr(p, "last_status", "Ожидание"),
+                    ))
+            elif bindings:
+                for sc_k, pr_v in bindings.items():
+                    op_nm = b_ops.get(sc_k, {}).get("operator_name", "") or "Не назначен"
+                    rows_data.append((sc_k, op_nm, pr_v, "0", "Готов"))
+
+            show_panel = len(rows_data) >= 2 or any(r[1] != "Не назначен" for r in rows_data)
+            self.posts_panel.setVisible(show_panel)
+            if not show_panel:
+                return
+
+            t = self.posts_table
+            t.setRowCount(0)
+            for sc_s, op_s, pr_s, cnt_s, st_s in rows_data:
+                r = t.rowCount()
+                t.insertRow(r)
+                t.setItem(r, 0, QTableWidgetItem(str(sc_s)))
+                t.setItem(r, 1, QTableWidgetItem(str(op_s)))
+                t.setItem(r, 2, QTableWidgetItem(str(pr_s)))
+                t.setItem(r, 3, QTableWidgetItem(str(cnt_s)))
+                t.setItem(r, 4, QTableWidgetItem(str(st_s)))
+        except Exception as e:
+            log.debug("_refresh_posts_panel: %s", e)
+
+    def _open_posts_operators_dialog(self):
+        """Окно входа операторов по ФИО + PIN и закрепления их за сканерами/постами."""
+        from workstation_engine import (
+            list_operators, add_operator, verify_operator_pin,
+            reset_operator_pin, delete_operator, _resolve_config_path
+        )
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Посты и операторы смены (ФИО + PIN)")
+        dlg.setMinimumWidth(680)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        hdr = QLabel("Вход операторов по ФИО + PIN и привязка к сканеру")
+        hdr.setStyleSheet("font-size:16px; font-weight:700;")
+        lay.addWidget(hdr)
+
+        sub = QLabel(
+            "Закрепите каждого сотрудника за своим сканером/постом (введите PIN-код), "
+            "или отсканируйте персональный бэйдж (OP-XXXX) прямо нужным сканером."
+        )
+        sub.setWordWrap(True)
+        sub.setStyleSheet("color:#8b97a6; font-size:12px;")
+        lay.addWidget(sub)
+
+        cfg_p = _resolve_config_path("devices_config.json")
+        cfg_d = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.exists() else {}
+        bindings = dict(cfg_d.get("bindings") or {})
+        b_ops = dict(cfg_d.get("bindings_operators") or {})
+
+        # Блок 1: Вход на пост по PIN
+        f_card = QFrame()
+        f_card.setObjectName("card")
+        fg = QGridLayout(f_card)
+        fg.setContentsMargins(14, 12, 14, 12)
+        fg.setSpacing(8)
+
+        cmb_post = QComboBox()
+        for sc_k, pr_v in bindings.items():
+            cmb_post.addItem(f"📡 {sc_k}  →  🖨 {pr_v}", sc_k)
+        if cmb_post.count() == 0:
+            cmb_post.addItem("📡 Основной пост (USB-HID)", "USB-HID")
+
+        cmb_op = QComboBox()
+        ed_pin = QLineEdit()
+        ed_pin.setEchoMode(QLineEdit.Password)
+        ed_pin.setPlaceholderText("PIN (мин. 4 символа)")
+        ed_pin.setMaximumWidth(180)
+
+        def _reload_op_combo():
+            cmb_op.clear()
+            for op in list_operators(active_only=True):
+                cmb_op.addItem(f"{op['full_name']} ({op['badge_code']})", op["id"])
+
+        fg.addWidget(QLabel("Пост / Сканер:"), 0, 0)
+        fg.addWidget(cmb_post, 0, 1, 1, 2)
+        fg.addWidget(QLabel("Оператор (ФИО):"), 1, 0)
+        fg.addWidget(cmb_op, 1, 1)
+        fg.addWidget(ed_pin, 1, 2)
+
+        btn_row = QHBoxLayout()
+        b_login = QPushButton("✅ Войти на пост")
+        b_login.setProperty("primary", True)
+        b_logout = QPushButton("🚪 Снять с поста")
+        btn_row.addStretch(1)
+        btn_row.addWidget(b_logout)
+        btn_row.addWidget(b_login)
+        fg.addLayout(btn_row, 2, 0, 1, 3)
+        lay.addWidget(f_card)
+
+        # Блок 2: Справочник операторов смены
+        lbl_list = QLabel("Справочник операторов смены (ФИО и бэйджи):")
+        lbl_list.setStyleSheet("font-size:13px; font-weight:700;")
+        lay.addWidget(lbl_list)
+
+        op_tbl = QTableWidget(0, 4)
+        op_tbl.setHorizontalHeaderLabels(["ФИО оператора", "Бэйдж для сканера", "Сброс PIN", "Удалить"])
+        op_tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        op_tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
+        op_tbl.setColumnWidth(1, 140)
+        op_tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.Fixed)
+        op_tbl.setColumnWidth(2, 165)
+        op_tbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.Fixed)
+        op_tbl.setColumnWidth(3, 84)
+        op_tbl.verticalHeader().setVisible(False)
+        op_tbl.verticalHeader().setDefaultSectionSize(44)
+        op_tbl.setMaximumHeight(190)
+        lay.addWidget(op_tbl)
+
+        add_row = QHBoxLayout()
+        ed_new_fio = QLineEdit()
+        ed_new_fio.setPlaceholderText("ФИО нового оператора (например, Иванов И.И.)")
+        ed_new_pin = QLineEdit()
+        ed_new_pin.setEchoMode(QLineEdit.Password)
+        ed_new_pin.setPlaceholderText("PIN (4+ цифр)")
+        ed_new_pin.setMaximumWidth(130)
+        b_add_op = QPushButton("➕ Добавить оператора")
+        add_row.addWidget(ed_new_fio, stretch=1)
+        add_row.addWidget(ed_new_pin)
+        add_row.addWidget(b_add_op)
+        lay.addLayout(add_row)
+
+        def _render_ops_table():
+            _reload_op_combo()
+            ops = list_operators(active_only=True)
+            op_tbl.setRowCount(0)
+            for op in ops:
+                r = op_tbl.rowCount()
+                op_tbl.insertRow(r)
+                op_tbl.setItem(r, 0, QTableWidgetItem(str(op["full_name"])))
+                op_tbl.setItem(r, 1, QTableWidgetItem(str(op["badge_code"])))
+                op_tbl.setRowHeight(r, 44)
+                w_rst = QWidget()
+                l_rst = QHBoxLayout(w_rst)
+                l_rst.setContentsMargins(6, 0, 6, 0)
+                l_rst.setAlignment(Qt.AlignCenter)
+                b_rst = QPushButton("🔄 Сбросить PIN")
+                b_rst.setFixedHeight(28)
+                b_rst.setStyleSheet("padding:2px 10px; min-height:0px; max-height:28px; font-size:12px;")
+                b_rst.clicked.connect(lambda checked=False, oid=op["id"], nm=op["full_name"]: _do_reset_pin(oid, nm))
+                l_rst.addWidget(b_rst)
+                op_tbl.setCellWidget(r, 2, w_rst)
+
+                w_del = QWidget()
+                l_del = QHBoxLayout(w_del)
+                l_del.setContentsMargins(6, 0, 6, 0)
+                l_del.setAlignment(Qt.AlignCenter)
+                b_del = QPushButton("🗑")
+                b_del.setFixedHeight(28)
+                b_del.setStyleSheet("padding:2px 10px; min-height:0px; max-height:28px; font-size:12px;")
+                b_del.clicked.connect(lambda checked=False, oid=op["id"]: _do_del_op(oid))
+                l_del.addWidget(b_del)
+                op_tbl.setCellWidget(r, 3, w_del)
+
+        def _do_reset_pin(oid, nm):
+            from PySide6.QtWidgets import QInputDialog
+            npin, ok = QInputDialog.getText(dlg, "Сброс PIN", f"Введите новый PIN для {nm} (мин. 4 символа):", QLineEdit.Password)
+            if ok:
+                r = reset_operator_pin(oid, npin)
+                if r.get("ok"):
+                    self.toast.show_message(f"PIN для {nm} обновлён", "ok")
+                else:
+                    QMessageBox.warning(dlg, "Ошибка", r.get("info", "Ошибка сброса PIN"))
+
+        def _do_del_op(oid):
+            delete_operator(oid)
+            _render_ops_table()
+
+        def _do_add_op():
+            r = add_operator(ed_new_fio.text(), ed_new_pin.text())
+            if not r.get("ok"):
+                QMessageBox.warning(dlg, "Ошибка", r.get("info", "Не удалось добавить"))
+                return
+            ed_new_fio.clear()
+            ed_new_pin.clear()
+            _render_ops_table()
+            self.toast.show_message(f"Добавлен оператор: {r['full_name']} ({r['badge_code']})", "ok")
+
+        def _do_login():
+            oid = cmb_op.currentData()
+            sc_k = str(cmb_post.currentData() or "USB-HID")
+            if not oid:
+                QMessageBox.warning(dlg, "Внимание", "Сначала добавьте оператора ниже.")
+                return
+            vr = verify_operator_pin(oid, ed_pin.text())
+            if not vr.get("ok"):
+                QMessageBox.warning(dlg, "Ошибка входа", vr.get("info", "Неверный PIN"))
+                return
+            b_ops[sc_k] = {"operator_id": vr["id"], "operator_name": vr["full_name"]}
+            cfg_d["bindings_operators"] = b_ops
+            cfg_p.parent.mkdir(parents=True, exist_ok=True)
+            cfg_p.write_text(json.dumps(cfg_d, ensure_ascii=False, indent=2), encoding="utf-8")
+            if hasattr(self, "engine"):
+                for p in self.engine.pairs.values():
+                    if p.scanner_port == sc_k:
+                        p.operator_id = int(vr["id"])
+                        p.operator_name = vr["full_name"]
+                        p.last_status = f"👤 Вошёл оператор: {vr['full_name']}"
+            if sc_k == "USB-HID" and hasattr(self, "lbl_operator_name"):
+                self.lbl_operator_name.setText(f"👤 {vr['full_name']}")
+            ed_pin.clear()
+            self._refresh_posts_panel()
+            self.toast.show_message(f"{vr['full_name']} закреплён за постом {sc_k}", "ok")
+
+        def _do_logout():
+            sc_k = str(cmb_post.currentData() or "USB-HID")
+            b_ops.pop(sc_k, None)
+            cfg_d["bindings_operators"] = b_ops
+            cfg_p.parent.mkdir(parents=True, exist_ok=True)
+            cfg_p.write_text(json.dumps(cfg_d, ensure_ascii=False, indent=2), encoding="utf-8")
+            if hasattr(self, "engine"):
+                for p in self.engine.pairs.values():
+                    if p.scanner_port == sc_k:
+                        p.operator_id = 0
+                        p.operator_name = ""
+                        p.last_status = "Ожидание оператора"
+            self._refresh_posts_panel()
+            self.toast.show_message(f"Пост {sc_k} освобождён", "ok")
+
+        b_add_op.clicked.connect(_do_add_op)
+        b_login.clicked.connect(_do_login)
+        b_logout.clicked.connect(_do_logout)
+        _render_ops_table()
+
+        b_close_row = QHBoxLayout()
+        b_close_row.addStretch(1)
+        b_close = QPushButton("Закрыть")
+        b_close.clicked.connect(dlg.accept)
+        b_close_row.addWidget(b_close)
+        lay.addLayout(b_close_row)
+
+        dlg.exec()
+        self._refresh_posts_panel()
+        self.scan_input.setFocus()

@@ -30,7 +30,8 @@ from printer import (list_printers, detect_language, load_config,
                      get_printer_for_point, set_printer_for_point)
 from logger import log_file_path, log_dir_path, get_logger
 log = get_logger("admin")
-from backup import (create_backup, list_backups, restore_backup,
+from backup import (
+    purge_old_db_records,create_backup, list_backups, restore_backup,
                     BACKUP_DIR, MAX_BACKUPS, AUTO_BACKUP_INTERVAL_DAYS,
                     BACKUP_RETENTION_DAYS, cleanup_old_backups,
                     auto_backup_if_needed)
@@ -929,6 +930,18 @@ class AdminWindow(QWidget):
         btn_collapse.clicked.connect(lambda: self.points_tree.collapseAll())
         head.addWidget(btn_collapse)
 
+        btn_pts_refresh = QPushButton("🔄 Обновить")
+        def _on_points_refresh():
+            try:
+                self.store.reload()
+            except Exception:
+                pass
+            self._refresh_points(force_probe=True)
+            if hasattr(self, "toast"):
+                self.toast.show_message("Список точек и ПК обновлён", "ok")
+        btn_pts_refresh.clicked.connect(_on_points_refresh)
+        head.addWidget(btn_pts_refresh)
+
         v.addLayout(head)
 
         self.points_tree = QTreeWidget()
@@ -954,12 +967,25 @@ class AdminWindow(QWidget):
         v.addWidget(self.points_tree, stretch=1)
         return w
 
-    def _refresh_points(self):
+    def _refresh_points(self, force_probe: bool = False):
         import socket
+        try:
+            self.store.reload()
+        except Exception:
+            pass
         self.points_tree.clear()
 
         if not hasattr(self, "_remote_pc_cache"):
             self._remote_pc_cache = {}
+
+        heartbeats = {}
+        try:
+            sync_folder = sync_mod.get_sync_folder(self.store)
+            if hasattr(sync_mod, "read_pc_heartbeats"):
+                heartbeats = sync_mod.read_pc_heartbeats(sync_folder)
+        except Exception:
+            heartbeats = {}
+        remote_ips_to_probe = []
 
         try:
             my_role = sync_mod.get_pc_role(self.store)
@@ -1042,14 +1068,28 @@ class AdminWindow(QWidget):
                         ch.setForeground(2, QBrush(QColor("#22c55e")))
                         ch.setText(3, real_ip)
                     else:
+                        if c_ip and c_ip not in ("—", ""):
+                            remote_ips_to_probe.append(c_ip)
                         cached = self._remote_pc_cache.get(c_ip)
                         c_online = bool(cached[0]) if cached else False
                         lat = cached[1] if cached else None
+                        c_node_l = str(c.get("sync_node") or "").strip().lower()
+                        hb_match = (
+                            heartbeats.get(c_ip_l)
+                            or heartbeats.get(c_node_l)
+                            or heartbeats.get(c_name_l)
+                        )
+                        hw_suffix = ""
+                        if hb_match:
+                            c_online = True
+                            pr_cnt = int(hb_match.get("printers_online") or len(hb_match.get("printer_names") or []))
+                            sc_cnt = int(hb_match.get("scanners_online") or len(hb_match.get("scanner_names") or []))
+                            hw_suffix = f" · 🖨 {pr_cnt} · 📡 {sc_cnt}"
                         if c_online:
                             point_has_online_comp = True
-                            latency_str = f" ({int(lat) if lat else '<1'} мс)"
+                            latency_str = f" ({int(lat) if lat else '<1'} мс)" if lat is not None else ""
                             ch.setText(0, f"    💻  {c_name}")
-                            ch.setText(1, f"{c.get('role', 'Рабочее место')} · подключён")
+                            ch.setText(1, f"{c.get('role', 'Рабочее место')} · подключён{hw_suffix}")
                             ch.setText(2, f"🟢  онлайн{latency_str}")
                             ch.setForeground(2, QBrush(QColor("#22c55e")))
                         else:
@@ -1067,6 +1107,9 @@ class AdminWindow(QWidget):
                 item.setForeground(2, QBrush(QColor("#ef4444")))
 
             item.setExpanded(point_has_online_comp)
+
+        if remote_ips_to_probe:
+            self._start_async_remote_pc_probe(remote_ips_to_probe, force=force_probe)
     # ==========================================================
     # Редактирование точек и компьютеров
     # ==========================================================
@@ -1242,6 +1285,10 @@ class AdminWindow(QWidget):
             btn_refresh.setText("Обновление...")
             from PySide6.QtWidgets import QApplication
             QApplication.processEvents()
+            try:
+                self.store.reload()
+            except Exception:
+                pass
             try:
                 from device_discovery import detect_local_printers, detect_local_scanners
                 detect_local_printers(force_refresh=True)
@@ -1626,6 +1673,21 @@ class AdminWindow(QWidget):
                         p_item.setText(4, "макет из вкладки «Шаблоны»")
                     p_item.setData(0, Qt.UserRole, ("printer", pr["id"]))
 
+                if not is_local and hb_match:
+                    for hpn in (hb_match.get("printer_names") or []):
+                        hpn_s = str(hpn).strip()
+                        if hpn_s and hpn_s.lower() not in shown_pr_names and not any(
+                            hpn_s.lower() in sn or sn in hpn_s.lower() for sn in shown_pr_names
+                        ):
+                            shown_pr_names.add(hpn_s.lower())
+                            p_item = QTreeWidgetItem(c_item)
+                            p_item.setText(0, f"        🖨  {hpn_s}")
+                            p_item.setText(1, "удалённый ПК · по сети")
+                            p_item.setText(2, "🟢  онлайн")
+                            p_item.setForeground(2, QBrush(QColor("#22c55e")))
+                            p_item.setText(3, c_ip or "USB")
+                            p_item.setText(4, "обнаружен на рабочем ПК")
+
                 if is_local:
                     for lp in live_printers:
                         lp_name = (lp.get("name") or "").strip()
@@ -1715,6 +1777,24 @@ class AdminWindow(QWidget):
                         s_item.setText(4, "принтер не назначен")
 
                     s_item.setData(0, Qt.UserRole, ("scanner", sc["id"]))
+
+                if not is_local and hb_match:
+                    hb_sc_list = list(hb_match.get("scanner_names") or [])
+                    if not hb_sc_list and int(hb_match.get("scanners_online") or 0) > 0:
+                        hb_sc_list = [f"Сканер штрихкодов #{i+1}" for i in range(int(hb_match.get("scanners_online") or 0))]
+                    for hsn in hb_sc_list:
+                        hsn_s = str(hsn).strip()
+                        if hsn_s and hsn_s.lower() not in shown_sc_names and not any(
+                            hsn_s.lower() in sn or sn in hsn_s.lower() for sn in shown_sc_names
+                        ):
+                            shown_sc_names.add(hsn_s.lower())
+                            s_item = QTreeWidgetItem(c_item)
+                            s_item.setText(0, f"        📡  {hsn_s}")
+                            s_item.setText(1, "удалённый ПК · по сети")
+                            s_item.setText(2, "🟢  активен")
+                            s_item.setForeground(2, QBrush(QColor("#22c55e")))
+                            s_item.setText(3, c_ip or "USB")
+                            s_item.setText(4, "подключён на рабочем ПК")
 
                 if is_local:
                     for ls in live_scanners:
@@ -3813,6 +3893,11 @@ class AdminWindow(QWidget):
         btn_reassign.clicked.connect(self._pool_reassign_point_for_gtin)
         toolbar2.addWidget(btn_reassign)
 
+        btn_distribute = QPushButton("🚚 Распределить по точкам")
+        btn_distribute.setToolTip("Разделить свободные коды партии/фуры между несколькими точками и ПК")
+        btn_distribute.clicked.connect(self._pool_distribute_across_points)
+        toolbar2.addWidget(btn_distribute)
+
         btn_del_free = QPushButton("🗑 Удалить свободные коды GTIN")
         btn_del_free.clicked.connect(self._pool_delete_free_for_gtin)
         toolbar2.addWidget(btn_del_free)
@@ -4167,6 +4252,146 @@ class AdminWindow(QWidget):
         btn_print_sel.clicked.connect(_print_selected_code)
         lay.addWidget(codes_tbl, stretch=1)
         _load_codes()
+        dlg.exec()
+
+
+    def _pool_distribute_across_points(self):
+        """Распределяет свободные коды выбранного GTIN или всей текущей точки между несколькими точками/ПК."""
+        from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QCheckBox, QSpinBox, QRadioButton, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QMessageBox
+        row = self.pool_table.currentRow()
+        selected_gtin = self.pool_table.item(row, 0).text().strip() if (row >= 0 and self.pool_table.item(row, 0)) else ""
+        src_point = self.pool_point_combo.currentData() or (self.store.current_point or "T-01")
+        points = list(self.store.points or [])
+        if len(points) < 2:
+            QMessageBox.information(self, "Мало точек", "Для распределения добавьте хотя бы 2 точки во вкладке «Точки и ПК».")
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Распределение партии (фуры) по точкам и ПК")
+        dlg.setMinimumWidth(620)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        hdr = QLabel(f"Источник кодов: точка {src_point}" + (f" · выбранный GTIN {selected_gtin}" if selected_gtin else ""))
+        hdr.setStyleSheet("font-size:15px; font-weight:700;")
+        lay.addWidget(hdr)
+
+        rb_all = QRadioButton(f"Все свободные коды точки {src_point}")
+        rb_gtin = QRadioButton(f"Только выбранный GTIN ({selected_gtin or 'не выбран'})")
+        if selected_gtin:
+            rb_gtin.setChecked(True)
+        else:
+            rb_all.setChecked(True)
+            rb_gtin.setEnabled(False)
+        lay.addWidget(rb_gtin)
+        lay.addWidget(rb_all)
+
+        lbl_avail = QLabel("")
+        lbl_avail.setStyleSheet("color:#3b82f6; font-weight:600;")
+        lay.addWidget(lbl_avail)
+
+        tbl = QTableWidget(len(points), 3)
+        tbl.setHorizontalHeaderLabels(["Участвует", "Точка / Пост", "Количество кодов (шт.)"])
+        tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        tbl.verticalHeader().setVisible(False)
+        tbl.verticalHeader().setDefaultSectionSize(36)
+        tbl.setMaximumHeight(240)
+        lay.addWidget(tbl)
+
+        row_widgets = []
+        for idx_p, pt in enumerate(points):
+            chk = QCheckBox()
+            chk.setChecked(True)
+            spn = QSpinBox()
+            spn.setRange(0, 10000000)
+            tbl.setCellWidget(idx_p, 0, chk)
+            tbl.setItem(idx_p, 1, QTableWidgetItem(f"{pt['id']} — {pt['name']}"))
+            tbl.setCellWidget(idx_p, 2, spn)
+            row_widgets.append((pt["id"], chk, spn))
+
+        def _get_free_ids() -> list:
+            import db
+            with db.get_conn() as conn:
+                if rb_gtin.isChecked() and selected_gtin:
+                    rs = conn.execute(
+                        "SELECT id FROM pool_codes WHERE assigned_point = ? AND gtin = ? AND used = 0 ORDER BY id ASC",
+                        (src_point, selected_gtin),
+                    ).fetchall()
+                else:
+                    rs = conn.execute(
+                        "SELECT id FROM pool_codes WHERE assigned_point = ? AND used = 0 ORDER BY gtin ASC, id ASC",
+                        (src_point,),
+                    ).fetchall()
+                return [r[0] if isinstance(r, (list, tuple)) else r["id"] for r in rs]
+
+        def _split_evenly():
+            ids = _get_free_ids()
+            total = len(ids)
+            lbl_avail.setText(f"Доступно свободных кодов для распределения: {total} шт.")
+            active = [(pid, spn) for pid, chk, spn in row_widgets if chk.isChecked()]
+            for _, _, spn in row_widgets:
+                spn.setValue(0)
+            if not active or total == 0:
+                return
+            base, rem = divmod(total, len(active))
+            for i_a, (_, spn) in enumerate(active):
+                spn.setValue(base + (1 if i_a < rem else 0))
+
+        rb_all.toggled.connect(lambda _c: _split_evenly())
+        rb_gtin.toggled.connect(lambda _c: _split_evenly())
+        _split_evenly()
+
+        b_row = QHBoxLayout()
+        b_even = QPushButton("⚖️ Поделить поровну")
+        b_even.clicked.connect(_split_evenly)
+        b_cancel = QPushButton("Отмена")
+        b_cancel.clicked.connect(dlg.reject)
+        b_apply = QPushButton("✅ Распределить")
+        b_apply.setProperty("primary", True)
+        b_row.addWidget(b_even)
+        b_row.addStretch(1)
+        b_row.addWidget(b_cancel)
+        b_row.addWidget(b_apply)
+        lay.addLayout(b_row)
+
+        def _apply():
+            ids = _get_free_ids()
+            total = len(ids)
+            if total == 0:
+                QMessageBox.warning(dlg, "Нет кодов", "Нет свободных кодов для распределения.")
+                return
+            plan = [(pid, spn.value()) for pid, chk, spn in row_widgets if chk.isChecked() and spn.value() > 0]
+            if not plan:
+                QMessageBox.warning(dlg, "Внимание", "Выберите хотя бы одну точку и укажите количество > 0.")
+                return
+            import db
+            offset = 0
+            moved_summary = []
+            with db.get_conn() as conn:
+                for pid, qty in plan:
+                    chunk = ids[offset:offset + qty]
+                    offset += qty
+                    if not chunk:
+                        break
+                    for i_c in range(0, len(chunk), 500):
+                        sub_ids = chunk[i_c:i_c + 500]
+                        ph = ",".join("?" for _ in sub_ids)
+                        conn.execute(f"UPDATE pool_codes SET assigned_point = ? WHERE id IN ({ph})", (pid, *sub_ids))
+                    moved_summary.append(f"{pid}: {len(chunk)} шт.")
+                conn.commit()
+            try:
+                sync_mod.ensure_packages_from_local_pool(self.store)
+            except Exception:
+                pass
+            self._refresh_pool()
+            self._refresh_dashboard()
+            self.toast.show_message("Распределено: " + ", ".join(moved_summary), "ok")
+            dlg.accept()
+
+        b_apply.clicked.connect(_apply)
         dlg.exec()
 
     def _pool_reassign_point_for_gtin(self):
@@ -6189,6 +6414,10 @@ class AdminWindow(QWidget):
         head.addWidget(tt)
         head.addStretch(1)
 
+        btn_export_sc = QPushButton("📊 Экспорт по сканерам CSV")
+        btn_export_sc.clicked.connect(self._export_scanner_report)
+        head.addWidget(btn_export_sc)
+
         btn_export = QPushButton("⬇ Экспорт CSV")
         btn_export.clicked.connect(self._export_journal)
         head.addWidget(btn_export)
@@ -6264,6 +6493,16 @@ class AdminWindow(QWidget):
         row2.addWidget(btn_clear)
 
         v.addLayout(row2)
+
+        sc_rep_hdr = QLabel("Отчётность по сканерам (счётчик маркировки по каждому сканеру)")
+        sc_rep_hdr.setStyleSheet("font-size:14px; font-weight:600; margin-top:4px;")
+        v.addWidget(sc_rep_hdr)
+
+        self.scanner_report_table = table([
+            "Сканер / Пост", "Оператор (ФИО)", "Принтер", "Точка", "Напечатано (шт.)", "Ошибок", "Последний скан"
+        ])
+        self.scanner_report_table.setMaximumHeight(180)
+        v.addWidget(self.scanner_report_table)
 
         self.journal_table = table(["Время", "Действие", "Точка", "Оператор",
                                     "GTIN", "Серия", "Результат", "Создано"])
@@ -6359,8 +6598,115 @@ class AdminWindow(QWidget):
         _fill(self.j_operator, values["operators"], "Все")
         _fill(self.j_result,   values["results"],   "Все")
 
+    def _query_scanner_report_rows(self, filters: dict) -> list:
+        try:
+            import db
+            where = ["1=1"]
+            params = []
+            if filters.get("date_from"):
+                where.append("date_str >= ?")
+                params.append(filters["date_from"])
+            if filters.get("date_to"):
+                where.append("date_str <= ?")
+                params.append(filters["date_to"])
+            if filters.get("point"):
+                where.append("point_id = ?")
+                params.append(filters["point"])
+            sql = f"""
+                SELECT
+                    scanner_name,
+                    COALESCE(NULLIF(MAX(operator_name), ''), '—') AS operator_name,
+                    MAX(printer_name) AS printer_name,
+                    point_id,
+                    SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_cnt,
+                    SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS err_cnt,
+                    MAX(ts) AS last_ts
+                FROM scanner_stats
+                WHERE {' AND '.join(where)}
+                GROUP BY scanner_name, operator_name, point_id
+                ORDER BY ok_cnt DESC, scanner_name ASC
+            """
+            with db.get_conn() as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS scanner_stats (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts TEXT NOT NULL,
+                        date_str TEXT NOT NULL,
+                        point_id TEXT NOT NULL,
+                        scanner_name TEXT NOT NULL,
+                        printer_name TEXT DEFAULT '',
+                        gtin TEXT DEFAULT '',
+                        sn TEXT DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'ok',
+                        operator_name TEXT DEFAULT ''
+                    )
+                    """
+                )
+                try:
+                    conn.execute("ALTER TABLE scanner_stats ADD COLUMN operator_name TEXT DEFAULT ''")
+                except Exception:
+                    pass
+                cur = conn.execute(sql, tuple(params))
+                return [dict(r) for r in cur.fetchall()]
+        except Exception as e:
+            log.debug("query_scanner_report_rows: %s", e)
+            return []
+
+    def _refresh_scanner_report(self, filters: dict):
+        if not hasattr(self, "scanner_report_table"):
+            return
+        rows = self._query_scanner_report_rows(filters)
+        st = self.scanner_report_table
+        st.setRowCount(0)
+        if not rows:
+            st.insertRow(0)
+            st.setItem(0, 0, cell("Пока нет данных по сканерам за выбранный период", color="#8b97a6"))
+            return
+        for r in rows:
+            i = st.rowCount()
+            st.insertRow(i)
+            st.setItem(i, 0, cell(r.get("scanner_name") or "—"))
+            st.setItem(i, 1, cell(r.get("operator_name") or "—"))
+            st.setItem(i, 2, cell(r.get("printer_name") or "—"))
+            st.setItem(i, 3, cell(r.get("point_id") or "—"))
+            st.setItem(i, 4, cell(str(r.get("ok_cnt") or 0), "#22c55e", mono=True))
+            err_c = int(r.get("err_cnt") or 0)
+            st.setItem(i, 5, cell(str(err_c), "#ef4444" if err_c > 0 else "#8b97a6", mono=True))
+            st.setItem(i, 6, cell(r.get("last_ts") or "—", mono=True, color="#8b97a6"))
+
+    def _export_scanner_report(self):
+        from PySide6.QtWidgets import QFileDialog
+        import csv
+        from datetime import datetime
+        filters = self._journal_get_filters()
+        rows = self._query_scanner_report_rows(filters)
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Экспорт отчёта по сканерам", f"dotmark_scanners_{stamp}.csv",
+            "CSV (*.csv);;Все файлы (*)"
+        )
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";")
+            w.writerow(["Сканер / Пост", "Оператор (ФИО)", "Принтер", "Точка", "Напечатано", "Ошибок", "Последний скан"])
+            for r in rows:
+                w.writerow([
+                    r.get("scanner_name", ""),
+                    r.get("operator_name", ""),
+                    r.get("printer_name", ""),
+                    r.get("point_id", ""),
+                    r.get("ok_cnt", 0),
+                    r.get("err_cnt", 0),
+                    r.get("last_ts", ""),
+                ])
+        if hasattr(self, "toast"):
+            self.toast.show_message("Отчёт по сканерам сохранён", "ok")
+
     def _refresh_journal(self):
         self._journal_fill_filter_values()
+        self._refresh_scanner_report(self._journal_get_filters())
 
         filters = self._journal_get_filters()
         size = self._journal_page_size()
