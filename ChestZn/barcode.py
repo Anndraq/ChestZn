@@ -11,7 +11,7 @@ Dotmark — Мгновенный автономный генератор нас�
 """
 import re
 from typing import List, Tuple, Dict, Optional, Any
-from PySide6.QtGui import QPixmap, QImage, QPainter, QColor
+from PySide6.QtGui import QPixmap, QImage, QPainter, QColor, QPen
 from PySide6.QtCore import Qt
 
 _BASE_MATRIX_CACHE: Dict[str, List[List[int]]] = {}
@@ -286,6 +286,8 @@ def encode_gs1_datamatrix_matrix(code: str) -> List[List[int]]:
     настоящего GS1 DataMatrix ECC200 для заданного кода Честного Знака.
     """
     clean_key = (code or "").strip()
+    if not clean_key:
+        raise ValueError("Нельзя построить DataMatrix: строка кода пуста")
     if clean_key in _BASE_MATRIX_CACHE:
         return _BASE_MATRIX_CACHE[clean_key]
 
@@ -299,9 +301,13 @@ def encode_gs1_datamatrix_matrix(code: str) -> List[List[int]]:
 
     sym_rows, sym_cols, reg_rows, reg_cols, num_reg_v, num_reg_h, cap_cw, block_ec_cw, num_blocks = spec
 
-    # Обрезаем, если вдруг строка превышает 456 кодовых слов
+    # Не меняем содержимое маркировки: обрезанный код выглядел бы как настоящий,
+    # но декодировался бы в другую строку.
     if len(data_cw) > cap_cw:
-        data_cw = data_cw[:cap_cw]
+        raise ValueError(
+            f"Строка ЧЗ слишком длинная для поддерживаемого ECC200 DataMatrix "
+            f"(кодовых слов: {len(data_cw)}, максимум: {cap_cw})"
+        )
 
     # Дополнение (padding) по стандарту ISO/IEC 16022 (129, затем 253-state randomize)
     if len(data_cw) < cap_cw:
@@ -419,6 +425,14 @@ def to_gs1_paren(code: str) -> str:
 def _placeholder(size: int, text: str = "") -> QPixmap:
     px = QPixmap(max(16, size), max(16, size))
     px.fill(Qt.white)
+    painter = QPainter(px)
+    pen = QPen(QColor(220, 38, 38))
+    pen.setWidth(max(2, size // 30))
+    painter.setPen(pen)
+    margin = max(4, size // 5)
+    painter.drawLine(margin, margin, size - margin, size - margin)
+    painter.drawLine(size - margin, margin, margin, size - margin)
+    painter.end()
     return px
 
 
@@ -435,7 +449,7 @@ def render_datamatrix(code: str, size: int = 120) -> QPixmap:
     target_size = max(16, int(size or 120))
     clean_code = (code or "").strip()
     if not clean_code:
-        clean_code = "010460700123456721SN0000001\x1d91EE06\x1d92dGVzdGNyeXB0b3RhaWx2ZXJ5bG9uZw=="
+        return _placeholder(target_size)
 
     cache_key = (clean_code, target_size)
     if cache_key in _PIXMAP_CACHE:

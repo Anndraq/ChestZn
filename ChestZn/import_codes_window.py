@@ -246,9 +246,28 @@ class ImportCodesWindow(QDialog):
         try:
             rows = parse_xlsx(path)
         except Exception as e:
+            # Если это прайс/barcode файл, автоматически отправляем его в каталог
+            # товаров и связываем строки с кодами ЧЗ по штрихкоду/GTIN.
+            try:
+                from product_catalog import parse_catalog, import_selected_catalog
+                products = parse_catalog(path)
+            except Exception:
+                products = {}
+            if products:
+                from PySide6.QtWidgets import QMessageBox
+                count = import_selected_catalog(self, path)
+                if count:
+                    self._parsed_rows = [{"gtin": g} for g in products]
+                    self.summary_label.setText(
+                        f"Загружен файл товаров: {len(products)} GTIN. "
+                        "Товары будут связаны с кодами ЧЗ при формировании пакетов."
+                    )
+                    self.btn_import.setEnabled(False)
+                    self.accept()
+                return
             log.error("Ошибка парсинга xlsx: %s", e)
             QMessageBox.critical(self, "Ошибка парсинга",
-                                 f"Не удалось прочитать файл:\n{e}")
+                                 f"Файл не распознан как КМ для поставщика или каталог товаров.\n{e}")
             return
 
         self._parsed_rows = rows

@@ -2434,7 +2434,11 @@ class AdminWindow(QWidget):
         )
         if not ok or not name.strip():
             return
-        name = name.strip().lower().replace(" ", "_")
+        from product_catalog import normalize_field_key
+        name = normalize_field_key(name)
+        if not name:
+            QMessageBox.warning(self, "Новое поле", "Введите имя поля из заголовка файла.")
+            return
 
         widgets = self._tpl_tab_widgets.get(tab_key)
         if not widgets:
@@ -2805,45 +2809,32 @@ class AdminWindow(QWidget):
         t.blockSignals(False)
 
     def _tpl_add_field_active_tab(self):
-        """Добавляет новое поле на активную вкладку шаблона через удобный выбор стандартных полей."""
+        """Добавляет поле, соответствующее ключу из каталога товаров."""
         tab_idx = self.tpl_tabs.currentIndex() if hasattr(self, "tpl_tabs") else 0
         tab_key = ["combined", "cz", "label"][tab_idx] if 0 <= tab_idx < 3 else "combined"
-
-        presets = [
-            ("name_ru — Наименование товара", "name_ru", "Наименование"),
-            ("model — Модель / Артикул", "model", "Модель"),
-            ("importer — Импортёр", "importer", "Импортёр"),
-            ("manufacturer — Производитель", "manufacturer", "Производитель"),
-            ("exp_date — Срок годности", "exp_date", "Срок годности"),
-            ("composition — Состав", "composition", "Состав"),
-            ("material — Материал", "material", "Материал"),
-            ("size_eu — Размер", "size_eu", "Размер"),
-            ("country — Страна производства", "country", "Страна"),
-            ("lot — Номер партии", "lot", "Партия"),
-            ("sn — Серийный номер", "sn", "SN"),
-            ("gtin — GTIN", "gtin", "GTIN"),
-            ("qty — Количество", "qty", "Кол-во"),
-            ("Своё текстовое поле...", "__custom__", ""),
-        ]
-        titles = [p[0] for p in presets]
-        choice, ok = QInputDialog.getItem(
+        name, ok = QInputDialog.getText(
             self, "Добавить поле на этикетку",
-            "Выберите поле для добавления на этикетку:",
-            titles, 0, False
+            "Имя столбца из файла (например: material, country, партия):"
         )
-        if not ok or not choice:
+        if not ok or not name.strip():
             return
-
-        sel = next((p for p in presets if p[0] == choice), presets[0])
-        if sel[1] == "__custom__":
-            self._tpl_add_field(tab_key)
+        from product_catalog import normalize_field_key
+        name = normalize_field_key(name)
+        if not name:
+            QMessageBox.warning(self, "Поле шаблона", "Введите имя поля из заголовка столбца.")
             return
-
-        name, default_label = sel[1], sel[2]
+        default_label, ok = QInputDialog.getText(
+            self, "Название на этикетке", "Подпись, которая будет напечатана:", text=name
+        )
+        if not ok:
+            return
         widgets = self._tpl_tab_widgets.get(tab_key)
         if not widgets:
             return
         t = widgets["fields"]
+        if any(t.item(row, 0) and t.item(row, 0).text() == name for row in range(t.rowCount())):
+            QMessageBox.information(self, "Поле шаблона", f"Поле «{name}» уже добавлено.")
+            return
         r = t.rowCount()
         t.insertRow(r)
 
@@ -2851,7 +2842,7 @@ class AdminWindow(QWidget):
         item_name.setFlags(item_name.flags() & ~Qt.ItemIsEditable)
         item_name.setData(Qt.UserRole, {"bold": False, "italic": False})
         t.setItem(r, 0, item_name)
-        t.setItem(r, 1, QTableWidgetItem("" if name == "name_ru" else default_label))
+        t.setItem(r, 1, QTableWidgetItem(default_label))
 
         chk = QCheckBox()
         wrap_chk = QWidget()
@@ -3798,11 +3789,11 @@ class AdminWindow(QWidget):
         toolbar2 = QHBoxLayout()
         toolbar2.setSpacing(8)
 
-        btn_import_xlsx = QPushButton("📥 Импорт xlsx (ЦРПТ)")
+        btn_import_xlsx = QPushButton("📥 Импорт КМ (ЦРПТ)")
         btn_import_xlsx.setProperty("primary", True)
         btn_import_xlsx.clicked.connect(self._import_codes_xlsx)
         toolbar2.addWidget(btn_import_xlsx)
-        btn_catalog = QPushButton("Данные товаров (Excel)")
+        btn_catalog = QPushButton("📦 Импорт Barcode / товаров")
         btn_catalog.clicked.connect(self._import_product_catalog)
         toolbar2.addWidget(btn_catalog)
 
