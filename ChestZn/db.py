@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS pool_codes (
     assigned_point TEXT,
     assigned_node_id TEXT,
     import_batch   TEXT,
+    package_id     TEXT,
     printed_at     TEXT,
     synced_at      TEXT,
     exported_at    TEXT,
@@ -287,6 +288,12 @@ CREATE TABLE IF NOT EXISTS scan_events (
     operator      TEXT,
     assignment_id TEXT,
     cz_code       TEXT,
+    barcode       TEXT,
+    batch_name    TEXT,
+    package_id    TEXT,
+    print_config  TEXT,
+    print_pid     INTEGER,
+    is_copy       INTEGER NOT NULL DEFAULT 0,
     gtin          TEXT,
     sn            TEXT,
     status        TEXT NOT NULL DEFAULT 'scanned',
@@ -296,6 +303,23 @@ CREATE TABLE IF NOT EXISTS scan_events (
     synced_at     TEXT,
     exported_at   TEXT
 );
+CREATE TABLE IF NOT EXISTS scanner_shift_snapshots (
+    node_id TEXT PRIMARY KEY, pc_name TEXT NOT NULL, revision INTEGER NOT NULL, rows_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pallet_batches (
+    batch_key TEXT PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL UNIQUE,
+    capacity INTEGER NOT NULL, printer_json TEXT NOT NULL, closed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS pallets (
+    code TEXT PRIMARY KEY, batch_key TEXT NOT NULL REFERENCES pallet_batches(batch_key),
+    number INTEGER NOT NULL, capacity INTEGER NOT NULL, label_job_id TEXT REFERENCES scan_events(id),
+    UNIQUE(batch_key, number)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_pallet ON pallets(batch_key) WHERE label_job_id IS NULL;
+CREATE TABLE IF NOT EXISTS pallet_contents (
+    pallet_code TEXT NOT NULL REFERENCES pallets(code), event_id TEXT NOT NULL UNIQUE REFERENCES scan_events(id)
+);
+CREATE INDEX IF NOT EXISTS idx_pallet_contents_code ON pallet_contents(pallet_code);
 CREATE INDEX IF NOT EXISTS idx_scan_events_scanner ON scan_events(scanner_id);
 CREATE INDEX IF NOT EXISTS idx_scan_events_synced  ON scan_events(synced_at);
 CREATE INDEX IF NOT EXISTS idx_scan_events_export  ON scan_events(exported_at);
@@ -764,6 +788,21 @@ def _migrate_computers_to_tables(conn):
 # ==========================================================
 # Обратная сборка points.computers_json из таблицы computers
 # ==========================================================
+def _migrate_missing_computer_ids(conn):
+    """Выдать ID старым компьютерам, зарегистрированным без первичного ключа."""
+    import uuid
+
+    rows = conn.execute("SELECT rowid AS legacy_rowid, id FROM computers WHERE id IS NULL OR id = ''").fetchall()
+    for row in rows:
+        computer_id = uuid.uuid4().hex
+        if row["id"] == "":
+            # Сохраняем связи с оборудованием при замене старого пустого ключа.
+            conn.execute("PRAGMA defer_foreign_keys = ON")
+            for table in ("printers", "scanners"):
+                conn.execute(f"UPDATE {table} SET computer_id = ? WHERE computer_id = ''", (computer_id,))
+        conn.execute("UPDATE computers SET id = ? WHERE rowid = ?", (computer_id, row["legacy_rowid"]))
+
+
 def sync_computers_json(conn, point_id: str = None):
     """
     Пересобрать legacy-поле points.computers_json из таблицы computers.
@@ -881,6 +920,10 @@ def _migrate_schema(conn):
         conn.execute("ALTER TABLE pool_codes ADD COLUMN used_point TEXT")
         log.info("Добавлена колонка pool_codes.used_point")
     # --- Привязка кода к узлу склада (синхронизация мастер -> склад) ---
+    if "package_id" not in cols:
+        conn.execute("ALTER TABLE pool_codes ADD COLUMN package_id TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_pool_package_gtin ON pool_codes(package_id, gtin, used)")
+
     if "assigned_node_id" not in cols:
         conn.execute("ALTER TABLE pool_codes ADD COLUMN assigned_node_id TEXT")
         log.info("Добавлена колонка pool_codes.assigned_node_id")
@@ -933,12 +976,25 @@ def _migrate_schema(conn):
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_computers_node ON computers(node_id)"
     )
+    _migrate_missing_computer_ids(conn)
     _migrate_computers_to_tables(conn)
     sync_computers_json(conn)
 
     # --- scan_events: отметка выгрузки в SQL Server ---
     cols = [r[1] for r in conn.execute(
         "PRAGMA table_info(scan_events)").fetchall()]
+    for column, definition in (
+        ("barcode", "TEXT"), ("batch_name", "TEXT"), ("package_id", "TEXT"),
+        ("print_config", "TEXT"), ("print_pid", "INTEGER"), ("is_copy", "INTEGER NOT NULL DEFAULT 0"),
+        ("pallet_batch_key", "TEXT"), ("scanner_uid", "TEXT"),
+        ("attempt_errors", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if column not in cols:
+            conn.execute(f"ALTER TABLE scan_events ADD COLUMN {column} {definition}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scan_events_print_queue "
+        "ON scan_events(status, printer_id) WHERE print_config IS NOT NULL"
+    )
     if "exported_at" not in cols:
         conn.execute("ALTER TABLE scan_events ADD COLUMN exported_at TEXT")
         log.info("Добавлена колонка scan_events.exported_at")

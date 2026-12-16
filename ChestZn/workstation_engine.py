@@ -1,34 +1,23 @@
-"""
-Dotmark — Высокопроизводительный многопоточный диспетчер рабочих мест (workstation_engine.py)
-Архитектурный принцип: 1 ПК = N независимых пар «Сканер_i <-> Принтер_i» (N сканеров = N принтеров).
+"""Сканеры и закреплённые принтеры Dotmark.
 
-Полная интеграция с актуальной версией репозитория Anndraq/ChestZn (operator_window.py и store.py):
-1. Перехват сканирования из любого режима подключения сканера:
-   - USB-HID (эмуляция клавиатуры): глобальный фильтр _GlobalScanEventFilter автоматически переводит фокус
-     в поле scan_input окна OperatorWindow при любом скане (даже если фокус был потерян) и автоматически
-     запускает do_scan() как по нажатию Enter, так и по таймеру 300 мс (если сканер настроен без суффикса Enter).
-   - COM / Bluetooth SPP / TCP (_ScannerWorkerThread): при получении штрихкода из потока сканера передаёт его
-     напрямую в scan_input -> OperatorWindow.do_scan(), чтобы карточка результата, DataMatrix, счётчики и
-     мини-журнал в окне оператора обновлялись при каждом скане.
-2. Сравнение отсканированного ШК со всеми кодами Честного Знака в базе (resolve_and_claim_cz_code):
-   - Перехватывает parse_foreign_barcode, Store.take_code и Store.process_scan в модулях store и operator_window.
-   - Отключает зашитый в store.py демо-GTIN «04600123456782».
-   - Сравнивает реально отсканированный ШК с таблицей gtin_map, колонкой pool_codes.gtin (13/14 цифр) и со всеми
-     полными строками кодов ЧЗ pool_codes.code.
-3. Действие по результату сравнения:
-   - Если связанный свободный код ЧЗ найден -> OperatorWindow.do_scan() вызывает _auto_print(), а PrintRouter
-     отправляет этот связанный код ЧЗ строго на привязанный к сканеру принтер.
-   - Если отсканированный ШК НЕ связан ни с одним ЧЗ в базе -> печать блокируется, карточка результата в
-     OperatorWindow (_show_result) загорается красным с текстом «Неизвестный ШК», всплывает Toast и окно QMessageBox.
+COM, Bluetooth SPP и TCP передают каждый считанный штрихкод с ID события и поста.
+Клавиатурный USB-HID использует поле оператора. Резерв кода и задание печати
+сохраняются в одной транзакции; очереди разных принтеров исполняются независимо.
 """
 
 import sys
 import time
 import re
 import json
+import os
 import socket
+from copy import copy
+from tempfile import NamedTemporaryFile
 import logging
 import threading
+from uuid import uuid4
+import print_jobs
+import scan_reporting
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -104,28 +93,96 @@ _LAST_SCAN_ERROR_INFO: Optional[str] = None
 _LAST_SCAN_ERROR_CODE: Optional[str] = None
 _LAST_SCAN_ERROR_TS: float = 0.0
 _LAST_ERROR_DIALOG_TS: float = 0.0
-_LAST_PROCESSED_SCAN_TEXT: str = ""
-_LAST_PROCESSED_SCAN_TS: float = 0.0
 
 # Константа тестовой печати из AdminWindow (разрешена без списания из пула)
 _ADMIN_TEST_PRINT_MARKER = "SN00000001\x1d91TEST\x1d92SAMPLE01"
 
 
+def _local_device_config() -> Path:
+    return Path(os.environ.get("APPDATA", Path.home())) / "ChestZn" / "devices_config.json"
+
+
 def _resolve_config_path(config_path: str = "devices_config.json") -> Path:
-    """
-    Находит путь к devices_config.json независимо от того, запущен ли проект из корня
-    решения Visual Studio (ChestZn/) или из папки пакета (ChestZn/ChestZn/).
-    """
-    p = Path(config_path)
-    if p.exists():
-        return p
-    here = Path(__file__).resolve().parent / p.name
-    if here.exists():
-        return here
-    sub = Path.cwd() / "ChestZn" / p.name
-    if sub.exists():
-        return sub
-    return here
+    """Предпочесть настройки этого ПК, сохранив чтение старых файлов."""
+    path = Path(config_path)
+    if path != Path("devices_config.json"):
+        return path
+    local = _local_device_config()
+    for candidate in (local, path, Path(__file__).resolve().parent / path, Path.cwd() / "ChestZn" / path):
+        if candidate.is_file():
+            return candidate
+    return local
+
+
+def load_scanner_bindings(config_path: str = "devices_config.json") -> Dict[str, str]:
+    path = _resolve_config_path(config_path)
+    data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    bindings = {
+        str(pair["scanner_port"]).strip().upper(): str(pair.get("printer_name") or "").strip()
+        for pair in (data.get("pairs") or []) if pair.get("scanner_port")
+    }
+    bindings.update({
+        str(key).strip().upper(): str(printer or "").strip()
+        for key, printer in (data.get("bindings") or {}).items()
+    })
+    return bindings
+
+
+def load_device_config() -> Dict[str, Any]:
+    path = _resolve_config_path()
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def _write_device_config(data) -> None:
+    target = _local_device_config()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(data, tmp, ensure_ascii=False, indent=2)
+        tmp_path.replace(target)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def save_hid_scanner(scanner_key: str) -> str:
+    data = load_device_config()
+    devices = data.setdefault("hid_scanners", {})
+    if scanner_key not in devices:
+        devices[scanner_key] = f"USB-HID сканер {len(devices) + 1}"
+        _write_device_config(data)
+    return devices[scanner_key]
+
+
+def forget_hid_scanner(scanner_key: str) -> None:
+    data = load_device_config()
+    for section in ("hid_scanners", "bindings", "bindings_operators"):
+        (data.get(section) or {}).pop(scanner_key, None)
+    _write_device_config(data)
+
+
+def save_scanner_binding(scanner_key: str, printer_name: str) -> None:
+    """Записать изменение одной пары, сохранив другие настройки постов."""
+    data = load_device_config()
+    scanner_key = scanner_key.strip().upper()
+    bindings = {
+        str(key).strip().upper(): value for key, value in (data.get("bindings") or {}).items()
+    }
+    # Пустое значение хранит явное снятие привязки, в том числе для старых пар.
+    bindings[scanner_key] = printer_name
+    data["bindings"] = bindings
+    _write_device_config(data)
+
+
+def find_windows_printer(name: str) -> Optional[Dict[str, Any]]:
+    """Найти конкретную очередь Windows по имени без подстановки соседнего принтера."""
+    from device_discovery import detect_local_printers
+    return next((
+        printer for printer in detect_local_printers(connected_only=False)
+        if str(printer.get("name") or "").strip().casefold() == name.casefold()
+    ), None)
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +197,7 @@ def clean_scanned_barcode(raw_barcode: str) -> str:
     if not raw_barcode:
         return ""
     s = str(raw_barcode).strip("\r\n\t ")
-    if len(s) > 3 and s.startswith("]") and s[1:3] in ("d2", "d1", "C1", "E0", "E4", "I1", "Q3"):
+    if len(s) > 3 and s.startswith("]") and s[1:3] in ("d2", "d1", "C0", "C1", "E0", "E4", "I1", "Q3"):
         s = s[3:]
     s = s.replace("_x001D_", "\x1d").lstrip("\x1d")
     return s.strip()
@@ -362,7 +419,9 @@ def _match_barcode_against_all_cz_in_python(
     id_expr: str,
     sn_expr: str,
     pt_expr: str,
-    point: Optional[str]
+    point: Optional[str],
+    scope_sql: str = "",
+    scope_params: tuple = (),
 ) -> Tuple[int, int, Optional[str], Optional[Dict[str, Any]]]:
     """
     Быстрое целевое сравнение отсканированного ШК с кодами ЧЗ в pool_codes:
@@ -380,16 +439,12 @@ def _match_barcode_against_all_cz_in_python(
             like_clauses.append("gtin LIKE ?")
             like_params.append(f"%{token}%")
 
-    if like_clauses:
-        where_sql = " WHERE " + " OR ".join(like_clauses[:16])
-        rows = conn.execute(
-            f"SELECT {id_expr}, code, gtin, {sn_expr}, used, {pt_expr} FROM pool_codes{where_sql} LIMIT 2000",
-            tuple(like_params[:16])
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            f"SELECT {id_expr}, code, gtin, {sn_expr}, used, {pt_expr} FROM pool_codes LIMIT 2000"
-        ).fetchall()
+    condition = " OR ".join(like_clauses[:16]) or "1"
+    rows = conn.execute(
+        f"SELECT {id_expr}, code, gtin, {sn_expr}, used, {pt_expr} "
+        f"FROM pool_codes WHERE ({condition}){scope_sql} LIMIT 2000",
+        (*like_params[:16], *scope_params),
+    ).fetchall()
 
     total_matching = 0
     free_rows: List[Dict[str, Any]] = []
@@ -443,7 +498,8 @@ def resolve_and_claim_cz_code(
     point: Optional[str] = None,
     claim: bool = True,
     allow_already_claimed: bool = False,
-    align_point_for_operator: bool = True
+    align_point_for_operator: bool = True,
+    scan_event: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Главный резолвер «Отсканированный ШК -> Код Честного Знака (DataMatrix)».
@@ -492,6 +548,35 @@ def resolve_and_claim_cz_code(
         try:
             with db.get_conn() as conn:
                 _ensure_fast_sqlite_indexes(conn)
+                if claim or (align_point_for_operator and point):
+                    conn.execute("BEGIN IMMEDIATE")
+                if scan_event and conn.execute(
+                    "SELECT 1 FROM scan_events WHERE id = ?", (scan_event["id"],)
+                ).fetchone():
+                    return {"ok": True, "duplicate": True}
+
+                if scan_event and scan_event["batch_name"]:
+                    from aggregation import batch_key
+                    key = batch_key(point, scan_event["batch_name"], scan_event["package_id"], scan_event["batch_gtin"])
+                    tracking = conn.execute("SELECT closed_at FROM pallet_batches WHERE batch_key=?", (key,)).fetchone()
+                    if tracking:
+                        if tracking["closed_at"]:
+                            return {"ok": False, "error_code": "BATCH_CLOSED", "info": "Партия уже закрыта."}
+                        scan_event["pallet_batch_key"] = key
+
+                scope_sql = ""
+                scope_params = []
+                if scan_event:
+                    if scan_event["package_id"]:
+                        scope_sql += " AND package_id = ?"
+                        scope_params.append(scan_event["package_id"])
+                    elif scan_event["batch_name"]:
+                        scope_sql += " AND import_batch = ?"
+                        scope_params.append(scan_event["batch_name"])
+                    if not scan_event["package_id"] and scan_event["batch_name"] and scan_event["batch_gtin"]:
+                        scope_sql += " AND LTRIM(TRIM(gtin), '0') = ?"
+                        scope_params.append(scan_event["batch_gtin"].lstrip("0"))
+
                 pool_cols = _get_table_columns(conn, "pool_codes")
                 pool_cols_lower = {c.lower(): c for c in pool_cols}
                 has_id = "id" in pool_cols_lower
@@ -513,10 +598,15 @@ def resolve_and_claim_cz_code(
                 ph_exact = ",".join(["?"] * len(exact_variants))
                 exact_row = conn.execute(
                     f"SELECT {id_expr}, code, gtin, {sn_expr}, used, {pr_expr}, {pt_expr} "
-                    f"FROM pool_codes WHERE code IN ({ph_exact}) LIMIT 1",
-                    tuple(exact_variants)
+                    f"FROM pool_codes WHERE code IN ({ph_exact}){scope_sql} LIMIT 1",
+                    (*exact_variants, *scope_params)
                 ).fetchone()
 
+                if exact_row is None and scan_event and scope_params and conn.execute(
+                    f"SELECT 1 FROM pool_codes WHERE code IN ({ph_exact}) LIMIT 1", tuple(exact_variants),
+                ).fetchone():
+                    return {"ok": False, "error_code": "CODE_WRONG_BATCH",
+                            "info": "Этот код маркировки относится к другой партии."}
                 if exact_row is not None:
                     r_dict = dict(exact_row) if hasattr(exact_row, "keys") else {
                         "id": exact_row[0], "code": exact_row[1], "gtin": exact_row[2],
@@ -532,7 +622,6 @@ def resolve_and_claim_cz_code(
                                 )
                             else:
                                 conn.execute("UPDATE pool_codes SET used = 1 WHERE code = ?", (r_dict["code"],))
-                            conn.commit()
                         _LAST_SCAN_ERROR_INFO = None
                         return {
                             "ok": True,
@@ -556,15 +645,13 @@ def resolve_and_claim_cz_code(
                                 )
                             else:
                                 conn.execute("UPDATE pool_codes SET used = 1 WHERE code = ?", (r_dict["code"],))
-                            conn.commit()
                         elif align_point_for_operator and point and has_assigned_point and r_dict.get("assigned_point") != point:
                             conn.execute(
                                 "UPDATE pool_codes SET assigned_point = ? WHERE code = ?",
                                 (point, r_dict["code"])
                             )
-                            conn.commit()
                         _LAST_SCAN_ERROR_INFO = None
-                        return {
+                        result = {
                             "ok": True,
                             "id": r_dict["id"],
                             "code": r_dict["code"],
@@ -574,7 +661,13 @@ def resolve_and_claim_cz_code(
                             "barcode": raw_barcode,
                             "info": f"Связан с ЧЗ (GTIN {r_dict['gtin']}, SN {r_dict.get('sn')})",
                         }
+                        if scan_event:
+                            print_jobs.enqueue(conn, scan_event, result)
+                        return result
                     else:
+                        if scan_event:
+                            return {"ok": False, "error_code": "CODE_ALREADY_USED",
+                                    "info": "Этот код маркировки уже выдан."}
                         g_from_row = str(r_dict.get("gtin") or "").strip()
                         if g_from_row and g_from_row not in candidates:
                             candidates.insert(0, g_from_row)
@@ -614,7 +707,8 @@ def resolve_and_claim_cz_code(
                     where_parts.append(f"LTRIM(TRIM(gtin), '0') IN ({ph_strip})")
                     sql_params.extend(stripped_digits)
 
-                where_expr = "(" + " OR ".join(where_parts) + ")"
+                where_expr = "(" + " OR ".join(where_parts) + ")" + scope_sql
+                sql_params.extend(scope_params)
 
                 stat_row = conn.execute(
                     f"SELECT COUNT(*) AS total_cnt, "
@@ -667,7 +761,8 @@ def resolve_and_claim_cz_code(
                 # ШАГ 4: Если по колонке gtin совпадений не нашлось — сравниваем ШК со ВСЕМИ кодами ЧЗ (pool_codes.code)
                 if total_cnt == 0:
                     total_cnt, free_cnt, matched_gtin, f_dict = _match_barcode_against_all_cz_in_python(
-                        conn, candidates, stripped_digits, id_expr, sn_expr, pt_expr, point
+                        conn, candidates, stripped_digits, id_expr, sn_expr, pt_expr, point,
+                        scope_sql, tuple(scope_params),
                     )
 
                 if total_cnt == 0:
@@ -709,7 +804,6 @@ def resolve_and_claim_cz_code(
                             "UPDATE pool_codes SET used = 1 WHERE code = ?",
                             (f_dict["code"],)
                         )
-                    conn.commit()
                     logger.info(
                         "[CZResolver] ШК «%s» успешно связан с кодом ЧЗ (GTIN=%s, SN=%s)",
                         short_display, f_dict["gtin"], f_dict.get("sn")
@@ -719,11 +813,9 @@ def resolve_and_claim_cz_code(
                         "UPDATE pool_codes SET assigned_point = ? WHERE code = ?",
                         (point, f_dict["code"])
                     )
-                    conn.commit()
-
                 _LAST_SCAN_ERROR_INFO = None
                 _LAST_SCAN_ERROR_CODE = None
-                return {
+                result = {
                     "ok": True,
                     "id": f_dict["id"],
                     "code": f_dict["code"],
@@ -733,6 +825,9 @@ def resolve_and_claim_cz_code(
                     "barcode": raw_barcode,
                     "info": f"Связан с ЧЗ (GTIN {f_dict['gtin']}, SN {f_dict.get('sn')})",
                 }
+                if scan_event:
+                    print_jobs.enqueue(conn, scan_event, result)
+                return result
 
         except Exception as e:
             logger.exception("Ошибка БД при связывании ШК %s с ЧЗ: %s", short_display, e)
@@ -907,15 +1002,19 @@ def resolve_bound_printer_for_scan(
         except Exception as e:
             logger.error("Ошибка чтения %s при выборе принтера: %s", p, e)
 
+    if scanner_hint:
+        key = str(scanner_hint).strip().upper()
+        for scanner, printer_name in bindings.items():
+            if scanner.strip().upper() == key:
+                return printer_name or None
+        pair = _ENGINE_INSTANCE.get_scanner_pair(key) if _ENGINE_INSTANCE is not None else None
+        return (pair.printer_name or None) if pair else None
+
     if bindings:
-        for candidate in (scanner_hint, _LAST_ACTIVE_SCANNER_KEY):
-            if candidate:
-                if candidate in bindings and bindings[candidate]:
-                    return bindings[candidate]
-                cand_up = str(candidate).strip().upper()
-                for k, v in bindings.items():
-                    if k.strip().upper() == cand_up and v:
-                        return v
+        key = str(_LAST_ACTIVE_SCANNER_KEY or "").strip().upper()
+        for scanner, printer_name in bindings.items():
+            if scanner.strip().upper() == key and printer_name:
+                return printer_name
 
         op_win = _find_operator_window()
         if op_win is not None:
@@ -976,38 +1075,6 @@ def resolve_bound_printer_for_scan(
     return None
 
 
-def _trigger_operator_scan(barcode_text: str, scanner_key: Optional[str] = None):
-    """
-    Передаёт отсканированный штрихкод в окно оператора (OperatorWindow.scan_input -> do_scan),
-    чтобы при любом способе сканирования (USB-HID без фокуса, USB-HID без Enter, COM-порт)
-    срабатывал полный цикл проверки ШК -> ЧЗ, обновления карточки результата и печати!
-    """
-    global _LAST_ACTIVE_SCANNER_KEY, _LAST_PROCESSED_SCAN_TEXT, _LAST_PROCESSED_SCAN_TS
-    clean_s = clean_scanned_barcode(barcode_text)
-    if not clean_s:
-        return
-
-    now = time.time()
-    if clean_s == _LAST_PROCESSED_SCAN_TEXT and (now - _LAST_PROCESSED_SCAN_TS) < 1.0:
-        return
-    _LAST_PROCESSED_SCAN_TEXT = clean_s
-    _LAST_PROCESSED_SCAN_TS = now
-
-    if scanner_key:
-        _LAST_ACTIVE_SCANNER_KEY = scanner_key
-
-    op_win = _find_operator_window()
-    if op_win is not None and hasattr(op_win, "scan_input") and hasattr(op_win, "do_scan"):
-        try:
-            op_win.scan_input.blockSignals(True)
-            op_win.scan_input.setText(clean_s)
-            op_win.scan_input.blockSignals(False)
-            op_win.do_scan(mode="auto")
-            return
-        except Exception as e:
-            logger.error("Ошибка вызова op_win.do_scan: %s", e)
-
-
 class _GlobalScanEventFilter(QObject):
     """
     Глобальный фильтр событий клавиатуры для OperatorWindow:
@@ -1034,10 +1101,15 @@ class _GlobalScanEventFilter(QObject):
         op_win = _find_operator_window()
         if op_win is None or not op_win.isVisible():
             return False, None, None
+        if QApplication.activeModalWidget() is not None:
+            return False, None, None
         active_win = QApplication.activeWindow()
         if active_win is not None and type(active_win).__name__ in (
             "AdminWindow", "SQLServerConfigDialog", "AssignPrinterDialog", "QMessageBox"
         ):
+            return False, None, None
+        raw_input = getattr(op_win, "hid_scanners", None)
+        if raw_input and (raw_input.enabled or raw_input.enrolled):
             return False, None, None
         scan_input = getattr(op_win, "scan_input", None) or getattr(op_win, "input_code", None)
         return True, op_win, scan_input
@@ -1053,7 +1125,7 @@ class _GlobalScanEventFilter(QObject):
             logger.info("[GlobalScanFilter] Автозапуск do_scan по завершению пачки символов сканера: %s", text)
             self._burst_count = 0
             if hasattr(op_win, "do_scan"):
-                op_win.do_scan(mode="auto")
+                op_win.do_scan(mode="auto", scanner_key="USB-HID")
 
     def eventFilter(self, obj, event):
         if not PYSIDE_AVAILABLE or QEvent is None:
@@ -1082,7 +1154,7 @@ class _GlobalScanEventFilter(QObject):
                     if key in (Qt.Key_Return, Qt.Key_Enter):
                         if scan_input.text().strip() and hasattr(op_win, "do_scan"):
                             scan_input.setFocus()
-                            op_win.do_scan(mode="auto")
+                            op_win.do_scan(mode="auto", scanner_key="USB-HID")
                             return True
                     elif text_ch and text_ch.isprintable() and key not in (Qt.Key_F2, Qt.Key_F5, Qt.Key_F9, Qt.Key_Escape):
                         scan_input.setFocus()
@@ -1096,7 +1168,11 @@ class _GlobalScanEventFilter(QObject):
                     if key in (Qt.Key_Return, Qt.Key_Enter):
                         if self._auto_timer is not None:
                             self._auto_timer.stop()
+                        is_hid_scan = self._burst_count >= 6 and len(scan_input.text().strip()) >= 8
                         self._burst_count = 0
+                        if is_hid_scan:
+                            op_win.do_scan(mode="auto", scanner_key="USB-HID")
+                            return True
                     elif text_ch and text_ch.isprintable():
                         if self._auto_timer is not None:
                             self._auto_timer.start()
@@ -1383,11 +1459,11 @@ def delete_operator(operator_id: int) -> Dict[str, Any]:
         return {"ok": False, "info": str(e)}
 
 
-def get_last_active_scanner_label(mode: str = "auto") -> str:
+def get_last_active_scanner_label(mode: str = "auto", scanner_key: Optional[str] = None) -> str:
     """Возвращает человекочитаемое имя активного сканера/поста для отчётности."""
     if str(mode or "").lower() == "manual":
         return "Ручной ввод"
-    key = str(_LAST_ACTIVE_SCANNER_KEY or "").strip()
+    key = str(scanner_key or _LAST_ACTIVE_SCANNER_KEY or "").strip()
     if key:
         try:
             p = _resolve_config_path("devices_config.json")
@@ -1498,6 +1574,13 @@ def install_global_print_router(config_path: str = "devices_config.json"):
 
         is_admin_test = (_ADMIN_TEST_PRINT_MARKER in code_str) or bool(cfg_copy.get("_is_test_print"))
         already_verified_cz = bool(cfg_copy.pop("_verified_cz_code", False))
+        fixed_printer = bool(cfg_copy.pop("_fixed_printer", False))
+        if fixed_printer and not (cfg_copy.get("printer_ip") or cfg_copy.get("ip")):
+            target = str(cfg_copy.get("printer_name") or cfg_copy.get("name") or "").strip()
+            device = find_windows_printer(target) if target else None
+            if not device or not device.get("online"):
+                return {"ok": False, "error_code": "PRINTER_OFFLINE",
+                        "info": f"Назначенный принтер недоступен: {target or 'не выбран'}"}
 
         claimed_here = False
         resolved_info: Optional[Dict[str, Any]] = None
@@ -1530,7 +1613,9 @@ def install_global_print_router(config_path: str = "devices_config.json"):
                 claimed_here = not resolved_info.get("already_in_pool", False)
 
         scanner_hint = cfg_copy.get("_scanner_key") or cfg_copy.get("com_port")
-        bound_printer = resolve_bound_printer_for_scan(scanner_hint=scanner_hint, config_path=config_path)
+        bound_printer = None if fixed_printer else resolve_bound_printer_for_scan(
+            scanner_hint=scanner_hint, config_path=config_path
+        )
 
         if bound_printer:
             lang = detect_lang_fn(bound_printer)
@@ -1662,7 +1747,7 @@ class _ScannerWorkerThread(QThread):
     Выделенный фоновый поток непрерывного чтения конкретного сканера.
     Поддерживает сканеры как с суффиксом CR/LF, так и без суффикса (по таймауту 80 мс).
     """
-    barcode_received = Signal(int, str)      # pair_id, barcode_text
+    barcode_received = Signal(int, str, str)  # pair_id, barcode_text, event_id
     status_changed = Signal(int, str, bool)  # pair_id, status_text, is_alive
 
     def __init__(self, pair_cfg: DevicePairConfig, parent=None):
@@ -1670,9 +1755,6 @@ class _ScannerWorkerThread(QThread):
         self.pair_cfg = pair_cfg
         self.pair_id = pair_cfg.pair_id
         self._running = True
-        self._last_barcode = ""
-        self._last_scan_time = 0.0
-        self.debounce_sec = 1.2
 
     def stop(self):
         self._running = False
@@ -1773,26 +1855,23 @@ class _ScannerWorkerThread(QThread):
                 sock.settimeout(1.0)
                 self.status_changed.emit(self.pair_id, f"В сети ({host})", True)
 
-                buf = ""
+                buf = b""
                 while self._running:
                     try:
                         data = sock.recv(1024)
-                        if not data:
-                            break
-                        buf += data.decode("utf-8", errors="replace")
-                        while "\n" in buf or "\r" in buf:
-                            lines = re.split(r'[\r\n]+', buf)
-                            if len(lines) > 1:
-                                code = lines[0].strip()
-                                buf = "\n".join(lines[1:])
-                                if code:
-                                    self._dispatch_barcode(code)
                     except socket.timeout:
                         if buf.strip():
-                            code = buf.strip()
-                            buf = ""
-                            self._dispatch_barcode(code)
+                            self._dispatch_barcode(buf.decode("utf-8", errors="replace").strip())
+                        buf = b""
                         continue
+                    if not data:
+                        if buf.strip():
+                            self._dispatch_barcode(buf.decode("utf-8", errors="replace").strip())
+                        break
+                    *frames, buf = re.split(br"[\r\n]+", buf + data)
+                    for frame in frames:
+                        if frame.strip():
+                            self._dispatch_barcode(frame.decode("utf-8", errors="replace").strip())
             except Exception as e:
                 if self._running:
                     self.status_changed.emit(self.pair_id, f"Ошибка TCP {host}: {e}", False)
@@ -1802,73 +1881,47 @@ class _ScannerWorkerThread(QThread):
                     sock.close()
 
     def _dispatch_barcode(self, raw_code: str):
-        global _LAST_ACTIVE_SCANNER_KEY
-        now = time.time()
-        if raw_code == self._last_barcode and (now - self._last_scan_time) < self.debounce_sec:
-            logger.debug("Дублирующий скан от пары #%d отброшен: %s", self.pair_id, raw_code)
-            return
-
-        self._last_barcode = raw_code
-        self._last_scan_time = now
-        _LAST_ACTIVE_SCANNER_KEY = self.pair_cfg.scanner_port
-        logger.info("Пара #%d [Сканер %s] принял ШК: %s", self.pair_id, self.pair_cfg.scanner_port, raw_code)
-        self.barcode_received.emit(self.pair_id, raw_code)
+        # Один завершённый кадр — одно событие. Одинаковый ШК бывает на разных товарах.
+        self.barcode_received.emit(self.pair_id, raw_code, uuid4().hex)
 
 
-# ---------------------------------------------------------------------------
-# 7. АСИНХРОННЫЙ ВОРКЕР ПЕЧАТИ (_AsyncPrintTask)
-# ---------------------------------------------------------------------------
-
-class _AsyncPrintTask(QRunnable):
-    """
-    Фоновая неблокирующая отправка связанного кода ЧЗ на физический термопринтер конкретной пары
-    """
-    def __init__(
-        self,
-        pair_cfg: DevicePairConfig,
-        datamatrix_code: str,
-        cz_meta: Dict[str, Any],
-        on_finished_callback
-    ):
+class _PrintJobTask(QRunnable):
+    def __init__(self, job, finished):
         super().__init__()
-        self.pair_cfg = pair_cfg
-        self.datamatrix_code = datamatrix_code
-        self.cz_meta = cz_meta
-        self.callback = on_finished_callback
+        self.job = job
+        self.finished = finished
 
     def run(self):
-        pair_id = self.pair_cfg.pair_id
+        from printer import print_code
+
+        job = self.job
         try:
-            from printer import print_code
-
-            p_config = {
-                "_scanner_key": self.pair_cfg.scanner_port,
-                "_verified_cz_code": True,
-                "printer_name": self.pair_cfg.printer_name,
-                "name": self.pair_cfg.printer_name,
-                "printer_ip": self.pair_cfg.printer_ip,
-                "ip": self.pair_cfg.printer_ip,
-                "printer_port": self.pair_cfg.printer_port,
-                "port": self.pair_cfg.printer_port,
-                "printer_lang": self.pair_cfg.printer_lang,
-                "lang": self.pair_cfg.printer_lang,
-                "label_width_mm": self.pair_cfg.label_w,
-                "label_height_mm": self.pair_cfg.label_h,
-                "dpi": self.pair_cfg.dpi,
-                "copies": 1
-            }
-
-            res = print_code(self.datamatrix_code, p_config)
-            success = res.get("ok", False) if isinstance(res, dict) else bool(res)
-            msg = res.get("info", "Успешно") if isinstance(res, dict) else str(res)
-
-            if self.callback:
-                self.callback(pair_id, success, msg, self.cz_meta)
-
-        except Exception as e:
-            logger.exception("Ошибка отправки задания на принтер пары #%d: %s", pair_id, e)
-            if self.callback:
-                self.callback(pair_id, False, str(e), self.cz_meta)
+            config = json.loads(job["print_config"])
+            config.update(
+                _fixed_printer=True, _verified_cz_code=True, gtin=job["gtin"], sn=job["sn"],
+                shk=config.get("shk") or job["barcode"],
+            )
+            if config.get("group_label"):
+                from printer import print_pallet_label
+                device = find_windows_printer(config["printer_name"]) if config.get("printer_name") else None
+                if not config.get("printer_ip") and not (device and device.get("online")):
+                    result = {"ok": False, "info": "Принтер палет недоступен."}
+                else:
+                    result = print_pallet_label(job["cz_code"], config)
+            else:
+                result = print_code(job["cz_code"], config)
+            success = bool(result.get("ok"))
+            message = str(result.get("info") or "")
+        except Exception as exc:
+            logger.exception("Ошибка отправки задания печати %s", job["id"])
+            success, message = False, str(exc)
+        try:
+            updated = print_jobs.finish(job["id"], success, message)
+        except Exception:
+            logger.exception("Не удалось сохранить результат печати %s", job["id"])
+            return
+        if updated:
+            self.finished.emit(updated)
 
 
 # ---------------------------------------------------------------------------
@@ -1882,7 +1935,7 @@ class WorkstationEngine(QObject):
     pair_updated = Signal(int, dict)                    # pair_id, stats_dict
     code_processed = Signal(int, str, str)              # pair_id, barcode, status
     ui_notification = Signal(str, str, bool)            # message, level, show_dialog
-    _print_done_internal = Signal(int, bool, str, dict) # pair_id, success, msg, cz_meta
+    print_job_finished = Signal(dict)
 
     def __init__(self, store_instance=None, parent=None):
         super().__init__(parent)
@@ -1892,10 +1945,11 @@ class WorkstationEngine(QObject):
         self.store = store_instance
         self.pairs: Dict[int, DevicePairConfig] = {}
         self.threads: Dict[int, _ScannerWorkerThread] = {}
-        self.thread_pool = QThreadPool.globalInstance()
+        self.thread_pool = QThreadPool(self)
+        self.thread_pool.setMaxThreadCount(max(10, self.thread_pool.maxThreadCount()))
 
         self.ui_notification.connect(self._on_ui_notification)
-        self._print_done_internal.connect(self._on_print_finished_main_thread)
+        self.print_job_finished.connect(self._on_print_job_finished)
 
         self._attach_store_and_operator_hooks()
         install_global_print_router()
@@ -1905,6 +1959,11 @@ class WorkstationEngine(QObject):
             self._printer_watcher_timer.setInterval(5000)
             self._printer_watcher_timer.timeout.connect(self._check_live_printer_tick)
             self._printer_watcher_timer.start()
+            print_jobs.recover_interrupted()
+            self._print_queue_timer = QTimer(self)
+            self._print_queue_timer.setInterval(1000)
+            self._print_queue_timer.timeout.connect(self.pump_print_queue)
+            self._print_queue_timer.start()
 
     def _attach_store_and_operator_hooks(self):
         """
@@ -2040,19 +2099,16 @@ class WorkstationEngine(QObject):
         install_global_print_router(config_path=config_path)
 
         p = _resolve_config_path(config_path)
+        bindings = {}
+        hid_scanners = {}
+        operators = {}
         if p.exists():
             try:
                 with open(p, "r", encoding="utf-8") as f:
                     data = json.load(f)
-
                 bindings = data.get("bindings") or {}
-                if bindings:
-                    try:
-                        from master_devices_window import sync_bindings_to_system
-                        sync_bindings_to_system(bindings=bindings, store=self.store)
-                    except Exception as sync_err:
-                        logger.debug("Ошибка вызова sync_bindings_to_system: %s", sync_err)
-
+                hid_scanners = data.get("hid_scanners") or {}
+                operators = data.get("bindings_operators") or {}
                 cfg_pairs = data.get("pairs", [])
                 if cfg_pairs:
                     self.pairs.clear()
@@ -2100,8 +2156,56 @@ class WorkstationEngine(QObject):
             except Exception as e:
                 logger.debug("Ошибка чтения сканеров из Store: %s", e)
 
+        for key, name in hid_scanners.items():
+            pair = self.register_hid_scanner(key, name)
+            operator = operators.get(key) or {}
+            pair.operator_name = str(operator.get("operator_name") or "")
+            pair.operator_id = int(operator.get("operator_id") or 0)
+        for scanner_key, printer_name in bindings.items():
+            self._set_pair_printer(scanner_key, printer_name or "")
         logger.info("Активно %d рабочих пар сканер->принтер", len(self.pairs))
         return len(self.pairs)
+
+    def get_scanner_pair(self, scanner_key: str) -> Optional[DevicePairConfig]:
+        key = scanner_key.strip().upper()
+        return next((pair for pair in self.pairs.values() if pair.scanner_port.strip().upper() == key), None)
+
+    def register_hid_scanner(self, key, name):
+        pair = self.get_scanner_pair(key)
+        if pair is None:
+            pair = DevicePairConfig(max(self.pairs, default=0) + 1, name, "usb-hid", key, "")
+            self.register_pair(pair)
+        return pair
+
+    def _set_pair_printer(self, scanner_key: str, printer_name: str) -> Optional[DevicePairConfig]:
+        key = scanner_key.strip().upper()
+        pair = self.get_scanner_pair(key)
+        if pair is None:
+            if not (re.fullmatch(r"COM\d+", key) and printer_name):
+                return None
+            pair_id = max(self.pairs, default=0) + 1
+            pair = DevicePairConfig(pair_id, f"Пост {key}", "usb-com", key, printer_name)
+            self.register_pair(pair)
+        elif pair.printer_name != printer_name:
+            pair.printer_name = printer_name
+            pair.printer_ip = ""
+            pair.printer_lang = "auto"
+        return pair
+
+    def update_printer_binding(self, scanner_key: str, printer_name: str) -> None:
+        """Переключить только выбранную пару; действующие читатели портов продолжают работу."""
+        pair = self._set_pair_printer(scanner_key, printer_name)
+        if pair is not None:
+            if pair.enabled and pair.scanner_type != "usb-hid" and pair.pair_id not in self.threads:
+                self._start_scanner_thread(pair)
+            self._notify_pair_update(pair.pair_id)
+
+    def _start_scanner_thread(self, pair: DevicePairConfig) -> None:
+        thread = _ScannerWorkerThread(pair, self)
+        thread.barcode_received.connect(self.handle_incoming_scan)
+        thread.status_changed.connect(self._on_scanner_status_changed)
+        self.threads[pair.pair_id] = thread
+        thread.start()
 
     def _check_live_printer_tick(self):
         """Периодический опрос физического подключения принтера (каждые 2 сек) для авто-разблокировки сканирования."""
@@ -2117,16 +2221,9 @@ class WorkstationEngine(QObject):
         self.load_pairs_from_config("devices_config.json")
         self.stop_all()
 
-        for pair_id, cfg in self.pairs.items():
-            if not cfg.enabled:
-                continue
-
-            th = _ScannerWorkerThread(cfg, self)
-            th.barcode_received.connect(self.handle_incoming_scan)
-            th.status_changed.connect(self._on_scanner_status_changed)
-            self.threads[pair_id] = th
-            th.start()
-            logger.info("Запущен поток сканера для пары #%d (%s -> %s)", pair_id, cfg.scanner_port, cfg.printer_name)
+        for cfg in self.pairs.values():
+            if cfg.enabled and cfg.scanner_type != "usb-hid":
+                self._start_scanner_thread(cfg)
         try:
             update_operator_printer_badge()
         except Exception:
@@ -2139,20 +2236,13 @@ class WorkstationEngine(QObject):
         self.threads.clear()
         logger.info("Все потоки оборудования остановлены")
 
-    @Slot(int, str)
-    def handle_incoming_scan(self, pair_id: int, scanned_barcode: str):
-        """
-        Обработка скана с пары #i (COM / Bluetooth SPP / TCP сканер):
-        1. Если открыто окно OperatorWindow — направляет скан в scan_input -> do_scan(),
-           чтобы обновились карточка результата, счётчики и мини-журнал, а печать ушла на Принтер_i!
-        2. Если OperatorWindow недоступно — выполняет прямую проверку ШК -> ЧЗ и печать на Принтер_i.
-        """
-        global _LAST_ACTIVE_SCANNER_KEY
+    @Slot(int, str, str)
+    def handle_incoming_scan(self, pair_id: int, scanned_barcode: str, event_id=None):
+        """Поставить скан отдельного COM/TCP-поста в очередь без общего поля ввода."""
         pair = self.pairs.get(pair_id)
         if not pair:
             return
 
-        _LAST_ACTIVE_SCANNER_KEY = pair.scanner_port
         # Проверка: не отсканирован ли персональный бэйдж оператора (OP-XXXX)
         op_badge = find_operator_by_badge(scanned_barcode)
         if op_badge is not None:
@@ -2173,148 +2263,132 @@ class WorkstationEngine(QObject):
             _notify_operator_ui(f"Пост {pair.name}: вошёл {pair.operator_name}", "ok", show_dialog=False)
             return
 
+        config = {
+            "printer_name": pair.printer_name, "printer_ip": pair.printer_ip,
+            "printer_port": pair.printer_port, "printer_lang": pair.printer_lang,
+            "label_width_mm": pair.label_w, "label_height_mm": pair.label_h, "dpi": pair.dpi, "copies": 1,
+        }
+        outcome = self.submit_scan(
+            scanned_barcode, pair.scanner_port, config, event_id=event_id,
+            operator=pair.operator_name or pair.name,
+        )
+        if outcome.get("duplicate"):
+            return
+        if outcome.get("pallet"):
+            pair.last_status = outcome["info"]
+            self._notify_pair_update(pair_id)
+            return
         pair.scans_count += 1
         pair.last_barcode = scanned_barcode
         pair.last_active_time = time.time()
-
-        op_win = _find_operator_window()
-        # Если 1 пара — работаем через привычное окно оператора; если 2+ поста — параллельная печать по постам без конфликта фокуса!
-        if op_win is not None and len(self.pairs) <= 1 and hasattr(op_win, "scan_input") and hasattr(op_win, "do_scan"):
-            _trigger_operator_scan(scanned_barcode, scanner_key=pair.scanner_port)
-            self._notify_pair_update(pair_id)
-            return
-
-        cz_res = self._resolve_datamatrix_code_full(pair_id, scanned_barcode)
-
-        if not cz_res.get("ok"):
-            err_msg = cz_res.get("info") or f"Неизвестный ШК ({scanned_barcode}): не удалось связать с ЧЗ"
-            err_code = cz_res.get("error_code", "UNKNOWN_BARCODE")
-
-            pair.errors_count += 1
-            pair.last_status = err_msg
-            if self.store is not None:
-                try:
-                    self.store.increment_counter("errors")
-                    self.store.log(
-                        "Неизвестный ШК" if err_code == "UNKNOWN_BARCODE" else "Нет свободных кодов ЧЗ",
-                        point=getattr(self.store, "current_point", "T-01"),
-                        operator=pair.name,
-                        gtin=cz_res.get("gtin") or clean_scanned_barcode(scanned_barcode)[:14],
-                        sn="—",
-                        result=err_msg
-                    )
-                except Exception as log_err:
-                    logger.debug("Ошибка записи в журнал Store: %s", log_err)
-
-            self._notify_pair_update(pair_id)
-            self.code_processed.emit(pair_id, scanned_barcode, err_code)
-            _notify_operator_ui(err_msg, "err", show_dialog=True)
-            return
-
-        dm_code = cz_res["code"]
-        if self.store is not None:
-            try:
-                self.store.increment_counter("scans")
-            except Exception:
-                pass
-
-        pair.last_status = f"Печать ЧЗ (GTIN {cz_res.get('gtin')}) на {pair.printer_name}..."
-        self._notify_pair_update(pair_id)
-
-        if self.store is not None:
-            try:
-                t_code = self.store.get_setting("active_batch_template_code") or ""
-                if t_code:
-                    cz_res["template_code"] = str(t_code)
-            except Exception:
-                pass
-        task = _AsyncPrintTask(
-            pair_cfg=pair,
-            datamatrix_code=dm_code,
-            cz_meta=cz_res,
-            on_finished_callback=self._on_print_finished_worker
-        )
-        self.thread_pool.start(task)
-
-    def _resolve_datamatrix_code_full(self, pair_id: int, barcode: str) -> Dict[str, Any]:
-        """Полное связывание отсканированного ШК с кодом Честного Знака из БД."""
-        point = getattr(self.store, "current_point", None) if self.store is not None else None
-        return resolve_and_claim_cz_code(barcode, store=self.store, point=point, claim=True)
-
-    def _resolve_datamatrix_code(self, pair_id: int, barcode: str) -> Optional[str]:
-        """Совместимая обёртка: возвращает строку кода ЧЗ или None, если ШК неизвестен."""
-        res = self._resolve_datamatrix_code_full(pair_id, barcode)
-        return res.get("code") if res.get("ok") else None
-
-    def _on_print_finished_worker(self, pair_id: int, success: bool, message: str, cz_meta: Dict[str, Any]):
-        """Промежуточный коллбэк из фонового потока печати -> пересылка в главный поток Qt."""
-        self._print_done_internal.emit(pair_id, success, message, cz_meta or {})
-
-    @Slot(int, bool, str, dict)
-    def _on_print_finished_main_thread(self, pair_id: int, success: bool, message: str, cz_meta: Dict[str, Any]):
-        """Коллбэк завершения печати в главном потоке приложения."""
-        pair = self.pairs.get(pair_id)
-        if not pair:
-            return
-
-        dm_code = cz_meta.get("code", "")
-        gtin = cz_meta.get("gtin", "")
-        sn = cz_meta.get("sn", "")
-        point = cz_meta.get("point") or (getattr(self.store, "current_point", "T-01") if self.store else "T-01")
-
-        if success:
-            pair.prints_count += 1
-            pair.last_status = f"Напечатан ЧЗ (GTIN {gtin}, SN {sn}) на {pair.printer_name}"
-            status_tag = "УСПЕХ"
-
-            if self.store is not None and dm_code:
-                try:
-                    self.store.mark_printed(dm_code, point=point)
-                    self.store.increment_counter("prints")
-                    self.store.log(
-                        "Печать этикетки ЧЗ",
-                        point=point,
-                        operator=pair.name,
-                        gtin=gtin,
-                        sn=sn,
-                        result=f"успех ({pair.printer_name})"
-                    )
-                    record_scanner_stat(
-                        scanner_name=f"{pair.name} ({pair.scanner_port})" if pair.scanner_port else pair.name,
-                        printer_name=pair.printer_name,
-                        point_id=point,
-                        gtin=gtin,
-                        sn=sn,
-                        status="ok",
-                        operator_name=getattr(pair, "operator_name", "") or pair.name,
-                    )
-                except Exception as e:
-                    logger.debug("Ошибка обновления статуса напечатанного кода в Store: %s", e)
-
-            _notify_operator_ui(f"✓ Напечатан ЧЗ (GTIN {gtin}, SN {sn}) → {pair.printer_name}", "ok", show_dialog=False)
+        if outcome.get("ok"):
+            pair.last_status = "Этикетка в очереди печати"
         else:
             pair.errors_count += 1
-            pair.last_status = f"Ошибка принтера ({pair.printer_name}): {message}"
-            status_tag = "ОШИБКА"
+            pair.last_status = outcome.get("info") or "Ошибка сканирования"
+            self.code_processed.emit(pair_id, scanned_barcode, outcome.get("error_code", "ERROR"))
+        self._notify_pair_update(pair_id)
 
+    def submit_scan(self, barcode, scanner_key, config, *, event_id=None, operator=None):
+        from aggregation import is_pallet_code, lookup
+        code = clean_scanned_barcode(barcode)
+        if is_pallet_code(code):
+            pallet = lookup(code)
+            if pallet is None:
+                return {"ok": False, "error_code": "PALLET_NOT_FOUND", "info": "Палет с этим кодом не найден."}
+            return {"ok": True, "pallet": True, "pallet_code": code,
+                    "info": f"Палета №{pallet['number']} · {pallet['name']}"}
+        point = getattr(self.store, "current_point", None) or "T-01"
+        setting = self.store.get_setting
+        batch_name = setting("active_batch_name") or ""
+        printer_config = dict(config)
+        if batch_name:
+            printer_config.setdefault("product_name", batch_name)
+            printer_config.setdefault("template_code", setting("active_batch_template_code") or "")
+        event = {
+            "id": event_id or uuid4().hex,
+            "scanner": scanner_key,
+            "scanner_uid": scan_reporting.scanner_identity(scanner_key),
+            "operator": operator or getattr(self.store, "current_operator", ""),
+            "batch_name": batch_name,
+            "batch_gtin": setting("active_batch_gtin") or "",
+            "package_id": (setting("active_package_id") or "") if batch_name else "",
+            "config": printer_config,
+        }
+        if print_jobs.printer_target(config):
+            outcome = resolve_and_claim_cz_code(
+                barcode, store=self.store, point=point, claim=True, scan_event=event,
+            )
+        else:
+            outcome = {"ok": False, "info": "Назначьте принтер для этого сканера",
+                       "error_code": "NO_PRINTER_BINDING"}
+        if outcome.get("ok"):
+            self.pump_print_queue()
+        elif outcome.get("error_code") not in ("DB_ERROR", "DB_UNAVAILABLE"):
+            if not scan_reporting.record_rejected(event, point, barcode, outcome.get("info")):
+                return {"ok": True, "duplicate": True}
+        return outcome
+
+    def enqueue_reprints(self, items, config):
+        import db
+
+        if not print_jobs.printer_target(config):
+            return 0
+        point = getattr(self.store, "current_point", None) or "T-01"
+        with db.get_conn() as conn:
+            for item in items:
+                event = {
+                    "id": uuid4().hex, "scanner": item.get("scanner_id") or "Ручной ввод",
+                    "operator": getattr(self.store, "current_operator", ""),
+                    "batch_name": item.get("batch_name") or "", "package_id": item.get("package_id") or "",
+                    "config": dict(config, template_code=item.get("template_code") or "",
+                                   product_name=item.get("batch_name") or ""),
+                }
+                print_jobs.enqueue(conn, event, dict(item, point=point), is_copy=True)
+        self.pump_print_queue()
+        return len(items)
+
+    @Slot()
+    def pump_print_queue(self):
+        try:
+            for printer_id in print_jobs.ready_printers():
+                job = print_jobs.take_next(printer_id)
+                if job:
+                    self.thread_pool.start(_PrintJobTask(job, self.print_job_finished))
+        except Exception:
+            logger.exception("Не удалось запустить очередь печати")
+
+    @Slot(dict)
+    def _on_print_job_finished(self, job):
+        pair = self.get_scanner_pair(job["scanner_id"])
+        success = job["status"] == "printed"
+        config = json.loads(job["print_config"])
+        printer_name = config.get("printer_name") or config.get("printer_ip") or config.get("name") or config.get("ip")
+        if pair and not job["is_copy"]:
+            if success:
+                pair.prints_count += 1
+                pair.last_status = f"Напечатано на {printer_name}"
+            else:
+                pair.errors_count += 1
+                pair.last_status = f"Ошибка печати: {job['error']}"
+            self._notify_pair_update(pair.pair_id)
+            self.code_processed.emit(pair.pair_id, job["barcode"], job["status"])
+        if not job["is_copy"]:
+            record_scanner_stat(
+                scanner_name=job["scanner_id"], printer_name=printer_name, point_id=job["point_id"],
+                gtin=job["gtin"], sn=job["sn"], status="ok" if success else "error",
+                operator_name=job["operator"],
+            )
             if self.store is not None:
                 try:
-                    self.store.increment_counter("errors")
                     self.store.log(
-                        "Ошибка печати ЧЗ",
-                        point=point,
-                        operator=pair.name,
-                        gtin=gtin,
-                        sn=sn,
-                        result=f"ошибка ({pair.printer_name}): {message}"
+                        "Печать этикетки ЧЗ" if success else "Ошибка печати ЧЗ",
+                        point=job["point_id"], operator=job["operator"], gtin=job["gtin"], sn=job["sn"],
+                        result=str(printer_name) if success else job["error"],
                     )
                 except Exception:
-                    pass
-
-            _notify_operator_ui(f"Ошибка печати ({pair.printer_name}): {message}", "err", show_dialog=True)
-
-        self._notify_pair_update(pair_id)
-        self.code_processed.emit(pair_id, pair.last_barcode, status_tag)
+                    logger.exception("Не удалось записать результат задания %s в журнал", job["id"])
+        self.pump_print_queue()
 
     def _on_scanner_status_changed(self, pair_id: int, text: str, is_alive: bool):
         pair = self.pairs.get(pair_id)

@@ -98,23 +98,41 @@ def enrich_codes(codes):
         if cache[gtin]: item['label_fields']=dict(cache[gtin],**item.get('label_fields',{}))
 
 def import_selected_catalog(parent, path):
-    from PySide6.QtWidgets import QDialog,QVBoxLayout,QFormLayout,QLineEdit,QPushButton,QMessageBox
-    dlg=QDialog(parent); dlg.setWindowTitle('Общие данные для товаров из файла')
-    layout=QVBoxLayout(dlg); form=QFormLayout(); layout.addLayout(form)
-    importer=QLineEdit(); expiry=QLineEdit()
-    form.addRow('Импортёр (если отсутствует в файле):',importer)
-    form.addRow('Срок годности (если отсутствует):',expiry)
-    button=QPushButton('Загрузить данные товаров'); layout.addWidget(button); button.clicked.connect(dlg.accept)
-    if dlg.exec()!=QDialog.Accepted: return 0
+    from PySide6.QtWidgets import QDialog, QMessageBox
+    from supplier_import import MappingDialog, mapped_rows
+    import db
+
     try:
-        count=import_catalog(path,{'importer':importer.text(),'exp_date':expiry.text()})
-        QMessageBox.information(parent,'Данные товаров',f'Загружено товаров: {count}. Связь с ЧЗ — по GTIN/штрихкоду.')
-        return count
-    except Exception as e:
-        QMessageBox.warning(parent,'Ошибка импорта',str(e)); return 0
+        dialog = MappingDialog(parent, path, catalog=True)
+        if dialog.exec() != QDialog.Accepted:
+            return 0
+        defaults = {name: entry.text() for name, entry in dialog.catalog_defaults.items()}
+        if dialog.standard_catalog:
+            count = import_catalog(path, defaults)
+            QMessageBox.information(parent, "Данные товаров", f"Загружено товаров: {count}.")
+            return count
+        records, skipped = mapped_rows(path, *dialog.mapping)
+        imported = set()
+        with db.get_conn() as conn:
+            links = dict(conn.execute("SELECT foreign_gtin,cz_gtin FROM gtin_map")) if dialog.key_type.currentData() == "external" else None
+            for row in records:
+                source_key = row["external_key"]
+                gtin = normalize_gtin(links.get(source_key)) if links is not None else normalize_gtin(source_key)
+                if not gtin:
+                    skipped += 1
+                    continue
+                fields = {key: value for key, value in row["label_fields"].items() if value}
+                save_fields(conn, gtin, dict(defaults, **fields))
+                imported.add(gtin)
+        QMessageBox.information(parent, "Данные товаров",
+                                f"Загружено товаров: {len(imported)}. Строк пропущено: {skipped}.")
+        return len(imported)
+    except Exception as exc:
+        QMessageBox.warning(parent, "Ошибка импорта", str(exc))
+        return 0
+
 
 def import_dialog(parent):
     from PySide6.QtWidgets import QFileDialog
-    path,_=QFileDialog.getOpenFileName(parent,'Данные товаров из Excel','','Excel (*.xlsx)')
-    if path: return import_selected_catalog(parent,path)
-    return 0
+    path, _ = QFileDialog.getOpenFileName(parent, "Данные товаров из файла", "", "Excel и CSV (*.xlsx *.xlsm *.csv)")
+    return import_selected_catalog(parent, path) if path else 0

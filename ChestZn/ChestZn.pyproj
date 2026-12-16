@@ -61,6 +61,11 @@
     <Compile Include="sync.py" />
     <Compile Include="toast.py" />
     <Compile Include="printer.py" />
+    <Compile Include="print_jobs.py" />
+    <Compile Include="scan_reporting.py" />
+    <Compile Include="supplier_import.py" />
+    <Compile Include="aggregation.py" />
+    <Compile Include="hid_scanners.py" />
     <Compile Include="security_question_window.py" />
     <Compile Include="workstation_engine.py" />
   </ItemGroup>

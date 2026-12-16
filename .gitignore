@@ -387,4 +387,9 @@ desktop.ini
 /ChestZn/build_exe.bat
 *.py
 !/ChestZn/product_catalog.py
+!/ChestZn/print_jobs.py
+!/ChestZn/scan_reporting.py
+!/ChestZn/supplier_import.py
+!/ChestZn/aggregation.py
+!/ChestZn/hid_scanners.py
 /ChestZn/setup_inno.iss

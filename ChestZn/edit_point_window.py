@@ -47,10 +47,6 @@ class EditPointDialog(QDialog):
         self.address_edit.setPlaceholderText("Цех 1, Линия Б")
         form.addRow("Расположение:", self.address_edit)
 
-        self.online_chk = QCheckBox("Точка активна")
-        self.online_chk.setChecked(bool(self._point.get("online", True)))
-        form.addRow("", self.online_chk)
-
         v.addLayout(form)
 
         btn_row = QHBoxLayout()
@@ -80,10 +76,6 @@ class EditPointDialog(QDialog):
             "id": p_id,
             "name": name,
             "address": self.address_edit.text().strip(),
-            "ip": "",
-            "printer": "",
-            "template": self._point.get("template", "electronics"),
-            "online": self.online_chk.isChecked(),
         }
         self.accept()
 

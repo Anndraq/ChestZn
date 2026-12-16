@@ -219,9 +219,9 @@ class ImportCodesWindow(QDialog):
     def _choose_file(self):
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Выберите файл ЦРПТ (.xlsx)",
+            "Выберите файл кодов маркировки",
             "",
-            "Excel (*.xlsx *.xlsm);;Все файлы (*.*)"
+            "Excel и CSV (*.xlsx *.xlsm *.csv)"
         )
         if not path:
             return
@@ -233,41 +233,18 @@ class ImportCodesWindow(QDialog):
     # ------------------------------------------------------------------
     def _load_preview(self, path: str):
         """Загрузить и распарсить файл, показать предпросмотр."""
-        try:
-            from cz_import import parse_xlsx
-        except ImportError as e:
-            QMessageBox.critical(
-                self, "Ошибка",
-                f"Не найден модуль cz_import:\n{e}\n\n"
-                f"Установите openpyxl: pip install openpyxl"
-            )
-            return
+        from supplier_import import MappingDialog, mapped_rows
 
+        self._parsed_rows = []
+        self.btn_import.setEnabled(False)
+        self.gtin_table.setRowCount(0)
         try:
-            rows = parse_xlsx(path)
-        except Exception as e:
-            # Если это прайс/barcode файл, автоматически отправляем его в каталог
-            # товаров и связываем строки с кодами ЧЗ по штрихкоду/GTIN.
-            try:
-                from product_catalog import parse_catalog, import_selected_catalog
-                products = parse_catalog(path)
-            except Exception:
-                products = {}
-            if products:
-                from PySide6.QtWidgets import QMessageBox
-                count = import_selected_catalog(self, path)
-                if count:
-                    self._parsed_rows = [{"gtin": g} for g in products]
-                    self.summary_label.setText(
-                        f"Загружен файл товаров: {len(products)} GTIN. "
-                        "Товары будут связаны с кодами ЧЗ при формировании пакетов."
-                    )
-                    self.btn_import.setEnabled(False)
-                    self.accept()
+            dialog = MappingDialog(self, path)
+            if dialog.exec() != QDialog.Accepted:
                 return
-            log.error("Ошибка парсинга xlsx: %s", e)
-            QMessageBox.critical(self, "Ошибка парсинга",
-                                 f"Файл не распознан как КМ для поставщика или каталог товаров.\n{e}")
+            rows, self._rejected_rows = mapped_rows(path, *dialog.mapping)
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка чтения файла", str(exc))
             return
 
         self._parsed_rows = rows
@@ -303,7 +280,7 @@ class ImportCodesWindow(QDialog):
         self.summary_label.setText(
             f"Заказ: {self._order_name}\n"
             f"GTIN: {len(gtins)}   ·   Всего кодов: {len(rows)}\n"
-            f"Файл: {Path(path).name}\n"
+            f"Файл: {Path(path).name}\nПропущено при чтении: {self._rejected_rows}\n"
             f"Точка импорта: {point}"
         )
         self.summary_label.setStyleSheet(
@@ -342,6 +319,7 @@ class ImportCodesWindow(QDialog):
             self._file_path,
             point=point,
             user=self.store.current_operator,
+            parsed_rows=self._parsed_rows,
         )
 
         if not result["ok"]:

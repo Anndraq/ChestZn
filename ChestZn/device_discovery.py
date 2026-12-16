@@ -400,6 +400,10 @@ def _scan_scanners_sync(force: bool = False) -> List[Dict[str, Any]]:
             scanners.append({
                 "name": display_name,
                 "device": dev,
+                "scanner_uid": (
+                    f"usb:{port.vid}:{port.pid}:{port.serial_number}"
+                    if port.serial_number and port.vid is not None and port.pid is not None else dev
+                ),
                 "description": desc,
                 "connect_type": "USB-COM" if is_physical_usb else "BT-SPP",
                 "online": True,
@@ -409,77 +413,40 @@ def _scan_scanners_sync(force: bool = False) -> List[Dict[str, Any]]:
     except Exception as e:
         logger.error("Ошибка опроса COM-сканеров: %s", e)
 
-    # Б. USB-HID сканеры: мгновенный нативный Win32 cfgmgr32 опрос + PnP-снимок PowerShell
+    # Б. Клавиатурные сканеры. Родительский USB-узел и HID-коллекции
+    # других типов не доказывают наличие клавиатурного интерфейса.
     try:
+        from hid_scanners import WindowsRawInput
         _refresh_ps_hardware_snapshot(force=force)
         with _DISCOVERY_LOCK:
-            hid_data = list(_HID_PNP_CACHE_ITEMS)
-
-        # Нативный fallback через cfgmgr32.dll — находит все подключённые HID/USB устройства за <5 мс без PowerShell
-        if platform.system() == "Windows":
-            try:
-                import ctypes
-                from ctypes import wintypes
-                cfgmgr = ctypes.WinDLL("cfgmgr32")
-                CM_GETIDLIST_FILTER_PRESENT = 0x00000100
-                buf_len = wintypes.ULONG(0)
-                if cfgmgr.CM_Get_Device_ID_List_SizeW(ctypes.byref(buf_len), None, CM_GETIDLIST_FILTER_PRESENT) == 0 and buf_len.value > 0:
-                    buf = ctypes.create_unicode_buffer(buf_len.value)
-                    if cfgmgr.CM_Get_Device_ID_ListW(None, buf, buf_len.value, CM_GETIDLIST_FILTER_PRESENT) == 0:
-                        raw_str = ctypes.wstring_at(buf, buf_len.value)
-                        existing_insts = {str(x.get("InstanceId") or "").lower() for x in hid_data}
-                        for dev_id in raw_str.split("\x00"):
-                            if not dev_id:
-                                break
-                            dev_l = dev_id.lower()
-                            if (dev_l.startswith("hid\\") or dev_l.startswith("usb\\")) and "vid_" in dev_l:
-                                if dev_l not in existing_insts:
-                                    hid_data.append({
-                                        "FriendlyName": "",
-                                        "InstanceId": dev_id,
-                                        "Class": "hidclass",
-                                    })
-            except Exception as ce:
-                logger.debug("Ошибка cfgmgr32 опроса HID: %s", ce)
-
-        for item in hid_data:
-            inst = str(item.get("InstanceId") or "").lower()
-            fname = str(item.get("FriendlyName") or "").strip()
-            cls_name = str(item.get("Class") or "").lower()
-            combined_l = fname.lower()
-
-            if any(w in combined_l for w in ["mouse", "мышь", "audio", "headset", "consumer control", "system controller"]):
+            pnp_names = {
+                str(item.get("InstanceId") or "").lower(): str(item.get("FriendlyName") or "").strip()
+                for item in _HID_PNP_CACHE_ITEMS
+            }
+        for path in sorted(set(WindowsRawInput().keyboard_paths())):
+            if not path:
                 continue
-
-            vendor_name = None
-            for vid, vtitle in BARCODE_SCANNER_HID_VENDORS.items():
-                if f"vid_{vid}" in inst:
-                    vendor_name = vtitle
-                    break
-
-            is_named_scanner = (
-                cls_name == "posbarcodescanner"
-                or any(k in combined_l for k in SCANNER_NAME_KEYWORDS)
-            )
-
-            if vendor_name or is_named_scanner:
-                label_detail = vendor_name or fname or "HID"
-                title = f"USB-сканер ({label_detail})"
-                vid_pid_match = re.search(r"(vid_[0-9a-f]{4}&pid_[0-9a-f]{4})", inst)
-                dedup_key = vid_pid_match.group(1) if vid_pid_match else title
-
-                if dedup_key not in seen_identifiers:
-                    seen_identifiers.add(dedup_key)
-                    scanners.append({
-                        "name": title,
-                        "device": "USB-HID",
-                        "description": fname or "USB-HID сканер штрихкодов",
-                        "connect_type": "USB-HID",
-                        "online": True,
-                        "status_text": "Подключен (USB-HID)",
-                    })
-    except Exception as e:
-        logger.debug("Ошибка поиска USB-HID сканеров: %s", e)
+            instance = "\\".join(path.lower().removeprefix("\\\\?\\").split("#")[:3])
+            name = pnp_names.get(instance, "")
+            vendor_name = next((label for vid, label in BARCODE_SCANNER_HID_VENDORS.items()
+                                if f"vid_{vid}" in instance), "")
+            if not vendor_name and not any(key in name.lower() for key in SCANNER_NAME_KEYWORDS):
+                continue
+            match = re.search(r"vid_[0-9a-f]{4}&pid_[0-9a-f]{4}", instance)
+            model = match.group(0) if match else name.lower()
+            if model in seen_identifiers:
+                continue
+            seen_identifiers.add(model)
+            scanners.append({
+                "name": f"USB-сканер ({vendor_name or name})",
+                "device": "USB-HID",
+                "description": name or "USB-HID сканер штрихкодов",
+                "connect_type": "USB-HID",
+                "online": True,
+                "status_text": "Подключен (USB-HID)",
+            })
+    except Exception as exc:
+        logger.debug("Ошибка поиска клавиатурных сканеров: %s", exc)
 
     return scanners
 

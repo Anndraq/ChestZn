@@ -33,11 +33,12 @@ from toast import Toast
 from logger import get_logger
 from barcode import render_datamatrix, parse_datamatrix_gs1, encode_gs1_datamatrix_svg
 import sync as sync_mod
+import print_jobs
+import aggregation
 from printer import (
-    get_printer_for_point, load_config, print_code,
+    load_config,
     detect_language, default_printer
 )
-from device_discovery import get_currently_connected_printer
 
 log = get_logger("operator")
 
@@ -69,10 +70,14 @@ class OperatorWindow(QWidget):
         try:
             from workstation_engine import WorkstationEngine
             self.engine = WorkstationEngine(store_instance=self.store, parent=self)
+            self.engine.print_job_finished.connect(self._on_print_job_finished)
             self.engine.start_all()
         except Exception as e:
             log.warning("WorkstationEngine инициализирован с предупреждением: %s", e)
             self.engine = None
+
+        from hid_scanners import HidScanners
+        self.hid_scanners = HidScanners(self)
 
         # Таймер периодического обновления статуса принтера и остатка партии (каждые 3 сек)
         self._poll_timer = QTimer(self)
@@ -294,13 +299,28 @@ class OperatorWindow(QWidget):
             f"border-radius:8px; font-weight:600; font-size:12px; padding:0 12px; }} "
             f"QPushButton:hover {{ background:#ef4444; color:#ffffff; border-color:#ef4444; }}"
         )
-        self.btn_clear_batch.clicked.connect(self._clear_active_batch)
+        self.btn_clear_batch.clicked.connect(lambda: self._clear_active_batch())
         self.btn_clear_batch.setVisible(False)
         btn_group.addWidget(self.btn_clear_batch)
 
         b_lay.addLayout(btn_group)
 
         root.addWidget(batch_card)
+        pallet_row = QHBoxLayout()
+        self.pallet_status = QLabel()
+        self.pallet_status.setWordWrap(True)
+        pallet_row.addWidget(self.pallet_status, stretch=1)
+        self.btn_pallet_settings = QPushButton("Настроить палеты")
+        self.btn_pallet_settings.clicked.connect(self._configure_pallets)
+        self.btn_finish_pallet = QPushButton("Закончить паллет")
+        self.btn_finish_pallet.clicked.connect(lambda: self._finish_pallet())
+        self.btn_close_order = QPushButton("Закрыть партию")
+        self.btn_close_order.clicked.connect(lambda: self._finish_pallet(close_batch=True))
+        history = QPushButton("История палет")
+        history.clicked.connect(self._open_pallet_history)
+        for button in (self.btn_pallet_settings, self.btn_finish_pallet, self.btn_close_order, history):
+            pallet_row.addWidget(button)
+        root.addLayout(pallet_row)
 
         # ---------------- 3. СТАТУС-БАННЕР И ВВОД ШТРИХКОДА ----------------
         self.status_card = QFrame()
@@ -338,7 +358,7 @@ class OperatorWindow(QWidget):
             f"QLineEdit#scanInput:focus {{ border:2px solid #3b6ea5; background:{bg_card}; }} "
             f"QLineEdit#scanInput:disabled {{ background:#e2e8f0; color:#94a3b8; border:1px solid #cbd5e1; }}"
         )
-        self.scan_input.returnPressed.connect(lambda: self.do_scan(mode="manual"))
+        self.scan_input.returnPressed.connect(self._on_manual_enter)
         input_row.addWidget(self.scan_input, stretch=1)
 
         self.btn_scan = QPushButton("🖨 Напечатать")
@@ -544,25 +564,14 @@ class OperatorWindow(QWidget):
                             f"padding:0 12px; border:1px solid {err_bd}; border-radius:8px;"
                         )
 
-            # 2. Проверка статуса принтера (учитываем ручной выбор оператора или авто-режим)
-            manual_pr = str(getattr(self, "_manual_printer_name", "") or "").strip()
-            live = get_currently_connected_printer(force_refresh=False)
-            is_conn = bool(live and (live.get("connected") or live.get("online")))
-            pr_name = live["name"] if is_conn else ""
-            if manual_pr:
-                try:
-                    from device_discovery import detect_local_printers
-                    all_prs = detect_local_printers(connected_only=False, force_refresh=False) or []
-                    matched = next((p for p in all_prs if str(p.get("name") or "").strip() == manual_pr), None)
-                    if matched:
-                        pr_name = manual_pr
-                        is_conn = bool(matched.get("online", True))
-                except Exception:
-                    pr_name = manual_pr
-                    is_conn = True
+            # Статус относится к этому полю ввода, а не к соседним постам.
+            manual_pr = self._manual_printer_name
+            current_route = self._printer_for_input()
+            is_conn = bool(current_route.get("online"))
+            pr_name = current_route.get("printer_name", "")
 
             if is_conn:
-                mode_tag = " · ручной" if manual_pr else ""
+                mode_tag = " · ручной ввод" if manual_pr else ""
                 self.lbl_printer.setText(f"🖨 {pr_name}{mode_tag} ▾")
                 self.lbl_printer.setStyleSheet(
                     f"QPushButton {{ background:{ok_bg}; color:{ok_fg}; font-size:13px; font-weight:700; "
@@ -573,18 +582,15 @@ class OperatorWindow(QWidget):
                     self.scan_input.setPlaceholderText("Ожидание сканирования / ручного ввода...")
                     self._show_status("ready", "🟢 Ожидание сканирования / ручного ввода", sub="Поднесите штрихкод товара к сканеру или введите цифры вручную")
             else:
-                self.lbl_printer.setText("Принтер отключён ▾")
+                self.lbl_printer.setText(f"{pr_name} · отключён ▾" if pr_name else "Принтер отключён ▾")
                 self.lbl_printer.setStyleSheet(
                     f"QPushButton {{ background:{err_bg}; color:{err_fg}; font-size:13px; font-weight:700; "
                     f"padding:0 12px; border-radius:8px; border:1px solid {err_bd}; }}"
                 )
-                if self.scan_input.isEnabled():
-                    self.scan_input.setEnabled(False)
-                    self.scan_input.setPlaceholderText("Сканирование заблокировано: подключите принтер")
-                self._show_status(
-                    "error",
-                    "Принтер не подключён — подключите принтер к ПК для начала работы",
-                    sub="Включите питание принтера или подключите USB-кабель к компьютеру"
+                has_target = bool(print_jobs.printer_target(current_route))
+                self.scan_input.setEnabled(has_target)
+                self.scan_input.setPlaceholderText(
+                    "Задания сохранятся в очереди" if has_target else "Выберите принтер для начала работы"
                 )
         except Exception as e:
             log.debug("_refresh_header_route: %s", e)
@@ -599,7 +605,7 @@ class OperatorWindow(QWidget):
     def _open_printer_select_menu(self):
         """Позволяет оператору быстро выбрать принтер вручную или включить авто-режим по сканеру."""
         menu = QMenu(self)
-        act_auto = menu.addAction("🔄 Авто (по привязке Сканер ↔ Принтер)")
+        act_auto = menu.addAction("Авто для поля ввода")
         act_auto.setCheckable(True)
         act_auto.setChecked(not bool(getattr(self, "_manual_printer_name", "")))
         act_auto.triggered.connect(lambda: self._set_manual_printer(""))
@@ -630,16 +636,18 @@ class OperatorWindow(QWidget):
         self.scan_input.setFocus()
 
     def _set_manual_printer(self, printer_name: str):
-        self._manual_printer_name = str(printer_name or "").strip()
+        chosen_printer = str(printer_name or "").strip()
         try:
-            self.store.set_setting("operator_manual_printer", self._manual_printer_name)
-        except Exception:
-            pass
+            self.store.set_setting("operator_manual_printer", chosen_printer)
+        except Exception as exc:
+            self.toast.show_message(f"Не удалось сохранить принтер: {exc}", "err")
+            return
+        self._manual_printer_name = chosen_printer
         self._refresh_header_route()
         if self._manual_printer_name:
-            self.toast.show_message(f"Выбран принтер: {self._manual_printer_name}", "ok")
+            self.toast.show_message(f"Принтер для поля ввода: {self._manual_printer_name}", "ok")
         else:
-            self.toast.show_message("Включена авто-маршрутизация «Сканер ↔ Принтер»", "ok")
+            self.toast.show_message("Для поля ввода включён автоматический выбор", "ok")
         self.scan_input.setFocus()
 
     # ==========================================================================
@@ -800,6 +808,8 @@ class OperatorWindow(QWidget):
                     "template_name": tpl_name,
                 }
                 self.store.set_setting("active_batch_name", chosen["batch_title"])
+                self.store.set_setting("active_batch_gtin", chosen["gtin"])
+                self.store.set_setting("active_package_id", res.get("filename") or chosen.get("file_name") or "")
                 self.store.set_setting("active_batch_shk", chosen["shk"])
                 self.store.set_setting("active_batch_template_code", tpl_code)
                 self.store.set_setting("active_batch_template_name", tpl_name)
@@ -812,15 +822,20 @@ class OperatorWindow(QWidget):
         t.doubleClicked.connect(lambda _: _on_apply())
         dlg.exec()
 
-    def _clear_active_batch(self):
+    def _clear_active_batch(self, *, release=True):
         """Очищает привязку активной партии и снимает отметку 'Выдан' в JSON-файле для текущего ПК."""
         prev_info = self._active_batch_info or {}
         prev_title = prev_info.get("title") or (self.store.get_setting("active_batch_name") or "")
         self._active_batch_info = None
         self.store.set_setting("active_batch_name", "")
+        self.store.set_setting("active_batch_gtin", "")
+        self.store.set_setting("active_package_id", "")
         self.store.set_setting("active_batch_shk", "")
         self.store.set_setting("active_batch_template_code", "")
         self.store.set_setting("active_batch_template_name", "")
+        if not release:
+            self._refresh_batch_progress()
+            return
 
         try:
             import json
@@ -852,7 +867,8 @@ class OperatorWindow(QWidget):
         saved_name = self.store.get_setting("active_batch_name") or ""
         saved_shk = self.store.get_setting("active_batch_shk") or ""
         if saved_name:
-            self._active_batch_info = {"title": saved_name, "shk": saved_shk}
+            self._active_batch_info = {"title": saved_name, "shk": saved_shk,
+                                       "gtin": self.store.get_setting("active_batch_gtin") or ""}
         self._refresh_batch_progress()
 
     def _refresh_batch_progress(self):
@@ -860,6 +876,7 @@ class OperatorWindow(QWidget):
         import db
 
         def _set_empty_state():
+            self._refresh_pallet_status()
             self.lbl_batch_title.setText("Заказ / партия не выбрана")
             self.lbl_batch_sub.setText("Нажмите «Выбрать заказ», чтобы загрузить марки с сервера")
             self.lbl_batch_counter.setText("0 / 0 шт. (0%)")
@@ -891,10 +908,14 @@ class OperatorWindow(QWidget):
 
         try:
             with db.get_conn() as conn:
+                package_id = self.store.get_setting("active_package_id")
+                gtin = self._active_batch_info.get("gtin") or ""
                 r = conn.execute(
                     "SELECT COUNT(*) AS total, SUM(CASE WHEN used=0 THEN 1 ELSE 0 END) AS free "
-                    "FROM pool_codes WHERE import_batch = ?",
-                    (title,)
+                    "FROM pool_codes WHERE ((? != '' AND package_id = ?) OR (? = '' AND import_batch = ?)) "
+                    "AND (? != '' OR ? = '' OR LTRIM(TRIM(gtin), '0') = ?)",
+                    (package_id or "", package_id, package_id or "", title,
+                     package_id or "", gtin, gtin.lstrip("0")),
                 ).fetchone()
                 if r:
                     total_cnt = r["total"] or 0
@@ -906,6 +927,8 @@ class OperatorWindow(QWidget):
             self._active_batch_info = None
             try:
                 self.store.set_setting("active_batch_name", "")
+                self.store.set_setting("active_batch_gtin", "")
+                self.store.set_setting("active_package_id", "")
                 self.store.set_setting("active_batch_shk", "")
             except Exception:
                 pass
@@ -936,6 +959,7 @@ class OperatorWindow(QWidget):
         )
         self.lbl_batch_counter.setText(f"{used_cnt} / {total_cnt} шт. ({percent}%)")
         self.batch_progress_bar.setValue(percent)
+        self._refresh_pallet_status(free_cnt)
 
         if hasattr(self, "btn_select_batch"):
             self.btn_select_batch.setText("📦 Сменить заказ")
@@ -946,161 +970,284 @@ class OperatorWindow(QWidget):
     # ==========================================================================
     # СКАНИРОВАНИЕ И ОБРАБОТКА КОДОВ (БЕЗ МОДАЛЬНЫХ ОКОН ОШИБОК)
     # ==========================================================================
-    def do_scan(self, mode="auto"):
-        """Обрабатывает отсканированный штрихкод без всплывающих окон ошибок."""
-        raw_barcode = self.scan_input.text().strip()
-        self.scan_input.clear()
-        if not raw_barcode:
-            return
-
-        # 1. Проверка принтера
-        live_pr = get_currently_connected_printer(force_refresh=False)
-        if not live_pr or not (live_pr.get("connected") or live_pr.get("online")):
-            self._show_status(
-                "error",
-                "Принтер не подключён — подключите принтер к ПК для начала работы",
-                sub="Включите питание принтера или подключите USB-кабель к компьютеру"
-            )
-            QApplication.beep()
-            return
-
-        # 2. Поиск привязки ШК -> ДМ
-        try:
-            from workstation_engine import resolve_and_claim_cz_code
-            res = resolve_and_claim_cz_code(
-                raw_barcode,
-                store=self.store,
-                point=self.store.current_point or "T-01",
-                claim=True
-            )
-        except Exception as e:
-            res = {"ok": False, "info": str(e), "error_code": "INTERNAL_ERROR"}
-
-        if not res.get("ok"):
-            err_code = res.get("error_code")
-            if err_code == "UNKNOWN_BARCODE":
-                msg = f"🔴 Неизвестный штрихкод: {raw_barcode}"
-                sub = "Товар не найден в текущем заказе или отсутствует привязка ШК ↔ GTIN"
-            elif err_code == "NO_FREE_CODES":
-                msg = "🔴 В партии закончились свободные коды маркировки!"
-                sub = "Загрузите новую партию с сервера кнопкой «Выбрать заказ»"
-            else:
-                msg = f"🔴 Ошибка: {res.get('info', 'Сбой сканирования')}"
-                sub = "Повторите сканирование упаковки"
-
-            self._show_status("error", msg, sub=sub)
-            QApplication.beep()
-            self._record_kpi(is_error=True)
-            return
-
-        # Успешно связанный скан учитывается и при последующем сбое печати.
-        self._record_kpi(is_scan=True)
-
-        # 3. Печать кода маркировки
-        cz_code = res.get("code")
-        gtin_val = res.get("gtin", "")
-        sn_val = res.get("sn", "")
-
-        cfg_print = get_printer_for_point(load_config(), self.store.current_point or "T-01")
-        if getattr(self, "_manual_printer_name", ""):
-            cfg_print = dict(cfg_print or {})
-            cfg_print["printer_name"] = self._manual_printer_name
-            cfg_print["name"] = self._manual_printer_name
-            cfg_print["printer_ip"] = ""
-            cfg_print["ip"] = ""
-        cfg_print["_store"] = self.store
-        cfg_print["gtin"] = gtin_val
-        cfg_print["sn"] = sn_val
-        cfg_print["shk"] = raw_barcode
-        if self._active_batch_info and self._active_batch_info.get("title"):
-            cfg_print["product_name"] = self._active_batch_info.get("title")
-        tpl_code_active = (
-            (self._active_batch_info or {}).get("template_code")
-            or (self.store.get_setting("active_batch_template_code") or "")
-        )
-        if tpl_code_active:
-            cfg_print["template_code"] = str(tpl_code_active)
-        print_res = print_code(cz_code, cfg_print)
-
-        try:
-            from workstation_engine import get_last_active_scanner_label, record_scanner_stat
-            _sc_lbl = get_last_active_scanner_label(mode=mode)
-        except Exception:
-            _sc_lbl = "Ручной ввод" if str(mode).lower() == "manual" else "USB-HID (Основной)"
-        _pr_lbl = str(cfg_print.get("printer_name") or cfg_print.get("name") or "Принтер")
-
-        if not print_res.get("ok"):
-            try:
-                from workstation_engine import record_scanner_stat
-                record_scanner_stat(
-                    scanner_name=_sc_lbl,
-                    printer_name=_pr_lbl,
-                    point_id=self.store.current_point or "T-01",
-                    gtin=gtin_val,
-                    sn=sn_val,
-                    status="error",
-                )
-            except Exception:
-                pass
-            self._show_status(
-                "error",
-                f"🔴 Сбой печати: {print_res.get('info')}",
-                sub="Проверьте бумагу и состояние принтера"
-            )
-            QApplication.beep()
-            self._record_kpi(is_error=True)
-            return
-
-        try:
-            from workstation_engine import record_scanner_stat
-            record_scanner_stat(
-                scanner_name=_sc_lbl,
-                printer_name=_pr_lbl,
-                point_id=self.store.current_point or "T-01",
-                gtin=gtin_val,
-                sn=sn_val,
-                status="ok",
-            )
-        except Exception:
-            pass
-
-        # 4. Успех: красивый зелёный баннер и обновление истории
-        self._show_status(
-            "success",
-            f"🟢 Успешно напечатано: ШК {raw_barcode} → GTIN {gtin_val}",
-            sub=f"Серийный номер: {sn_val}  ·  Код ЧЗ отправлен на принтер"
+    def _pallet_batch_key(self):
+        name = self.store.get_setting("active_batch_name") or ""
+        if not name:
+            return ""
+        return aggregation.batch_key(
+            self.store.current_point or "T-01", name, self.store.get_setting("active_package_id") or "",
+            self.store.get_setting("active_batch_gtin") or "",
         )
 
-        item_data = {
-            "time": datetime.now().strftime("%H:%M:%S"),
-            "barcode": raw_barcode,
-            "gtin": gtin_val,
-            "sn": sn_val,
-            "code": cz_code,
-            "status": "Напечатано",
+    def _refresh_pallet_status(self, free_codes=None):
+        key = self._pallet_batch_key() if self._active_batch_info else ""
+        state = aggregation.batch_state(key) if key else None
+        active = bool(key and not (state and state["closed_at"]))
+        self.btn_pallet_settings.setVisible(active)
+        self.btn_finish_pallet.setVisible(bool(active and state))
+        self.btn_close_order.setVisible(bool(active and state))
+        self.btn_finish_pallet.setEnabled(bool(state and state["quantity"] and not state["pending"]))
+        self.btn_close_order.setEnabled(bool(state and not state["pending"]))
+        suggestion = bool(state and free_codes == 0 and state["quantity"] and not state["pending"])
+        self.btn_finish_pallet.setText(f"Закончить паллет ({state['quantity']} шт.)" if suggestion else "Закончить паллет")
+        if not state:
+            self.pallet_status.clear()
+        elif state["closed_at"]:
+            self.pallet_status.setText("Партия закрыта.")
+        elif state["pending"]:
+            self.pallet_status.setText(f"На палете {state['quantity']} из {state['capacity']}. "
+                                       f"Товарных заданий в работе или с ошибкой: {state['pending']}.")
+        elif free_codes == 0 and state["quantity"]:
+            self.pallet_status.setText(f"Коды партии закончились. Закончите паллет на {state['quantity']} шт.")
+        else:
+            self.pallet_status.setText(f"На текущем палете {state['quantity']} из {state['capacity']} шт.")
+
+    def _configure_pallets(self):
+        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout, QSpinBox
+        from device_discovery import detect_local_printers
+
+        key = self._pallet_batch_key()
+        if not key:
+            return
+        state = aggregation.batch_state(key)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Настройки палет текущей партии")
+        layout = QFormLayout(dialog)
+        capacity = QSpinBox(dialog)
+        capacity.setRange(1, 999999)
+        capacity.setValue(state["capacity"] if state else int(self.store.get_setting("last_pallet_capacity") or 100))
+        devices = QComboBox(dialog)
+        devices.addItem("Выберите принтер", None)
+        for printer in detect_local_printers(connected_only=False):
+            if printer.get("name"):
+                devices.addItem(printer["name"], printer)
+        if state:
+            previous = json.loads(state["printer_json"])
+            for index in range(1, devices.count()):
+                if devices.itemData(index).get("name") == previous.get("printer_name"):
+                    devices.setCurrentIndex(index)
+                    break
+        layout.addRow("Товаров на палете", capacity)
+        layout.addRow("Принтер общей этикетки", devices)
+        layout.addRow(QLabel("Учёт начнётся со следующих принятых сканов."))
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        layout.addRow(buttons)
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(dialog.accept)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        selected = devices.currentData()
+        if not selected:
+            QMessageBox.warning(self, "Настройки палет", "Выберите принтер.")
+            return
+        defaults = self._printer_for_input()
+        config = {
+            "printer_name": selected["name"],
+            "printer_lang": selected.get("lang") or "auto",
         }
-        self._last_printed_codes.insert(0, item_data)
-        self._last_printed_codes = self._last_printed_codes[:10]
-
-        # Обновляем карточку последнего товара
-        self.lbl_last_product.setText(f"ШК {raw_barcode} (Заказ: {self._active_batch_info.get('title', '—') if self._active_batch_info else '—'})")
-        self.lbl_last_details.setText(f"ШК: {raw_barcode}  |  GTIN: {gtin_val}  |  SN: {sn_val}")
-        short_dm = cz_code[:38] + "..." if len(cz_code) > 38 else cz_code
-        self.lbl_last_dm.setText(f"DataMatrix: {short_dm}")
-
-        self._add_history_row(item_data)
-        self.store.mark_printed(cz_code, point=res.get("point") or self.store.current_point)
-        self._record_kpi(is_print=True)
+        for key_name in ("label_width_mm", "label_height_mm", "dpi"):
+            if defaults.get(key_name):
+                config[key_name] = defaults[key_name]
+        try:
+            aggregation.configure(key, self.store.get_setting("active_batch_name"), capacity.value(), config)
+            self.store.set_setting("last_pallet_capacity", capacity.value())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Настройки палет", str(exc))
         self._refresh_batch_progress()
-        self._auto_push_printed_async(cz_code, gtin_val, sn_val)
 
-    def _auto_push_printed_async(self, cz_code: str, gtin_val: str, sn_val: str):
+    def _finish_pallet(self, *, close_batch=False):
+        key = self._pallet_batch_key()
+        state = aggregation.batch_state(key) if key else None
+        if not state:
+            return
+        title = "Закрыть партию" if close_batch else "Закончить паллет"
+        quantity = state["quantity"]
+        if not quantity and not close_batch:
+            return
+        message = f"Поставить общую этикетку на {quantity} шт. в очередь?" if quantity else "Закрыть текущую партию?"
+        if quantity and close_batch:
+            message = f"Поставить общую этикетку на {quantity} шт. в очередь и закрыть партию?"
+        if QMessageBox.question(self, title, message, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            aggregation.finish_pallet(key, self.store.current_point, close_batch=close_batch,
+                                      expected=(state["pallet_code"], quantity))
+        except ValueError as exc:
+            QMessageBox.warning(self, title, str(exc))
+            self._refresh_batch_progress()
+            return
+        if close_batch:
+            self._clear_active_batch(release=False)
+        if self.engine:
+            self.engine.pump_print_queue()
+        self._refresh_batch_progress()
+
+    def _open_pallet_history(self, initial_search=""):
+        if not isinstance(initial_search, str):
+            initial_search = ""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("История палет")
+        dialog.resize(1080, 620)
+        layout = QVBoxLayout(dialog)
+        search = QLineEdit()
+        search.setPlaceholderText("Штрихкод палета, партия, серийный номер или DataMatrix")
+        search.setText(initial_search)
+        layout.addWidget(search)
+        groups = QTableWidget(0, 6)
+        groups.setHorizontalHeaderLabels(["Код палета", "Партия", "№", "Количество", "Этикетка", "Закрытие партии"])
+        items = QTableWidget(0, 6)
+        items.setHorizontalHeaderLabels(["Серийный номер", "DataMatrix", "Сканер", "Принтер", "Оператор", "Время печати"])
+        for table in (groups, items):
+            table.setSelectionBehavior(QAbstractItemView.SelectRows)
+            table.setSelectionMode(QAbstractItemView.SingleSelection)
+            table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+            layout.addWidget(table)
+        statuses = {"open": "Набирается", "queued": "В очереди", "printing": "Печать",
+                    "printed": "Отправлена", "failed": "Ошибка", "uncertain": "Требуется проверка"}
+
+        def render(table, values):
+            table.setRowCount(len(values))
+            for row, fields in enumerate(values):
+                for column, value in enumerate(fields):
+                    item = QTableWidgetItem(str(value or ""))
+                    item.setToolTip(str(value or ""))
+                    table.setItem(row, column, item)
+
+        def show_contents():
+            row = groups.currentRow()
+            code = groups.item(row, 0).text() if row >= 0 and groups.item(row, 0) else None
+            records = aggregation.contents(code) if code else []
+            render(items, [tuple(item[k] for k in ("sn", "cz_code", "scanner_id", "printer_id", "operator", "printed_at"))
+                           for item in records])
+
+        def refresh():
+            records = aggregation.history(search.text().strip())
+            render(groups, [(p["code"], p["name"], p["number"], p["quantity"],
+                             statuses.get(p["status"], p["status"]), p["closed_at"]) for p in records])
+            if records:
+                groups.selectRow(0)
+            show_contents()
+
+        groups.itemSelectionChanged.connect(show_contents)
+        search.returnPressed.connect(refresh)
+        update = QPushButton("Найти / обновить")
+        update.clicked.connect(refresh)
+        layout.addWidget(update)
+        refresh()
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _printer_for_input(self, scanner_key=None):
+        import printer
+        from workstation_engine import find_windows_printer, resolve_bound_printer_for_scan
+
+        pair = self.engine.get_scanner_pair(scanner_key) if scanner_key and self.engine else None
+        chosen = self._manual_printer_name if not scanner_key else ""
+        name = chosen or (pair.printer_name if pair else resolve_bound_printer_for_scan(scanner_key or "USB-HID"))
+        ip = pair.printer_ip if pair else ""
+        config = load_config()
+        point = self.store.current_point or "T-01"
+        if name or ip:
+            config.update((config.get("printers") or {}).get(point) or {})
+            device = find_windows_printer(name) if name and not ip else None
+            lang = (
+                pair.printer_lang if pair and pair.printer_lang != "auto"
+                else (device or {}).get("lang") or detect_language(name)
+            )
+            config.update(
+                printer_name=name, name=name, printer_ip=ip, ip=ip, printer_lang=lang, lang=lang,
+                connected=bool(ip or (device and device.get("online"))),
+                online=bool(ip or (device and device.get("online"))),
+            )
+            if pair:
+                config.update(printer_port=pair.printer_port, port=pair.printer_port)
+        elif scanner_key and (
+            scanner_key.upper() != "USB-HID" or (
+                self.engine and any(
+                    post.enabled and post.scanner_port.strip().upper() != "USB-HID"
+                    for post in self.engine.pairs.values()
+                )
+            )
+        ):
+            config.update(printer_name="", name="", printer_ip="", ip="", connected=False, online=False)
+        else:
+            get_point_printer = getattr(printer, "_orig_get_printer_for_point", printer.get_printer_for_point)
+            config = get_point_printer(config, point)
+        config["_fixed_printer"] = True
+        return config
+
+    def _on_manual_enter(self):
+        raw = getattr(self, "hid_scanners", None)
+        if raw and raw.enrolled and raw.failed:
+            self._show_status("error", "Ввод по Enter недоступен", sub="Для ручного ввода используйте кнопку обработки.")
+            return
+        self.do_scan(mode="manual")
+
+    def _submit_hid_barcode(self, barcode, scanner_key):
+        if self.engine:
+            pair = self.engine.get_scanner_pair(scanner_key)
+            if pair:
+                self.engine.handle_incoming_scan(pair.pair_id, barcode)
+
+    def do_scan(self, mode="auto", scanner_key=None):
+        barcode = self.scan_input.text().strip()
+        self.scan_input.clear()
+        if not barcode:
+            return
+        if self.engine is None:
+            self._show_status("error", "Очередь печати недоступна")
+            return
+
+        key = scanner_key or ("Ручной ввод" if mode == "manual" else "USB-HID")
+        result = self.engine.submit_scan(barcode, key, self._printer_for_input(scanner_key))
+        if result.get("pallet"):
+            self._open_pallet_history(result["pallet_code"])
+            return
+        if not result.get("ok"):
+            self._show_status("error", result.get("info") or "Сбой сканирования")
+            QApplication.beep()
+            self._refresh_counter()
+            return
+        self._show_status("ready", "Этикетка поставлена в очередь печати")
+        self._refresh_counter()
+        self._refresh_batch_progress()
+
+    @Slot(dict)
+    def _on_print_job_finished(self, job):
+        self._refresh_counter()
+        self._refresh_posts_panel()
+        if job["status"] != "printed":
+            self._show_status("error", "Сбой печати", sub="Откройте «Задания печати» для повтора.")
+            return
+        if job["is_copy"]:
+            message = "Этикетка палета отправлена на принтер" if job["id"].startswith("pallet:") else "Копия отправлена на принтер"
+            self.toast.show_message(message, "ok")
+            return
+
+        config = json.loads(job["print_config"])
+        barcode, gtin, sn, code = job["barcode"], job["gtin"], job["sn"], job["cz_code"]
+        item = dict(
+            job, time=datetime.now().strftime("%H:%M:%S"), barcode=barcode, gtin=gtin, sn=sn,
+            code=code, template_code=config.get("template_code"), status="Напечатано",
+        )
+        self._last_printed_codes.insert(0, item)
+        self._last_printed_codes = self._last_printed_codes[:10]
+        self.lbl_last_product.setText(f"ШК {barcode} (Заказ: {job['batch_name'] or '—'})")
+        self.lbl_last_details.setText(f"ШК: {barcode}  |  GTIN ЧЗ: {gtin}  |  SN: {sn}")
+        self.lbl_last_dm.setText(f"DataMatrix: {code[:38]}{'...' if len(code) > 38 else ''}")
+        self._add_history_row(item)
+        self._show_status("success", "Этикетка отправлена на принтер", sub=f"Серийный номер: {sn}")
+        self._refresh_batch_progress()
+        self._auto_push_printed_async(code, gtin, sn, point_id=job["point_id"])
+
+    def _auto_push_printed_async(self, cz_code: str, gtin_val: str, sn_val: str, point_id=None):
         """Автоматически в фоне отправляет отчёт о напечатанном коде на Мастер-ПК или в MS SQL Server."""
         import threading
         def _bg():
             try:
                 role = sync_mod.get_pc_role(self.store)
-                pt = self.store.current_point or "T-01"
+                pt = point_id or self.store.current_point or "T-01"
                 if role != "master":
                     m_host, _ = sync_mod.get_master_address(self.store) if hasattr(sync_mod, "get_master_address") else ("", 8765)
                     if m_host and hasattr(sync_mod, "send_report_via_http"):
@@ -1170,47 +1317,107 @@ class OperatorWindow(QWidget):
         act1.triggered.connect(lambda: self._reprint_last_n(1))
         act3.triggered.connect(lambda: self._reprint_last_n(3))
         act5.triggered.connect(lambda: self._reprint_last_n(5))
+        menu.addSeparator()
+        menu.addAction("Задания печати", self._open_print_jobs)
 
         menu.exec(QCursor.pos())
 
     def _reprint_last_n(self, count: int):
-        """Повторно отправляет на принтер последние N этикеток."""
         if not self._last_printed_codes:
             self.toast.show_message("История печати пуста", "warn")
             return
+        if self.engine is None:
+            self.toast.show_message("Очередь печати недоступна", "err")
+            return
+        count = self.engine.enqueue_reprints(
+            list(reversed(self._last_printed_codes[:count])), self._printer_for_input(),
+        )
+        self.toast.show_message(
+            f"Копий в очереди печати: {count}" if count else "Выберите принтер для повтора",
+            "ok" if count else "warn",
+        )
 
-        to_print = self._last_printed_codes[:count]
-        cfg_print = get_printer_for_point(load_config(), self.store.current_point or "T-01")
-        if getattr(self, "_manual_printer_name", ""):
-            cfg_print = dict(cfg_print or {})
-            cfg_print["printer_name"] = self._manual_printer_name
-            cfg_print["name"] = self._manual_printer_name
-            cfg_print["printer_ip"] = ""
-            cfg_print["ip"] = ""
+    def _open_print_jobs(self):
+        if self.engine is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Задания печати")
+        dialog.resize(980, 420)
+        layout = QVBoxLayout(dialog)
+        jobs_table = QTableWidget(0, 6)
+        jobs_table.setHorizontalHeaderLabels(["Сканер", "Принтер", "Партия", "Серийный номер", "Статус", "Сообщение"])
+        jobs_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        jobs_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        jobs_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        jobs_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        layout.addWidget(jobs_table)
+        actions = QHBoxLayout()
+        refresh = QPushButton("Обновить")
+        retry = QPushButton("Повторить выбранное")
+        confirm = QPushButton("Этикетка уже напечатана")
+        close = QPushButton("Закрыть")
+        for button in (refresh, retry, confirm, close):
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        jobs = []
 
-        reprinted = 0
-        for item in reversed(to_print):
-            code_str = item.get("code")
-            if code_str:
-                item_cfg = dict(cfg_print)
-                item_cfg["_store"] = self.store
-                item_cfg["gtin"] = item.get("gtin", "")
-                item_cfg["sn"] = item.get("sn", "")
-                item_cfg["shk"] = item.get("barcode", "")
-                if self._active_batch_info and self._active_batch_info.get("title"):
-                    item_cfg["product_name"] = self._active_batch_info.get("title")
-                tpl_code_active = (
-                    (self._active_batch_info or {}).get("template_code")
-                    or (self.store.get_setting("active_batch_template_code") or "")
-                )
-                if tpl_code_active:
-                    item_cfg["template_code"] = str(tpl_code_active)
-                res = print_code(code_str, item_cfg)
-                if res.get("ok"):
-                    reprinted += 1
+        def refresh_jobs():
+            print_jobs.recover_interrupted()
+            jobs[:] = print_jobs.unfinished()
+            jobs_table.setRowCount(len(jobs))
+            for index, job in enumerate(jobs):
+                config = json.loads(job["print_config"])
+                printer = config.get("printer_name") or config.get("printer_ip") or job["printer_id"]
+                status = {"queued": "В очереди", "printing": "Печать", "failed": "Ошибка",
+                          "uncertain": "Требуется проверка"}[job["status"]]
+                for column, value in enumerate((job["scanner_id"], printer, job["batch_name"],
+                                                job["sn"], status, job["error"])):
+                    jobs_table.setItem(index, column, QTableWidgetItem(str(value or "")))
+            jobs_table.clearSelection()
 
-        self.toast.show_message(f"Повторно напечатано: {reprinted} из {len(to_print)} шт.", "ok")
-        self._record_kpi(is_print=True, print_count=reprinted)
+        def selected_job():
+            rows = jobs_table.selectionModel().selectedRows()
+            return jobs[rows[0].row()] if rows else None
+
+        def retry_selected():
+            job = selected_job()
+            if not job or job["status"] not in ("failed", "uncertain"):
+                return
+            if QMessageBox.question(
+                dialog, "Повтор печати", "Убедитесь, что этикетка не вышла. Повторить печать того же кода?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) == QMessageBox.Yes:
+                print_jobs.retry(job["id"])
+                self.engine.pump_print_queue()
+                refresh_jobs()
+
+        def confirm_printed():
+            job = selected_job()
+            if not job or job["status"] != "uncertain":
+                return
+            if QMessageBox.question(
+                dialog, "Подтверждение печати", "Отметить выбранную этикетку напечатанной?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) == QMessageBox.Yes:
+                updated = print_jobs.finish(job["id"], True, confirmed=True)
+                if updated:
+                    self.engine.print_job_finished.emit(updated)
+                refresh_jobs()
+
+        def update_actions():
+            job = selected_job()
+            retry.setEnabled(bool(job and job["status"] in ("failed", "uncertain")))
+            confirm.setEnabled(bool(job and job["status"] == "uncertain"))
+
+        refresh.clicked.connect(refresh_jobs)
+        close.clicked.connect(dialog.reject)
+        retry.clicked.connect(retry_selected)
+        confirm.clicked.connect(confirm_printed)
+        jobs_table.itemSelectionChanged.connect(update_actions)
+        refresh_jobs()
+        update_actions()
+        dialog.exec()
+        dialog.deleteLater()
 
     # ==========================================================================
     # ИСТОРИЯ И СЧЁТЧИКИ
@@ -1386,215 +1593,20 @@ class OperatorWindow(QWidget):
                 sub=self.lbl_status_sub.text() if hasattr(self, "lbl_status_sub") else "Поднесите штрихкод товара к сканеру"
             )
     def _open_quick_bind_dialog(self):
-        """Открывает диалог быстрой привязки «1 Сканер = 1 Принтер» для текущего ПК."""
-        from PySide6.QtWidgets import QGridLayout, QComboBox
-        from device_discovery import detect_local_scanners, detect_local_printers
-        from workstation_engine import _resolve_config_path
+        from master_devices_window import AssignPrinterDialog
 
+        dialog = AssignPrinterDialog(self, engine=self.engine)
+        dialog.binding_changed.connect(self._on_printer_binding_changed)
         try:
-            import master_devices_window as mdw
-            if hasattr(mdw, "MasterDevicesWidget"):
-                dlg = QDialog(self)
-                dlg.setWindowTitle("Привязка оборудования (1 Сканер = 1 Принтер)")
-                dlg.resize(1080, 660)
-                lay = QVBoxLayout(dlg)
-                lay.setContentsMargins(0, 0, 0, 0)
-                widget = mdw.MasterDevicesWidget(dlg)
-                widget.store = self.store
-                lay.addWidget(widget)
-                dlg.exec()
-                if hasattr(self, "engine"):
-                    self.engine.start_all()
-                self._refresh_header_route()
-                return
-            elif hasattr(mdw, "MasterDevicesWindow"):
-                dlg = mdw.MasterDevicesWindow(store=self.store, parent=self)
-                dlg.exec()
-                if hasattr(self, "engine"):
-                    self.engine.start_all()
-                self._refresh_header_route()
-                return
-        except Exception:
-            pass
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+            self.scan_input.setFocus()
 
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Привязка Сканер ↔ Принтер (этот ПК)")
-        dlg.setMinimumWidth(620)
-        lay = QVBoxLayout(dlg)
-        lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(12)
-
-        hdr = QLabel("Привязка «1 Сканер = 1 Принтер» для текущего компьютера")
-        hdr.setStyleSheet("font-size:16px; font-weight:700;")
-        lay.addWidget(hdr)
-
-        sub = QLabel(
-            "Если к компьютеру подключён 1 сканер и 1 принтер — печать работает автоматически. "
-            "Привязка нужна, если на одном ПК одновременно работают несколько сканеров и принтеров."
-        )
-        sub.setWordWrap(True)
-        sub.setStyleSheet("color:#8b97a6; font-size:12px;")
-        lay.addWidget(sub)
-
-        scanners = detect_local_scanners(connected_only=True, force_refresh=False) or []
-        printers = detect_local_printers(connected_only=False, force_refresh=False) or []
-
-        cfg_p = _resolve_config_path("devices_config.json")
-        cfg_data = {}
-        if cfg_p.exists():
-            try:
-                cfg_data = json.loads(cfg_p.read_text(encoding="utf-8"))
-            except Exception:
-                cfg_data = {}
-        bindings = dict(cfg_data.get("bindings") or {})
-
-        lbl_scan_status = QLabel("🔄 Обновление списка подключённых сканеров и принтеров...")
-        lbl_scan_status.setStyleSheet("color:#3b82f6; font-size:12px; font-weight:600;")
-        lay.addWidget(lbl_scan_status)
-
-        card = QFrame()
-        card.setObjectName("card")
-        fg = QGridLayout(card)
-        fg.setContentsMargins(16, 14, 16, 14)
-        fg.setSpacing(10)
-
-        cmb_sc = QComboBox()
-        cmb_pr = QComboBox()
-
-        def _populate_combos(sc_list, pr_list):
-            cur_sc = cmb_sc.currentData()
-            cur_pr = cmb_pr.currentData()
-            cmb_sc.clear()
-            for sc in (sc_list or []):
-                key = sc.get("device") or sc.get("name") or ""
-                cmb_sc.addItem(f"📡 {sc.get('name', key)} ({sc.get('connect_type', 'USB')})", key)
-            if cmb_sc.count() == 0:
-                cmb_sc.addItem("USB-HID (любой подключённый сканер)", "USB-HID")
-            if cur_sc:
-                i_sc = cmb_sc.findData(cur_sc)
-                if i_sc >= 0:
-                    cmb_sc.setCurrentIndex(i_sc)
-
-            cmb_pr.clear()
-            for pr in (pr_list or []):
-                st = "🟢" if pr.get("online") else "⚪"
-                cmb_pr.addItem(f"{st} {pr.get('name', 'Принтер')}", pr.get("name", ""))
-            if cmb_pr.count() == 0:
-                cmb_pr.addItem("Принтер не найден в системе", "")
-            if cur_pr:
-                i_pr = cmb_pr.findData(cur_pr)
-                if i_pr >= 0:
-                    cmb_pr.setCurrentIndex(i_pr)
-
-        _populate_combos(scanners, printers)
-
-        fg.addWidget(QLabel("Сканер штрихкодов:"), 0, 0)
-        fg.addWidget(cmb_sc, 0, 1)
-        fg.addWidget(QLabel("Назначенный принтер:"), 1, 0)
-        fg.addWidget(cmb_pr, 1, 1)
-        lay.addWidget(card)
-
-        lbl_pairs = QLabel("Активные привязки на этом ПК:")
-        lbl_pairs.setStyleSheet("font-size:13px; font-weight:700;")
-        lay.addWidget(lbl_pairs)
-
-        pairs_tbl = QTableWidget(0, 3)
-        pairs_tbl.setHorizontalHeaderLabels(["Сканер", "Принтер", "Действие"])
-        pairs_tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        pairs_tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        pairs_tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.Fixed)
-        pairs_tbl.setColumnWidth(2, 120)
-        pairs_tbl.verticalHeader().setVisible(False)
-        pairs_tbl.verticalHeader().setDefaultSectionSize(42)
-        pairs_tbl.setMaximumHeight(180)
-        lay.addWidget(pairs_tbl)
-
-        def _render_pairs():
-            pairs_tbl.setRowCount(0)
-            for sc_k, pr_v in bindings.items():
-                r = pairs_tbl.rowCount()
-                pairs_tbl.insertRow(r)
-                pairs_tbl.setItem(r, 0, QTableWidgetItem(str(sc_k)))
-                pairs_tbl.setItem(r, 1, QTableWidgetItem(str(pr_v)))
-                pairs_tbl.setRowHeight(r, 42)
-                w_del = QWidget()
-                l_del = QHBoxLayout(w_del)
-                l_del.setContentsMargins(6, 0, 6, 0)
-                l_del.setAlignment(Qt.AlignCenter)
-                b_del = QPushButton("🗑 Удалить")
-                b_del.setFixedHeight(28)
-                b_del.setStyleSheet("padding:2px 10px; min-height:0px; max-height:28px; font-size:12px;")
-                b_del.clicked.connect(lambda checked=False, k=sc_k: _delete_pair(k))
-                l_del.addWidget(b_del)
-                pairs_tbl.setCellWidget(r, 2, w_del)
-
-        def _delete_pair(sc_k):
-            bindings.pop(sc_k, None)
-            cfg_data["bindings"] = bindings
-            try:
-                cfg_p.parent.mkdir(parents=True, exist_ok=True)
-                cfg_p.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
-                _render_pairs()
-                self.toast.show_message(f"Привязка удалена: {sc_k}", "ok")
-            except Exception as e:
-                QMessageBox.warning(dlg, "Ошибка", f"Не удалось обновить файл: {e}")
-
-        _render_pairs()
-
-        # Фоновое обновление устройств без зависания UI
-        import threading
-        _dlg_alive = {"open": True}
-        dlg.finished.connect(lambda _res=0: _dlg_alive.__setitem__("open", False))
-
-        def _bg_detect():
-            try:
-                sc_fresh = detect_local_scanners(connected_only=True, force_refresh=True) or []
-                pr_fresh = detect_local_printers(connected_only=False, force_refresh=True) or []
-            except Exception:
-                sc_fresh, pr_fresh = [], []
-            def _apply_ui():
-                if not _dlg_alive["open"]:
-                    return
-                _populate_combos(sc_fresh, pr_fresh)
-                lbl_scan_status.setText(f"✅ Найдено: сканеров {len(sc_fresh)}, принтеров {len(pr_fresh)}")
-                lbl_scan_status.setStyleSheet("color:#22c55e; font-size:12px; font-weight:600;")
-            QTimer.singleShot(0, _apply_ui)
-
-        threading.Thread(target=_bg_detect, daemon=True).start()
-
-        btns = QHBoxLayout()
-        btns.addStretch(1)
-        b_cancel = QPushButton("Закрыть")
-        b_cancel.clicked.connect(dlg.reject)
-        b_save = QPushButton("💾 Привязать пару")
-        b_save.setProperty("primary", True)
-        btns.addWidget(b_cancel)
-        btns.addWidget(b_save)
-        lay.addLayout(btns)
-
-        def _save_pair():
-            sc_key = str(cmb_sc.currentData() or "").strip()
-            pr_name = str(cmb_pr.currentData() or "").strip()
-            if not sc_key or not pr_name:
-                QMessageBox.warning(dlg, "Внимание", "Выберите и сканер, и принтер.")
-                return
-            bindings[sc_key] = pr_name
-            cfg_data["bindings"] = bindings
-            try:
-                cfg_p.parent.mkdir(parents=True, exist_ok=True)
-                cfg_p.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
-                _render_pairs()
-                self.toast.show_message(f"Привязано: {sc_key} → {pr_name}", "ok")
-                dlg.accept()
-            except Exception as e:
-                QMessageBox.warning(dlg, "Ошибка", f"Не удалось сохранить привязку: {e}")
-
-        b_save.clicked.connect(_save_pair)
-        if dlg.exec() == QDialog.Accepted:
-            if hasattr(self, "engine"):
-                self.engine.start_all()
-            self._refresh_header_route()
-        self.scan_input.setFocus()
+    @Slot(str, str)
+    def _on_printer_binding_changed(self, scanner_key, printer_name):
+        self._refresh_header_route()
+        self._refresh_posts_panel()
 
     def _refresh_posts_panel(self):
         if not hasattr(self, "posts_panel") or not hasattr(self, "posts_table"):

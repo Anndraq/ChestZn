@@ -128,6 +128,10 @@ class Store:
             result.append(d)
         return result
 
+    def reload_points(self) -> None:
+        """Перечитать справочник точек после локальных и сетевых изменений."""
+        self.points = self._load_points()
+
     def get_point(self, point_id: str):
         """Одна точка."""
         for p in self.points:
@@ -598,6 +602,7 @@ class Store:
             point = self.current_point
 
         with db.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT id, gtin, code, sn FROM pool_codes "
                 "WHERE gtin = ? AND assigned_point = ? AND used = 0 "
@@ -689,14 +694,14 @@ class Store:
     # Импорт кодов ЧЗ (xlsx)
     # ==========================================================
     def import_codes_from_file(self, path: str, point: str,
-                               user: str = None) -> dict:
+                               user: str = None, parsed_rows=None) -> dict:
         try:
             from cz_import import parse_xlsx
         except ImportError as e:
             return {"ok": False, "info": f"Модуль cz_import не найден: {e}"}
 
         try:
-            rows = parse_xlsx(path)
+            rows = parsed_rows if parsed_rows is not None else parse_xlsx(path)
         except Exception as e:
             return {"ok": False, "info": f"Ошибка чтения файла: {e}"}
 
@@ -711,10 +716,11 @@ class Store:
         gtin_counts = {}
 
         with db.get_conn() as conn:
+            from product_catalog import save_fields
             for i, row in enumerate(rows, start=2):
                 try:
                     gtin = str(row.get("gtin", "")).strip()
-                    code = str(row.get("code", "")).strip()
+                    code = str(row.get("code", "")).strip("\r\n")
                     sn = str(row.get("sn", "")).strip() or "—"
 
                     if not gtin or len(gtin) != 14 or not gtin.isdigit():
@@ -735,6 +741,14 @@ class Store:
                         gtin_counts[gtin] = gtin_counts.get(gtin, 0) + 1
                     else:
                         skipped += 1
+                    if row.get("label_fields"):
+                        save_fields(conn, gtin, row["label_fields"])
+                    if row.get("external_key"):
+                        conn.execute(
+                            "INSERT INTO gtin_map(foreign_gtin,cz_gtin) VALUES (?,?) "
+                            "ON CONFLICT(foreign_gtin) DO UPDATE SET cz_gtin=excluded.cz_gtin",
+                            (row["external_key"], gtin),
+                        )
 
                 except Exception as e:
                     errors.append(f"Строка {i}: {e}")
@@ -1463,6 +1477,10 @@ class Store:
         with db.get_conn() as conn:
             conn.execute(
                 "UPDATE counters SET scans=0, prints=0, errors=0 WHERE id = 1"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key,value) "
+                "SELECT 'scan_shift_rowid', COALESCE(MAX(rowid),0) FROM scan_events"
             )
         self.counter["scans"] = 0
         self.counter["prints"] = 0

@@ -455,6 +455,9 @@ class AdminWindow(QWidget):
         ])
         pv.addWidget(self.dash_points_table, stretch=1)
         v.addWidget(pts_card, stretch=1)
+        v.addWidget(QLabel("Сканы по устройствам за текущую смену"))
+        self.dash_scanner_totals = table(["ПК", "Точка", "Сканер", "Сканы", "Печать", "Ошибки"])
+        v.addWidget(self.dash_scanner_totals, stretch=1)
 
         return w
 
@@ -552,137 +555,17 @@ class AdminWindow(QWidget):
         self.toast.show_message("Счётчики смены сброшены в 0", "ok")
 
     def _open_master_devices_window(self):
-        """Открывает окно быстрой привязки «1 Сканер = 1 Принтер» (MasterDevicesWidget из master_devices_window.py)."""
+        from master_devices_window import AssignPrinterDialog
+
+        operator = getattr(self.window(), "operator", None)
+        dialog = AssignPrinterDialog(self, engine=getattr(operator, "engine", None))
+        if operator is not None:
+            dialog.binding_changed.connect(operator._on_printer_binding_changed)
         try:
-            handled = False
-            try:
-                import master_devices_window as mdw
-                if hasattr(mdw, "MasterDevicesWidget"):
-                    dlg = QDialog(self)
-                    dlg.setWindowTitle("Привязка оборудования (1 Сканер = 1 Принтер)")
-                    dlg.resize(1080, 660)
-                    lay = QVBoxLayout(dlg)
-                    lay.setContentsMargins(0, 0, 0, 0)
-                    widget = mdw.MasterDevicesWidget(dlg)
-                    widget.store = self.store
-                    lay.addWidget(widget)
-                    dlg.exec()
-                    handled = True
-                elif hasattr(mdw, "MasterDevicesWindow"):
-                    dlg = mdw.MasterDevicesWindow(store=self.store, parent=self)
-                    dlg.exec()
-                    handled = True
-            except Exception:
-                handled = False
-
-            if not handled:
-                self._open_builtin_quick_bind_dialog()
-
-            self._refresh_devices()
-            self._refresh_dashboard()
-            try:
-                win = self.window()
-                if hasattr(win, "operator") and hasattr(win.operator, "engine"):
-                    win.operator.engine.start_all()
-                if hasattr(win, "operator") and hasattr(win.operator, "_refresh_header_route"):
-                    win.operator._refresh_header_route()
-            except Exception:
-                pass
-        except Exception as e:
-            self.toast.show_message(f"Ошибка открытия окна привязки: {e}", "err")
-
-
-    def _open_builtin_quick_bind_dialog(self):
-        """Встроенный диалог быстрой привязки «1 Сканер = 1 Принтер» для этого ПК."""
-        import json
-        from device_discovery import detect_local_scanners, detect_local_printers
-        from workstation_engine import _resolve_config_path
-
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Быстрая привязка Сканер ↔ Принтер (этот ПК)")
-        dlg.setMinimumWidth(620)
-        lay = QVBoxLayout(dlg)
-        lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(12)
-
-        hdr = QLabel("Привязка «1 Сканер = 1 Принтер» для текущего компьютера")
-        hdr.setStyleSheet("font-size:16px; font-weight:700;")
-        lay.addWidget(hdr)
-
-        sub = QLabel(
-            "Если к компьютеру подключён 1 сканер и 1 принтер — печать работает автоматически. "
-            "Привязка нужна, если на одном ПК одновременно работают несколько сканеров и принтеров."
-        )
-        sub.setWordWrap(True)
-        sub.setStyleSheet("color:#8b97a6; font-size:12px;")
-        lay.addWidget(sub)
-
-        scanners = detect_local_scanners(connected_only=True, force_refresh=True) or []
-        printers = detect_local_printers(connected_only=False, force_refresh=True) or []
-
-        cfg_p = _resolve_config_path("devices_config.json")
-        cfg_data = {}
-        if cfg_p.exists():
-            try:
-                cfg_data = json.loads(cfg_p.read_text(encoding="utf-8"))
-            except Exception:
-                cfg_data = {}
-        bindings = dict(cfg_data.get("bindings") or {})
-
-        card = QFrame()
-        card.setObjectName("card")
-        fg = QGridLayout(card)
-        fg.setContentsMargins(16, 14, 16, 14)
-        fg.setSpacing(10)
-
-        cmb_sc = QComboBox()
-        for sc in scanners:
-            key = sc.get("device") or sc.get("name") or ""
-            cmb_sc.addItem(f"📡 {sc.get('name', key)} ({sc.get('connect_type', 'USB')})", key)
-        if cmb_sc.count() == 0:
-            cmb_sc.addItem("USB-HID (любой подключённый сканер)", "USB-HID")
-
-        cmb_pr = QComboBox()
-        for pr in printers:
-            st = "🟢" if pr.get("online") else "⚪"
-            cmb_pr.addItem(f"{st} {pr.get('name', 'Принтер')}", pr.get("name", ""))
-        if cmb_pr.count() == 0:
-            cmb_pr.addItem("Принтер не найден в системе", "")
-
-        fg.addWidget(QLabel("Сканер штрихкодов:"), 0, 0)
-        fg.addWidget(cmb_sc, 0, 1)
-        fg.addWidget(QLabel("Назначенный принтер:"), 1, 0)
-        fg.addWidget(cmb_pr, 1, 1)
-        lay.addWidget(card)
-
-        btns = QHBoxLayout()
-        btns.addStretch(1)
-        b_cancel = QPushButton("Закрыть")
-        b_cancel.clicked.connect(dlg.reject)
-        b_save = QPushButton("💾 Привязать пару")
-        b_save.setProperty("primary", True)
-        btns.addWidget(b_cancel)
-        btns.addWidget(b_save)
-        lay.addLayout(btns)
-
-        def _save_pair():
-            sc_key = str(cmb_sc.currentData() or "").strip()
-            pr_name = str(cmb_pr.currentData() or "").strip()
-            if not sc_key or not pr_name:
-                QMessageBox.warning(dlg, "Внимание", "Выберите и сканер, и принтер.")
-                return
-            bindings[sc_key] = pr_name
-            cfg_data["bindings"] = bindings
-            try:
-                cfg_p.parent.mkdir(parents=True, exist_ok=True)
-                cfg_p.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
-                self.toast.show_message(f"Привязано: {sc_key} → {pr_name}", "ok")
-                dlg.accept()
-            except Exception as e:
-                QMessageBox.warning(dlg, "Ошибка", f"Не удалось сохранить привязку: {e}")
-
-        b_save.clicked.connect(_save_pair)
-        dlg.exec()
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+        self._refresh_devices()
 
     def _get_live_connected_devices(self):
         """
@@ -741,9 +624,30 @@ class AdminWindow(QWidget):
 
         return rows_out
 
+    def _refresh_scanner_totals(self):
+        import scan_reporting
+
+        is_master = sync_mod.get_pc_role(self.store) == "master"
+        if is_master:
+            sync_mod.read_shared_scanner_summaries(self.store)
+        rows = scan_reporting.dashboard_rows(sync_mod.get_pc_node_name(self.store), is_master)
+        if getattr(self, "_scanner_totals_cache", None) == rows:
+            return
+        self._scanner_totals_cache = rows
+        self.dash_scanner_totals.setRowCount(len(rows))
+        for index, row in enumerate(rows):
+            for column, key in enumerate(("pc_name", "point_id", "scanner_id", "scans", "prints", "errors")):
+                item = cell(str(row[key]))
+                if key == "pc_name":
+                    item.setToolTip(row["node_id"])
+                elif key == "scanner_id":
+                    item.setToolTip(row.get("device_id") or row["scanner_id"])
+                self.dash_scanner_totals.setItem(index, column, item)
+
     def _refresh_dashboard_metrics(self):
         if not self.isVisible() or self.stack.currentIndex() != 0:
             return
+        self._refresh_scanner_totals()
         self.store.counter.update(self.store._load_counter())
         for key in ("scans", "prints", "errors"):
             self.kpi_labels[key].setText(str(self.store.counter.get(key, 0)))
@@ -760,6 +664,7 @@ class AdminWindow(QWidget):
 
     def _refresh_dashboard(self):
         self._clean_legacy_demo_points_in_db()
+        self._refresh_scanner_totals()
 
         self.store.counter.update(self.store._load_counter())
         c = self.store.counter
@@ -932,10 +837,6 @@ class AdminWindow(QWidget):
 
         btn_pts_refresh = QPushButton("🔄 Обновить")
         def _on_points_refresh():
-            try:
-                self.store.reload()
-            except Exception:
-                pass
             self._refresh_points(force_probe=True)
             if hasattr(self, "toast"):
                 self.toast.show_message("Список точек и ПК обновлён", "ok")
@@ -969,10 +870,7 @@ class AdminWindow(QWidget):
 
     def _refresh_points(self, force_probe: bool = False):
         import socket
-        try:
-            self.store.reload()
-        except Exception:
-            pass
+        self.store.reload_points()
         self.points_tree.clear()
 
         if not hasattr(self, "_remote_pc_cache"):
@@ -1075,9 +973,9 @@ class AdminWindow(QWidget):
                         lat = cached[1] if cached else None
                         c_node_l = str(c.get("sync_node") or "").strip().lower()
                         hb_match = (
-                            heartbeats.get(c_ip_l)
-                            or heartbeats.get(c_node_l)
+                            heartbeats.get(c_node_l)
                             or heartbeats.get(c_name_l)
+                            or heartbeats.get(c_ip_l)
                         )
                         hw_suffix = ""
                         if hb_match:
@@ -1286,20 +1184,21 @@ class AdminWindow(QWidget):
             from PySide6.QtWidgets import QApplication
             QApplication.processEvents()
             try:
-                self.store.reload()
-            except Exception:
-                pass
-            try:
-                from device_discovery import detect_local_printers, detect_local_scanners
-                detect_local_printers(force_refresh=True)
-                detect_local_scanners(force_refresh=True)
-            except Exception:
-                pass
-            self._refresh_devices(force_probe=True)
-            btn_refresh.setEnabled(True)
-            btn_refresh.setText("🔄 Обновить")
-            if hasattr(self, "toast"):
-                self.toast.show_message("Статусы оборудования и ПК обновлены", "ok")
+                try:
+                    from device_discovery import detect_local_printers, detect_local_scanners
+                    detect_local_printers(force_refresh=True)
+                    detect_local_scanners(force_refresh=True)
+                except Exception as exc:
+                    log.debug("Не удалось опросить местное оборудование: %s", exc)
+                self._refresh_devices(force_probe=True)
+            except Exception as exc:
+                log.warning("Не удалось обновить точки и оборудование: %s", exc)
+                self.toast.show_message("Не удалось обновить точки и оборудование", "err")
+            else:
+                self.toast.show_message("Точки, ПК и оборудование обновлены", "ok")
+            finally:
+                btn_refresh.setEnabled(True)
+                btn_refresh.setText("🔄 Обновить")
         btn_refresh.clicked.connect(_on_manual_refresh)
         head.addWidget(btn_refresh)
 
@@ -1423,8 +1322,6 @@ class AdminWindow(QWidget):
         import time
         from datetime import datetime
 
-        self.devices_tree.clear()
-
         if not hasattr(self, "_remote_pc_cache"):
             self._remote_pc_cache = {}
 
@@ -1477,14 +1374,12 @@ class AdminWindow(QWidget):
         local_ips = {"127.0.0.1", "localhost", real_ip.lower()}
         cur_pt_id = getattr(self.store, "current_point", "T-01") or "T-01"
 
-        sync_folder = None
-        heartbeats = {}
-        try:
-            sync_folder = sync_mod.get_sync_folder(self.store)
-            if hasattr(sync_mod, "read_pc_heartbeats"):
-                heartbeats = sync_mod.read_pc_heartbeats(sync_folder)
-        except Exception:
-            pass
+        sync_folder = sync_mod.get_sync_folder(self.store)
+        heartbeats = sync_mod.read_pc_heartbeats(sync_folder)
+        if is_master and force_probe:
+            sync_mod.register_worker_heartbeats(heartbeats.values())
+        self.store.reload_points()
+        self.devices_tree.clear()
 
         remote_ips_to_probe = []
 
@@ -1529,8 +1424,14 @@ class AdminWindow(QWidget):
                 c_ip = (comp.get("ip") or "").strip()
                 c_name = (comp.get("name") or "").strip()
                 c_node = (comp.get("sync_node") or "").strip()
+                hb_match = (
+                    heartbeats.get(c_node.lower())
+                    or heartbeats.get(c_name.lower())
+                    or heartbeats.get(c_ip.lower())
+                )
+                remote_worker = is_master and hb_match and hb_match.get("role") == "worker"
 
-                is_local = (
+                is_local = not remote_worker and (
                     (c_ip.lower() in local_ips and c_ip != "")
                     or (c_name.lower() in (my_node.lower(), real_hostname.lower()))
                     or (c_node.lower() in (my_node.lower(), real_hostname.lower()))
@@ -1564,11 +1465,6 @@ class AdminWindow(QWidget):
                     latency_info = f" ({int(lat) if lat else '<1'} мс)" if c_online and lat is not None else ""
 
                     recent_sync_str = ""
-                    hb_match = (
-                        heartbeats.get(c_ip.lower())
-                        or heartbeats.get(c_node.lower())
-                        or heartbeats.get(c_name.lower())
-                    )
                     if hb_match:
                         c_online = True
                         recent_sync_str = f"активен ({hb_match.get('_age_sec', 0):.0f}с назад)"
@@ -1676,9 +1572,7 @@ class AdminWindow(QWidget):
                 if not is_local and hb_match:
                     for hpn in (hb_match.get("printer_names") or []):
                         hpn_s = str(hpn).strip()
-                        if hpn_s and hpn_s.lower() not in shown_pr_names and not any(
-                            hpn_s.lower() in sn or sn in hpn_s.lower() for sn in shown_pr_names
-                        ):
+                        if hpn_s and hpn_s.lower() not in shown_pr_names:
                             shown_pr_names.add(hpn_s.lower())
                             p_item = QTreeWidgetItem(c_item)
                             p_item.setText(0, f"        🖨  {hpn_s}")
@@ -1784,9 +1678,9 @@ class AdminWindow(QWidget):
                         hb_sc_list = [f"Сканер штрихкодов #{i+1}" for i in range(int(hb_match.get("scanners_online") or 0))]
                     for hsn in hb_sc_list:
                         hsn_s = str(hsn).strip()
-                        if hsn_s and hsn_s.lower() not in shown_sc_names and not any(
-                            hsn_s.lower() in sn or sn in hsn_s.lower() for sn in shown_sc_names
-                        ):
+                        scanner_label = hsn_s.lower()
+                        scanner_name = scanner_label.rsplit(" (", 1)[0]
+                        if hsn_s and scanner_label not in shown_sc_names and scanner_name not in shown_sc_names:
                             shown_sc_names.add(hsn_s.lower())
                             s_item = QTreeWidgetItem(c_item)
                             s_item.setText(0, f"        📡  {hsn_s}")
@@ -1809,6 +1703,9 @@ class AdminWindow(QWidget):
                             s_item.setForeground(2, QBrush(QColor("#22c55e")))
                             s_item.setText(3, ls.get("device") or "USB")
                             s_item.setText(4, "подключён сейчас")
+
+                if force_probe and not is_local and hb_match:
+                    c_item.setExpanded(True)
 
             # Итоговый статус точки в дереве (только зелёный или красный)
             if point_has_online_comp:
@@ -2015,10 +1912,6 @@ class AdminWindow(QWidget):
                             (pid, pname, paddr),
                         )
                         conn.commit()
-                    if hasattr(self.store, "reload"):
-                        self.store.reload()
-                    else:
-                        self.store.points.append({"id": pid, "name": pname, "address": paddr, "computers": []})
                     ok, err_info = True, ""
                 if ok:
                     self.toast.show_message(f"Точка «{pid} — {pname}» создана", "ok")

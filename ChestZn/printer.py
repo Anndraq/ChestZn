@@ -842,6 +842,10 @@ def render_template_section_to_qimage(
     from PySide6.QtGui import QImage, QPainter, QColor, QFont, QFontMetrics, QPen
     from barcode import render_datamatrix
 
+    if section.get("group_label"):
+        from aggregation import label_image
+        return label_image(code, section, section["group_label"])
+
     w_mm = float(section.get("w") or 58.0)
     h_mm = float(section.get("h") or 40.0)
     dpi = int(section.get("dpi") or 203)
@@ -1186,6 +1190,23 @@ def _send_raw_bytes_to_printer(pr_name: str, pr_ip: str, pr_port: int, raw_paylo
         return {"ok": True, "info": f"Отправлено на принтер «{pr_name}»"}
     finally:
         win32print.ClosePrinter(h)
+
+
+def print_pallet_label(code, cfg):
+    """Отправить общую этикетку через ту же очередь и транспорт принтера."""
+    name = str(cfg.get("printer_name") or "").strip()
+    ip = str(cfg.get("printer_ip") or "").strip()
+    section = {"w": float(cfg.get("label_width_mm") or 58), "h": float(cfg.get("label_height_mm") or 40),
+               "dpi": int(cfg.get("dpi") or 203), "group_label": cfg["group_label"]}
+    lang = str(cfg.get("printer_lang") or "auto").lower()
+    if lang == "auto":
+        lang = detect_language(name) if name else "tspl"
+    if lang in ("windows", "ezpl") and name and not ip:
+        return _print_sections_via_windows_gdi(name, code, [section], {})
+    if lang not in ("zpl", "tspl"):
+        return {"ok": False, "info": "Для этого режима используйте принтер с драйвером Windows."}
+    builder = build_wysiwyg_zpl_from_template if lang == "zpl" else build_wysiwyg_tspl_from_template
+    return _send_raw_bytes_to_printer(name, ip, int(cfg.get("printer_port") or 9100), builder(code, section, {}))
 
 
 def print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs) -> Dict[str, Any]:

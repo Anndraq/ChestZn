@@ -22,11 +22,13 @@ import re
 import json
 import threading
 import socket
+from uuid import uuid4
 from datetime import datetime
 from pathlib import Path
 from typing import Tuple, Optional, Dict, Any, List
 
 from logger import get_logger
+import scan_reporting
 log = get_logger("sync")
 
 SYNC_VERSION = 2
@@ -497,6 +499,7 @@ def save_codes_and_shk_links_to_db(
     codes: List[Dict[str, Any]],
     gtin_map_extra: Optional[List[Dict[str, Any]]] = None,
     batch_name: str = "SYNC_JSON",
+    package_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Быстро (одной транзакцией SQLite) сохраняет массив кодов ДМ и связки `ШК -> GTIN ЧЗ`
@@ -534,7 +537,7 @@ def save_codes_and_shk_links_to_db(
                 save_fields(conn, item.get("gtin"), item["label_fields"])
         seen_pairs = set()
         for idx, c in enumerate(codes):
-            raw_code = str(c.get("code") or c.get("mark_code") or "").strip()
+            raw_code = str(c.get("code") or c.get("mark_code") or "").strip("\r\n")
             if not raw_code:
                 continue
 
@@ -588,16 +591,17 @@ def save_codes_and_shk_links_to_db(
             try:
                 cur = conn.execute(
                     "INSERT OR IGNORE INTO pool_codes "
-                    "(gtin, code, sn, assigned_point, used, printed, import_batch, created_at) "
-                    "VALUES (?, ?, ?, ?, 0, 0, ?, ?)",
-                    (cz_gtin, raw_code, sn, point_id, order_lbl, now_str),
+                    "(gtin, code, sn, assigned_point, used, printed, import_batch, package_id, created_at) "
+                    "VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)",
+                    (cz_gtin, raw_code, sn, point_id, order_lbl, package_id, now_str),
                 )
                 if cur.rowcount and cur.rowcount > 0:
                     added += 1
                 else:
                     conn.execute(
-                        "UPDATE pool_codes SET assigned_point = ? WHERE code = ? AND used = 0",
-                        (point_id, raw_code),
+                        "UPDATE pool_codes SET assigned_point = ?, package_id = COALESCE(?, package_id) "
+                        "WHERE code = ? AND used = 0",
+                        (point_id, package_id, raw_code),
                     )
             except Exception:
                 cur = conn.execute(
@@ -653,6 +657,7 @@ def claim_and_import_json_package(
         codes=codes,
         gtin_map_extra=gtin_map_extra,
         batch_name=batch_title,
+        package_id=package_path.name,
     )
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -891,8 +896,6 @@ def publish_pc_heartbeat(store=None) -> Optional[Path]:
     try:
         folder = get_sync_folder(store)
         hb_dir = heartbeats_dir(folder)
-        hb_dir.mkdir(parents=True, exist_ok=True)
-
         role = get_pc_role(store)
         node_name = get_pc_node_name(store)
         point_id = getattr(store, "current_point", None) or "T-01"
@@ -945,12 +948,28 @@ def publish_pc_heartbeat(store=None) -> Optional[Path]:
             "ts": time.time(),
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
-        _write_json(hb_path, payload)
         if role != "master":
+            snapshot = scan_reporting.local_snapshot(payload["node_name"], publish=True)
+            payload["scan_summary"] = snapshot
             send_http_heartbeat(store, payload)
+            _write_json(scanner_summary_path(folder, snapshot["node_id"]), snapshot)
+        _write_json(hb_path, payload)
         return hb_path
     except Exception:
         return None
+
+
+def scanner_summary_path(folder: Path, node_id: str) -> Path:
+    return Path(folder) / "scanner_summaries" / f"{node_id}.json"
+
+
+def read_shared_scanner_summaries(store) -> None:
+    folder = get_sync_folder(store) / "scanner_summaries"
+    try:
+        for path in folder.glob("*.json"):
+            scan_reporting.save_remote(_read_json(path))
+    except OSError as exc:
+        log.debug("Не удалось прочитать сетевые итоги сканов: %s", exc)
 
 
 def read_pc_heartbeats(folder: Optional[Path] = None, max_age_sec: float = 90.0) -> Dict[str, dict]:
@@ -959,35 +978,35 @@ def read_pc_heartbeats(folder: Optional[Path] = None, max_age_sec: float = 90.0)
     Возвращает словарь с ключами по node_name.lower(), hostname.lower(), ip и point_id.
     """
     import time
+
+    now = time.time()
     result: Dict[str, dict] = {}
+
+    def add_heartbeat(data: dict, fallback_ts: float = 0.0) -> None:
+        age = round(now - (float(data.get("ts") or 0) or fallback_ts), 1)
+        if age > max_age_sec:
+            return
+        heartbeat = dict(data, _age_sec=age)
+        for field in ("node_name", "hostname", "ip", "point_id"):
+            key = str(data.get(field) or "").strip().lower()
+            if key and (key not in result or age < result[key]["_age_sec"]):
+                result[key] = heartbeat
+
+    for heartbeat in list(_HTTP_HEARTBEATS.values()):
+        add_heartbeat(heartbeat)
+
+    hb_dir = heartbeats_dir(folder if folder is not None else get_sync_folder(None))
     try:
-        if folder is None:
-            folder = get_sync_folder(None)
-        hb_dir = heartbeats_dir(folder)
-        if not hb_dir.exists():
-            return result
-        now = time.time()
-        for k_h, v_h in list(_HTTP_HEARTBEATS.items()):
-            ts_h = float(v_h.get("ts") or 0.0)
-            if (now - ts_h) <= max_age_sec:
-                v_copy = dict(v_h)
-                v_copy["_age_sec"] = round(now - ts_h, 1)
-                result[k_h] = v_copy
-        for f in hb_dir.glob("*.json"):
-            data = _read_json(f)
+        for path in hb_dir.glob("*.json"):
+            data = _read_json(path)
             if not isinstance(data, dict):
                 continue
-            ts = float(data.get("ts") or 0.0)
-            age = now - ts if ts > 0 else (now - f.stat().st_mtime)
-            if age > max_age_sec:
-                continue
-            data["_age_sec"] = round(age, 1)
-            for key_field in ("ip", "node_name", "hostname", "point_id"):
-                val = str(data.get(key_field) or "").strip().lower()
-                if val:
-                    result[val] = data
-    except Exception:
-        pass
+            try:
+                add_heartbeat(data, path.stat().st_mtime)
+            except (OSError, TypeError, ValueError) as exc:
+                log.debug("Не удалось учесть сетевой маячок %s: %s", path, exc)
+    except OSError as exc:
+        log.debug("Папка сетевых маячков недоступна: %s", exc)
     return result
 
 
@@ -999,7 +1018,7 @@ DEFAULT_SYNC_PORT = 8765
 _HTTP_SERVER = None
 _HTTP_SERVER_THREAD = None
 _HTTP_SERVER_LOCK = threading.Lock()
-_HTTP_HEARTBEATS: Dict[str, dict] = {}
+_HTTP_HEARTBEATS: Dict[Tuple[str, str], dict] = {}
 
 
 def get_master_address(store=None) -> Tuple[str, int]:
@@ -1107,46 +1126,73 @@ def test_master_connection(host: str, port: int = DEFAULT_SYNC_PORT, timeout: fl
         }
 
 
-def _auto_register_worker_in_master(store, hb: dict) -> None:
-    """Автоматически регистрирует новый Рабочий ПК и его точку на Мастер-ПК при первом heartbeat."""
-    try:
-        point_id = str(hb.get("point_id") or "").strip().upper() or "T-01"
-        node_name = str(hb.get("node_name") or hb.get("hostname") or "").strip()
-        ip_addr = str(hb.get("ip") or "").strip()
-        if not node_name:
-            return
+def register_worker_heartbeats(heartbeats) -> None:
+    """Зарегистрировать точки и рабочие ПК из полученных сетевых маячков."""
+    import db
 
-        import db
-        with db.get_conn() as conn:
-            pt = conn.execute("SELECT id FROM points WHERE id = ?", (point_id,)).fetchone()
-            if pt is None:
-                conn.execute(
-                    "INSERT INTO points (id, name, address) VALUES (?, ?, ?)",
-                    (point_id, f"Пост {point_id}", "Добавлен автоматически по сети"),
-                )
+    workers = {}
+    for heartbeat in heartbeats:
+        if heartbeat.get("role", "worker") != "worker":
+            continue
+        point_id = str(heartbeat.get("point_id") or "").strip().upper() or "T-01"
+        hostname = str(heartbeat.get("hostname") or "").strip()
+        node_name = str(heartbeat.get("node_name") or hostname).strip()
+        if node_name:
+            workers[(point_id, node_name.lower())] = (
+                point_id, node_name, hostname, str(heartbeat.get("ip") or "").strip()
+            )
+    if not workers:
+        return
 
+    with db.get_conn() as conn:
+        # HTTP-приём и обновление дерева могут регистрировать один и тот же ПК.
+        conn.execute("BEGIN IMMEDIATE")
+        changed_points = set()
+        for point_id, node_name, hostname, ip_addr in workers.values():
+            lookup_ip = ip_addr if ip_addr not in ("127.0.0.1", "::1", "0.0.0.0") else ""
             comp = conn.execute(
-                "SELECT id, ip FROM computers WHERE point_id = ? AND (LOWER(name) = LOWER(?) OR LOWER(sync_node) = LOWER(?) OR (ip != '' AND ip = ?)) LIMIT 1",
-                (point_id, node_name, node_name, ip_addr),
+                """
+                SELECT id, ip, sync_node, online, deleted
+                FROM computers
+                WHERE point_id = ?
+                  AND (LOWER(sync_node) = LOWER(?) OR LOWER(name) = LOWER(?)
+                       OR (? != '' AND LOWER(name) = LOWER(?))
+                       OR (? != '' AND ip = ?))
+                ORDER BY deleted,
+                         CASE WHEN LOWER(sync_node) = LOWER(?) THEN 0
+                              WHEN LOWER(name) IN (LOWER(?), LOWER(?)) THEN 1
+                              ELSE 2 END, sort_order, id
+                LIMIT 1
+                """,
+                (point_id, node_name, node_name, hostname, hostname, lookup_ip, lookup_ip,
+                 node_name, node_name, hostname),
             ).fetchone()
+            if comp is not None and comp["deleted"]:
+                continue
+
+            conn.execute(
+                "INSERT INTO points (id, name, address) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                (point_id, f"Пост {point_id}", "Добавлен автоматически по сети"),
+            )
             if comp is None:
                 conn.execute(
-                    "INSERT INTO computers (point_id, name, ip, role, sync_node, sync_enabled, online) "
-                    "VALUES (?, ?, ?, ?, ?, 1, 1)",
-                    (point_id, node_name, ip_addr, "Рабочий пост", node_name),
+                    "INSERT INTO computers (id, node_id, point_id, name, ip, role, sync_node, "
+                    "sync_enabled, online) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)",
+                    (uuid4().hex, db.get_node_id(conn), point_id, node_name, ip_addr, "Рабочий пост", node_name),
                 )
-            elif ip_addr and comp["ip"] != ip_addr:
-                conn.execute("UPDATE computers SET ip = ?, online = 1 WHERE id = ?", (ip_addr, comp["id"]))
-            conn.commit()
+                changed_points.add(point_id)
+            else:
+                current_ip = lookup_ip or comp["ip"]
+                if (current_ip, node_name, 1) != (comp["ip"], comp["sync_node"], comp["online"]):
+                    conn.execute(
+                        "UPDATE computers SET ip = ?, sync_node = ?, online = 1 "
+                        "WHERE id = ?",
+                        (current_ip, node_name, comp["id"]),
+                    )
+                    changed_points.add(point_id)
 
-        if store is not None and hasattr(store, "reload"):
-            try:
-                store.reload()
-            except Exception:
-                pass
-    except Exception as e:
-        log.debug("auto_register_worker_in_master: %s", e)
-
+        for point_id in changed_points:
+            db.sync_computers_json(conn, point_id)
 
 
 def _merge_remote_scanner_stats(rows: list) -> int:
@@ -1290,15 +1336,17 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                             "ts": time.time(),
                             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         }
-                        for k_f in ("ip", "node_name", "hostname", "point_id"):
-                            val = str(hb.get(k_f) or "").strip().lower()
-                            if val:
-                                _HTTP_HEARTBEATS[val] = hb
+                        register_worker_heartbeats((hb,))
+                        scan_reporting.save_remote(data.get("scan_summary"))
+                        heartbeat_key = (hb["point_id"].upper(), hb["node_name"].lower())
+                        _HTTP_HEARTBEATS[heartbeat_key] = hb
                         hb_file = heartbeats_dir(folder) / (
                             _sanitize_filename_part(f"{hb['point_id']}_{hb['node_name']}", max_len=48) + ".json"
                         )
-                        _write_json(hb_file, hb)
-                        _auto_register_worker_in_master(store, hb)
+                        try:
+                            _write_json(hb_file, hb)
+                        except OSError as exc:
+                            log.warning("Не удалось сохранить сетевой маячок %s: %s", hb_file, exc)
                         self._send_json(200, {"ok": True})
 
                     elif self.path == "/api/packages/claim":
