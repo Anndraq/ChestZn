@@ -303,6 +303,23 @@ CREATE TABLE IF NOT EXISTS scan_events (
     synced_at     TEXT,
     exported_at   TEXT
 );
+CREATE TABLE IF NOT EXISTS code_history (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    event TEXT NOT NULL,
+    status TEXT NOT NULL,
+    point TEXT,
+    scanner TEXT,
+    printer TEXT,
+    operator TEXT,
+    detail TEXT,
+    is_copy INTEGER NOT NULL DEFAULT 0,
+    ts TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    sent INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_code_history_code ON code_history(code, seq);
+CREATE INDEX IF NOT EXISTS idx_code_history_unsent ON code_history(sent, seq);
 CREATE TABLE IF NOT EXISTS scanner_shift_snapshots (
     node_id TEXT PRIMARY KEY, pc_name TEXT NOT NULL, revision INTEGER NOT NULL, rows_json TEXT NOT NULL
 );
@@ -995,6 +1012,7 @@ def _migrate_schema(conn):
         "CREATE INDEX IF NOT EXISTS idx_scan_events_print_queue "
         "ON scan_events(status, printer_id) WHERE print_config IS NOT NULL"
     )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_scan_events_code ON scan_events(cz_code, is_copy)")
     if "exported_at" not in cols:
         conn.execute("ALTER TABLE scan_events ADD COLUMN exported_at TEXT")
         log.info("Добавлена колонка scan_events.exported_at")

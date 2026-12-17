@@ -1,6 +1,7 @@
 """Админ-панель: боковое меню + QStackedWidget с разделами."""
 import re
 from typing import Optional
+from threading import Thread
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFrame, QLabel,
@@ -17,7 +18,7 @@ from device_dialogs import (
 )
 
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QBrush
 
 from store import Store
@@ -90,12 +91,18 @@ def cell(text, color: Optional[str] = None, mono: bool = False) -> QTableWidgetI
 
 
 class AdminWindow(QWidget):
+    template_catalog_ready = Signal(int, str, object, str)
+
     def __init__(self, store: Store, parent=None):
         super().__init__(parent)
         self.store = store
         self.toast = Toast(self)
 
         from PySide6.QtCore import QTimer
+        self._tpl_catalog_request = 0
+        self._tpl_product_batch = ""
+        self._tpl_selected_gtin = ""
+        self.template_catalog_ready.connect(self._on_tpl_catalog_ready)
         self._tpl_preview_timer = QTimer(self)
         self._tpl_preview_timer.setSingleShot(True)
         self._tpl_preview_timer.setInterval(30)
@@ -2257,6 +2264,7 @@ class AdminWindow(QWidget):
 
         self._refresh_bindings()
         self._tpl_populate_shk_combo()
+        self._tpl_refresh_catalog()
 
     def _on_template_select(self):
         rows = self.tpl_list.selectionModel().selectedRows()
@@ -2400,19 +2408,7 @@ class AdminWindow(QWidget):
             return None
         return tpls[idx]
 
-    def _tpl_add_field(self, tab_key: str):
-        name, ok = QInputDialog.getText(
-            self, "Новое поле",
-            "Системное имя (например, country, manufacturer, batch):"
-        )
-        if not ok or not name.strip():
-            return
-        from product_catalog import normalize_field_key
-        name = normalize_field_key(name)
-        if not name:
-            QMessageBox.warning(self, "Новое поле", "Введите имя поля из заголовка файла.")
-            return
-
+    def _tpl_insert_field(self, tab_key: str, name: str, x: int = 0, y: int = 0, label: str = ""):
         widgets = self._tpl_tab_widgets.get(tab_key)
         if not widgets:
             return
@@ -2426,7 +2422,7 @@ class AdminWindow(QWidget):
         item_name = QTableWidgetItem(name)
         item_name.setFlags(item_name.flags() & ~Qt.ItemIsEditable)
         t.setItem(r, 0, item_name)
-        t.setItem(r, 1, QTableWidgetItem(name))
+        t.setItem(r, 1, QTableWidgetItem(label or name))
 
         chk = QCheckBox()
         wrap_chk = QWidget()
@@ -2457,7 +2453,7 @@ class AdminWindow(QWidget):
         spin_size.valueChanged.connect(self._tpl_refresh_preview)
         t.setCellWidget(r, 4, spin_size)
 
-        item_xy = QTableWidgetItem("X:0 Y:0")
+        item_xy = QTableWidgetItem(f"X:{x} Y:{y}")
         item_xy.setFlags(item_xy.flags() & ~Qt.ItemIsEditable)
         t.setItem(r, 5, item_xy)
 
@@ -2781,77 +2777,35 @@ class AdminWindow(QWidget):
             item.setText(new_label)
         t.blockSignals(False)
 
+
     def _tpl_add_field_active_tab(self):
-        """Добавляет поле, соответствующее ключу из каталога товаров."""
-        tab_idx = self.tpl_tabs.currentIndex() if hasattr(self, "tpl_tabs") else 0
-        tab_key = ["combined", "cz", "label"][tab_idx] if 0 <= tab_idx < 3 else "combined"
-        name, ok = QInputDialog.getText(
-            self, "Добавить поле на этикетку",
-            "Имя столбца из файла (например: material, country, партия):"
-        )
-        if not ok or not name.strip():
+        tab_key = ("combined", "cz", "label")[self.tpl_tabs.currentIndex()]
+        existing = {f["name"].lower() for f in self._collect_fields_from_table(tab_key)}
+        preview = self.label_preview
+        common = {"name_ru": "Название товара", "article": "Артикул", "model": "Модель",
+                  "size": "Размер", "color": "Цвет", "gtin": "GTIN", "shk": "Штрихкод",
+                  "sn": "Серийный номер", "date": "Дата", "qty": "Количество"}
+        _code, sn, gtin, shk = preview._resolve_sample_dm()
+        values = dict(gtin=gtin, shk=shk, sn=sn, qty="1 шт.")
+        values.update(preview.product_fields)
+        options = {}
+        for key, value in values.items():
+            if key.lower() in existing or key.lower() == "datamatrix":
+                continue
+            label = preview.field_captions.get(key) or common.get(key) or key.replace("_", " ")
+            caption = f"{label} ({key})" + (f" · {value[:65]}" if value else "")
+            options[caption] = (key, label)
+        if not options:
+            QMessageBox.information(self, "Поле шаблона", "Все доступные поля уже добавлены.")
             return
-        from product_catalog import normalize_field_key
-        name = normalize_field_key(name)
-        if not name:
-            QMessageBox.warning(self, "Поле шаблона", "Введите имя поля из заголовка столбца.")
-            return
-        default_label, ok = QInputDialog.getText(
-            self, "Название на этикетке", "Подпись, которая будет напечатана:", text=name
+        choice, ok = QInputDialog.getItem(
+            self, "Добавить поле", "Поле товара или кода:", list(options), editable=False
         )
         if not ok:
             return
-        widgets = self._tpl_tab_widgets.get(tab_key)
-        if not widgets:
-            return
-        t = widgets["fields"]
-        if any(t.item(row, 0) and t.item(row, 0).text() == name for row in range(t.rowCount())):
-            QMessageBox.information(self, "Поле шаблона", f"Поле «{name}» уже добавлено.")
-            return
-        r = t.rowCount()
-        t.insertRow(r)
-
-        item_name = QTableWidgetItem(name)
-        item_name.setFlags(item_name.flags() & ~Qt.ItemIsEditable)
-        item_name.setData(Qt.UserRole, {"bold": False, "italic": False})
-        t.setItem(r, 0, item_name)
-        t.setItem(r, 1, QTableWidgetItem(default_label))
-
-        chk = QCheckBox()
-        wrap_chk = QWidget()
-        wl = QHBoxLayout(wrap_chk)
-        wl.setContentsMargins(0, 0, 0, 0)
-        wl.addWidget(chk)
-        wl.setAlignment(Qt.AlignCenter)
-        t.setCellWidget(r, 2, wrap_chk)
-
-        spin_font = QSpinBox()
-        spin_font.setRange(6, 40)
-        spin_font.setValue(10)
-        spin_font.setAlignment(Qt.AlignCenter)
-        spin_font.valueChanged.connect(self._tpl_refresh_preview)
-        t.setCellWidget(r, 3, spin_font)
-
-        spin_size = QDoubleSpinBox()
-        spin_size.setRange(0, 200)
-        spin_size.setDecimals(0)
-        spin_size.setSuffix(" мм")
-        spin_size.setValue(0)
-        spin_size.setEnabled(False)
-        spin_size.valueChanged.connect(self._tpl_refresh_preview)
-        t.setCellWidget(r, 4, spin_size)
-
-        # Размещаем новое поле внутри безопасной зоны со ступенчатым отступом по Y
-        y_pos = min(220, 16 + r * 28)
-        item_xy = QTableWidgetItem(f"X:16 Y:{y_pos}")
-        item_xy.setFlags(item_xy.flags() & ~Qt.ItemIsEditable)
-        t.setItem(r, 5, item_xy)
-
-        if hasattr(self, "label_preview"):
-            self.label_preview._selected = (tab_key, r)
-            self.label_preview._notify_selection_changed()
-        self._tpl_refresh_preview()
-
+        field, label = options[choice]
+        row = self._tpl_tab_widgets[tab_key]["fields"].rowCount()
+        self._tpl_insert_field(tab_key, field, x=16, y=min(220,16+row*28), label=label)
 
     def _collect_all_config(self) -> dict:
         config = {"print_mode": self.tpl_mode_combo.currentData()}
@@ -3237,7 +3191,7 @@ class AdminWindow(QWidget):
         top_hdr = QHBoxLayout()
         top_hdr.setSpacing(10)
 
-        title = QLabel("ПРЕДПРОСМОТР И НАСТРОЙКА ЭТИКЕТКИ (РЕАЛЬНЫЙ ДМ ПО ШК)")
+        title = QLabel("Предпросмотр этикетки")
         title.setStyleSheet(
             "color:#64748b; font-size:11px; font-weight:700; letter-spacing:1.2px;"
         )
@@ -3248,6 +3202,23 @@ class AdminWindow(QWidget):
         top_hdr.addWidget(self.tpl_linked_dm_label)
         v.addLayout(top_hdr)
 
+        selection = QHBoxLayout()
+        self.tpl_batch_combo = QComboBox()
+        self.tpl_batch_combo.setMinimumWidth(210)
+        self.tpl_batch_combo.addItem("Выберите партию", "")
+        self.tpl_product_combo = QComboBox()
+        self.tpl_product_combo.addItem("Выберите товар", None)
+        self.tpl_batch_combo.currentIndexChanged.connect(self._tpl_batch_selected)
+        self.tpl_product_combo.currentIndexChanged.connect(self._tpl_product_selected)
+        refresh_catalog = QPushButton("Обновить партии")
+        refresh_catalog.clicked.connect(self._tpl_refresh_catalog)
+        selection.addWidget(QLabel("Партия"))
+        selection.addWidget(self.tpl_batch_combo, 1)
+        selection.addWidget(QLabel("Товар"))
+        selection.addWidget(self.tpl_product_combo, 2)
+        selection.addWidget(refresh_catalog)
+        v.addLayout(selection)
+
         shk_row = QHBoxLayout()
         shk_row.setSpacing(8)
         shk_lbl = QLabel("ШК товара:")
@@ -3257,7 +3228,13 @@ class AdminWindow(QWidget):
         self.tpl_shk_combo = QComboBox()
         self.tpl_shk_combo.setEditable(True)
         self.tpl_shk_combo.setInsertPolicy(QComboBox.NoInsert)
+        from PySide6.QtCore import QTimer
+        self._tpl_shk_timer = QTimer(self)
+        self._tpl_shk_timer.setSingleShot(True)
+        self._tpl_shk_timer.setInterval(350)
+        self._tpl_shk_timer.timeout.connect(self._tpl_on_shk_selected)
         if self.tpl_shk_combo.lineEdit():
+            self.tpl_shk_combo.lineEdit().textEdited.connect(self._tpl_schedule_shk_lookup)
             self.tpl_shk_combo.lineEdit().setPlaceholderText("Выберите или отсканируйте ШК (EAN-13) / GTIN для подстановки ДМ...")
             self.tpl_shk_combo.lineEdit().returnPressed.connect(self._tpl_on_shk_selected)
         self.tpl_shk_combo.activated.connect(lambda _: self._tpl_on_shk_selected())
@@ -3273,7 +3250,6 @@ class AdminWindow(QWidget):
         )
         btn_apply_shk.clicked.connect(self._tpl_on_shk_selected)
         shk_row.addWidget(btn_apply_shk)
-
         shk_row.addSpacing(8)
         lbl_sample = QLabel("Образец текста:")
         lbl_sample.setStyleSheet("color:#64748b; font-size:12px; font-weight:600;")
@@ -3653,34 +3629,138 @@ class AdminWindow(QWidget):
                 self.tpl_shk_combo.setCurrentIndex(idx)
         self._tpl_update_linked_dm_status()
 
+
+    def _tpl_schedule_shk_lookup(self, text: str):
+        self._tpl_shk_timer.stop()
+        text = text.strip()
+        if text.isascii() and text.isdigit() and len(text) in (13, 14):
+            self._tpl_shk_timer.start()
+
     def _tpl_on_shk_selected(self):
-        if not hasattr(self, "tpl_shk_combo") or not hasattr(self, "label_preview"):
+        if not hasattr(self, "label_preview"):
             return
-        shk = self.tpl_shk_combo.currentData()
-        if shk is None or shk == "":
-            raw_txt = self.tpl_shk_combo.currentText().strip()
-            if raw_txt and not raw_txt.startswith("⚡"):
-                # Извлекаем цифры ШК, если пользователь ввёл/отсканировал вручную
-                import re
-                m = re.search(r"(\d{8,14})", raw_txt)
-                shk = m.group(1) if m else raw_txt
-            else:
-                shk = ""
-        self.label_preview.set_shk_for_preview(shk)
+        self._tpl_shk_timer.stop()
+        self._tpl_catalog_request += 1
+        self.tpl_batch_combo.blockSignals(True)
+        self.tpl_batch_combo.setCurrentIndex(0)
+        self.tpl_batch_combo.blockSignals(False)
+        self.tpl_product_combo.blockSignals(True)
+        self.tpl_product_combo.clear()
+        self.tpl_product_combo.addItem("Выберите товар",None)
+        self.tpl_product_combo.blockSignals(False)
+        combo = self.tpl_shk_combo
+        text = combo.currentText().strip()
+        if text == combo.itemText(combo.currentIndex()).strip():
+            shk = combo.currentData() or ""
+        else:
+            shk = text
+        result = self.label_preview.set_shk_for_preview(shk)
         self._tpl_update_linked_dm_status()
+        if shk and not result["ok"]:
+            self.tpl_linked_dm_label.setText(f"Для ШК {shk} ДМ не найден в пуле или опубликованных партиях")
 
     def _tpl_update_linked_dm_status(self):
         if not hasattr(self, "tpl_linked_dm_label") or not hasattr(self, "label_preview"):
             return
-        try:
-            dm_code, sn_val, gtin_val, matched_shk = self.label_preview._resolve_sample_dm()
-            short_dm = dm_code[:38] + "..." if len(dm_code) > 38 else dm_code
-            self.tpl_linked_dm_label.setText(
-                f"ШК/GTIN: {matched_shk or gtin_val}  ·  SN: {sn_val}  ·  ДМ ({len(dm_code)} симв.): {short_dm}"
-            )
-        except Exception:
-            pass
+        dm_code, sn_val, gtin_val, matched_shk = self.label_preview._resolve_sample_dm()
+        if not dm_code:
+            return
+        fields = self.label_preview.product_fields
+        self.tpl_linked_dm_label.setText(
+            f"GTIN: {gtin_val}  ·  SN: {sn_val}  ·  "
+            + (f"Полей товара: {len(fields)}" if fields else "Подробные данные товара отсутствуют")
+        )
 
+    def _tpl_refresh_catalog(self):
+        key = self.tpl_batch_combo.currentData() or ""
+        self._tpl_catalog_query("batches", key)
+
+    def _tpl_batch_selected(self):
+        self._tpl_shk_timer.stop()
+        self._tpl_catalog_request += 1
+        previous = self.tpl_product_combo.currentData() or {}
+        key = self.tpl_batch_combo.currentData()
+        if self._tpl_product_batch == key and previous:
+            self._tpl_selected_gtin = previous["gtin"]
+        elif self._tpl_product_batch != key:
+            self._tpl_selected_gtin = ""
+        self._tpl_product_batch = key
+        self.tpl_product_combo.blockSignals(True)
+        self.tpl_product_combo.clear()
+        self.tpl_product_combo.addItem("Выберите товар", None)
+        self.tpl_product_combo.blockSignals(False)
+        self._tpl_product_selected()
+        if key:
+            self.tpl_linked_dm_label.setText("Загрузка товаров партии…")
+            self._tpl_catalog_query("products", key)
+
+    def _tpl_product_selected(self):
+        record = self.tpl_product_combo.currentData()
+        if not record:
+            self.label_preview.set_product_for_preview({"code": "", "gtin": ""})
+            self.tpl_linked_dm_label.setText("Выберите партию и товар для предпросмотра")
+            return
+        self.label_preview.set_product_for_preview(record)
+        self._tpl_update_linked_dm_status()
+
+    def _tpl_catalog_query(self, kind, key):
+        self._tpl_catalog_request += 1
+        request = self._tpl_catalog_request
+
+        def load():
+            result = None
+            error = ""
+            try:
+                if kind == "batches":
+                    result, error = sync_mod.template_batch_choices(self.store)
+                else:
+                    result = sync_mod.template_batch_products(self.store,key)
+            except Exception as exc:
+                error = str(exc)
+            try:
+                self.template_catalog_ready.emit(request,kind,result,error)
+            except RuntimeError:
+                pass
+
+        Thread(target=load, name="dotmark-template-catalog", daemon=True).start()
+
+    def _on_tpl_catalog_ready(self, request, kind, result, error):
+        if request != self._tpl_catalog_request:
+            return
+        if kind == "batches":
+            if result is not None:
+                combo = self.tpl_batch_combo
+                key = combo.currentData()
+                combo.blockSignals(True)
+                combo.clear()
+                combo.addItem("Выберите партию" if result else "Нет доступных партий","")
+                for batch,caption in result.items():
+                    combo.addItem(caption,batch)
+                combo.setCurrentIndex(max(0,combo.findData(key)))
+                combo.blockSignals(False)
+                if combo.currentData():
+                    self._tpl_batch_selected()
+            if error:
+                self.tpl_linked_dm_label.setText("Часть партий недоступна · SQL Server")
+                self.tpl_linked_dm_label.setToolTip(error)
+            return
+        if result is None:
+            self.tpl_linked_dm_label.setText("Не удалось загрузить товары партии")
+            self.tpl_linked_dm_label.setToolTip(error)
+            return
+        selected = 1
+        for record in result:
+            fields = record["label_fields"]
+            name = fields.get("name_ru") or fields.get("name") or fields.get("test_name") or "Товар"
+            article = fields.get("article") or fields.get("model") or fields.get("test_model")
+            label = " · ".join(filter(None,(name,article,record["gtin"])))
+            self.tpl_product_combo.addItem(label,record)
+            if record["gtin"] == self._tpl_selected_gtin:
+                selected = self.tpl_product_combo.count() - 1
+        if result:
+            self.tpl_product_combo.setCurrentIndex(selected)
+        else:
+            self.tpl_linked_dm_label.setText("В партии нет кодов для предпросмотра")
 
     def _tpl_refresh_preview(self):
         if hasattr(self, "_tpl_preview_timer"):
@@ -3751,6 +3831,14 @@ class AdminWindow(QWidget):
             self.pool_point_filter.setCurrentIndex(idx)
         self.pool_point_filter.currentIndexChanged.connect(self._refresh_pool)
         filter_row.addWidget(self.pool_point_filter)
+        self.pool_source_filter = QComboBox()
+        if sync_mod.get_pc_role(self.store) == "master":
+            from mssql import load_mssql_config
+            if load_mssql_config(self.store).get("server"):
+                self.pool_source_filter.addItem("SQL Server", "server")
+        self.pool_source_filter.addItem("Локальный пул", "local")
+        filter_row.addWidget(self.pool_source_filter)
+        self.pool_source_filter.currentIndexChanged.connect(self._refresh_pool)
 
         filter_row.addStretch(1)
 
@@ -3761,6 +3849,15 @@ class AdminWindow(QWidget):
 
         toolbar2 = QHBoxLayout()
         toolbar2.setSpacing(8)
+
+        if sync_mod.get_pc_role(self.store) == "master":
+            btn_server_import = QPushButton("Загрузить партию на сервер")
+            btn_server_import.setProperty("primary", True)
+            btn_server_import.clicked.connect(self._import_codes_to_server)
+            toolbar2.addWidget(btn_server_import)
+            btn_assign_batch = QPushButton("Назначить партию посту")
+            btn_assign_batch.clicked.connect(self._assign_batch_to_post)
+            toolbar2.addWidget(btn_assign_batch)
 
         btn_import_xlsx = QPushButton("📥 Импорт КМ (ЦРПТ)")
         btn_import_xlsx.setProperty("primary", True)
@@ -3798,12 +3895,14 @@ class AdminWindow(QWidget):
         toolbar2.addStretch(1)
         vp.addLayout(toolbar2)
 
-        hint_pool = QLabel("💡 Двойной клик по строке GTIN открывает список конкретных кодов и серийных номеров (SN).")
+        self._pool_local_controls = (btn_export,btn_import_xlsx,btn_import,btn_reassign,btn_distribute,btn_del_free)
+        hint_pool = QLabel("Двойной клик по GTIN открывает список кодов. Выберите код, чтобы увидеть его историю.")
         hint_pool.setStyleSheet("color:#64748b; font-size:11px;")
         vp.addWidget(hint_pool)
 
         self.pool_table = table(
-            ["GTIN ЧЗ", "Точка", "Всего", "Свободно", "Использовано", "Напечатано"]
+            ["GTIN ЧЗ","Точка","Всего","Свободно","Выдано","В очереди","Отправка",
+             "Печать зарегистрирована","Ошибка","Не подтверждено","История недоступна"]
         )
         self.pool_table.itemDoubleClicked.connect(lambda _it: self._pool_inspect_selected_gtin())
         vp.addWidget(self.pool_table, stretch=1)
@@ -3885,39 +3984,40 @@ class AdminWindow(QWidget):
         v.addWidget(self.pool_tabs, stretch=1)
         return w
 
+    def _pool_stock_manager(self):
+        from mssql import MSSQLManager, load_mssql_config
+        return MSSQLManager(load_mssql_config(self.store))
+
     def _refresh_pool(self):
-        point = self.pool_point_filter.currentData() if hasattr(self, "pool_point_filter") else None
+        import print_jobs
 
-        t = self.pool_table
-        t.setRowCount(0)
-
-        if point:
-            rows = self._pool_stats_by_point(point)
-            for r_data in rows:
-                r = t.rowCount(); t.insertRow(r)
-                t.setItem(r, 0, cell(r_data["gtin"], mono=True))
-                t.setItem(r, 1, cell(r_data["point"], mono=True))
-                t.setItem(r, 2, cell(r_data["total"], mono=True))
-                t.setItem(r, 3, cell(r_data["free"], "#22c55e", mono=True))
-                t.setItem(r, 4, cell(r_data["used"], "#f59e0b", mono=True))
-                t.setItem(r, 5, cell(r_data["printed"], mono=True))
-        else:
-            for p_data in self.store.pool_stats():
-                r = t.rowCount(); t.insertRow(r)
-                t.setItem(r, 0, cell(p_data["gtin"], mono=True))
-                t.setItem(r, 1, cell("Все точки"))
-                t.setItem(r, 2, cell(p_data["total"], mono=True))
-                t.setItem(r, 3, cell(p_data["free"], "#22c55e", mono=True))
-                t.setItem(r, 4, cell(p_data["used"], "#f59e0b", mono=True))
-                t.setItem(r, 5, cell(p_data["printed"], mono=True))
-
+        point = self.pool_point_filter.currentData()
+        server = self.pool_source_filter.currentData() == "server"
+        for control in self._pool_local_controls:
+            control.setEnabled(not server)
+        self.pool_table.setRowCount(0)
         try:
-            total = self.store.count_pool(point)
-            suffix = f" (точка {point})" if point else " (все точки)"
-            self.pool_count_label.setText(f"Всего кодов в пуле: {total}{suffix}")
-        except Exception:
-            pass
-
+            rows = (self._pool_stock_manager().supplier_stock(point=point) if server
+                    else print_jobs.local_stock_summary(point))
+        except Exception as exc:
+            log.warning("Склад кодов: %s", exc)
+            self.pool_count_label.setText("Склад SQL Server недоступен" if server else "Не удалось прочитать локальный пул")
+            self.pool_count_label.setToolTip(str(exc))
+            return
+        self.pool_count_label.setToolTip("")
+        from collections import defaultdict
+        totals = defaultdict(dict)
+        for row in rows:
+            totals[row["gtin"]][row["state"]] = row["total"]
+        states = ("free","reserved","queued","printing","printed","failed","uncertain","unknown")
+        for gtin, counts in totals.items():
+            r = self.pool_table.rowCount()
+            self.pool_table.insertRow(r)
+            values = (gtin, point or "Все точки", sum(counts.values()), *(counts.get(state,0) for state in states))
+            for col, value in enumerate(values):
+                self.pool_table.setItem(r,col,cell(value, mono=col!=1))
+        total = sum(sum(count.values()) for count in totals.values())
+        self.pool_count_label.setText(f"Всего кодов: {total}")
         self._refresh_gtin_map_tab()
 
     def _refresh_gtin_map_tab(self):
@@ -4045,108 +4145,122 @@ class AdminWindow(QWidget):
         return it.text().strip() if it else None
 
     def _pool_inspect_selected_gtin(self):
-        """Открывает диалоговое окно со списком конкретных кодов ЧЗ и серийных номеров выбранного GTIN."""
+        import print_jobs
+
         gtin = self._pool_selected_gtin()
         if not gtin:
             self.toast.show_message("Выберите строку GTIN в таблице пула", "warn")
             return
+        server = self.pool_source_filter.currentData() == "server"
+        point = self.pool_point_filter.currentData()
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Коды и история · GTIN {gtin}")
+        dialog.resize(1080,680)
+        layout = QVBoxLayout(dialog)
+        controls = QHBoxLayout()
+        layout.addLayout(controls)
+        search = QLineEdit()
+        search.setPlaceholderText("Серийный номер или код")
+        controls.addWidget(search,1)
+        state = QComboBox()
+        state.addItem("Все статусы",None)
+        for key,label in print_jobs.STOCK_STATES.items():
+            state.addItem(label,key)
+        controls.addWidget(state)
+        refresh = QPushButton("Обновить")
+        controls.addWidget(refresh)
+        note = QLabel("Выберите код, чтобы увидеть историю")
+        layout.addWidget(note)
+        codes = table(["Серийный номер","Точка","Состояние","Код ЧЗ"])
+        history = table(["Время","Событие","Точка","ПК","Сканер","Принтер","Оператор","Подробности"])
+        layout.addWidget(codes,1)
+        layout.addWidget(QLabel("История выбранного кода"))
+        layout.addWidget(history,1)
 
-        dlg = QDialog(self)
-        dlg.setWindowTitle(f"Коды Честного Знака — GTIN {gtin}")
-        dlg.resize(920, 560)
-        lay = QVBoxLayout(dlg)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(10)
+        def selected_code():
+            item = codes.item(codes.currentRow(),3) if codes.currentRow() >= 0 else None
+            return item.data(Qt.UserRole) if item else None
 
-        top = QHBoxLayout()
-        top.addWidget(QLabel(f"GTIN: {gtin}"))
-        search_ed = QLineEdit()
-        search_ed.setPlaceholderText("Поиск по серийному номеру (SN) или коду...")
-        top.addWidget(search_ed, stretch=1)
-
-        status_cmb = QComboBox()
-        status_cmb.addItem("Все коды", "all")
-        status_cmb.addItem("Только свободные (used=0)", "free")
-        status_cmb.addItem("Использованные (used=1)", "used")
-        status_cmb.addItem("Напечатанные (printed=1)", "printed")
-        top.addWidget(status_cmb)
-
-        btn_print_sel = QPushButton("🖨 Напечатать выбранный код")
-        btn_print_sel.setProperty("primary", True)
-        top.addWidget(btn_print_sel)
-        lay.addLayout(top)
-
-        codes_tbl = table(["ID", "Серия (SN)", "Точка", "Статус", "Напечатан", "Полный код ЧЗ (DataMatrix)"])
-
-        def _load_codes():
-            import db
-            q = search_ed.text().strip()
-            flt = status_cmb.currentData()
-            sql = "SELECT id, sn, assigned_point, used, printed, code FROM pool_codes WHERE gtin = ?"
-            params = [gtin]
-            if flt == "free":
-                sql += " AND used = 0"
-            elif flt == "used":
-                sql += " AND used = 1"
-            elif flt == "printed":
-                sql += " AND printed = 1"
-            if q:
-                sql += " AND (sn LIKE ? OR code LIKE ?)"
-                params.extend([f"%{q}%", f"%{q}%"])
-            sql += " ORDER BY id LIMIT 500"
-
-            codes_tbl.setRowCount(0)
-            with db.get_conn() as conn:
-                for r_db in conn.execute(sql, tuple(params)).fetchall():
-                    ri = codes_tbl.rowCount()
-                    codes_tbl.insertRow(ri)
-                    codes_tbl.setItem(ri, 0, cell(r_db["id"], mono=True))
-                    codes_tbl.setItem(ri, 1, cell(r_db["sn"], mono=True))
-                    codes_tbl.setItem(ri, 2, cell(r_db["assigned_point"] or "—", mono=True))
-                    used_b = bool(r_db["used"])
-                    codes_tbl.setItem(
-                        ri, 3,
-                        cell("Списан" if used_b else "Свободен", "#f59e0b" if used_b else "#22c55e")
-                    )
-                    pr_b = bool(r_db["printed"])
-                    codes_tbl.setItem(
-                        ri, 4,
-                        cell("Да" if pr_b else "Нет", "#38bdf8" if pr_b else "#94a3b8")
-                    )
-                    code_clean = str(r_db["code"] or "").replace("\x1d", "[GS]")
-                    it_code = cell(code_clean[:58] + ("…" if len(code_clean) > 58 else ""), mono=True)
-                    it_code.setData(Qt.UserRole, r_db["code"])
-                    it_code.setToolTip(code_clean)
-                    codes_tbl.setItem(ri, 5, it_code)
-
-        def _print_selected_code():
-            cr = codes_tbl.currentRow()
-            if cr < 0:
-                self.toast.show_message("Выберите строку кода для печати", "warn")
+        def show_history():
+            history.setRowCount(0)
+            code = selected_code()
+            if not code:
                 return
-            it_c = codes_tbl.item(cr, 5)
-            raw_code = it_c.data(Qt.UserRole) if it_c else ""
-            if not raw_code:
+            try:
+                entries = (self._pool_stock_manager().supplier_code_history(code) if server
+                           else print_jobs.local_stock_history(code))
+            except Exception as exc:
+                note.setText(f"История недоступна: {exc}")
                 return
-            cfg = dict(load_config() or {})
-            cfg["_verified_cz_code"] = True
-            res = print_code(raw_code, cfg)
-            if isinstance(res, dict) and res.get("ok"):
-                self.store.mark_printed(raw_code, point=self.store.current_point)
-                _load_codes()
-                self._refresh_pool()
-                self.toast.show_message("Код отправлен на печать", "ok")
-            else:
-                info = res.get("info", "Ошибка") if isinstance(res, dict) else str(res)
-                QMessageBox.warning(dlg, "Ошибка печати", str(info))
+            for index,entry in enumerate(entries):
+                history.insertRow(index)
+                name = print_jobs.STOCK_EVENTS.get(entry["event"],entry["event"])
+                if entry.get("is_copy"):
+                    name = f"Копия · {name}"
+                values = (entry.get("ts"),name,entry.get("point"),entry.get("pc_name"),entry.get("scanner"),
+                          entry.get("printer"),entry.get("operator"),entry.get("detail"))
+                for col,value in enumerate(values):
+                    item = cell(str(value) if value else "—")
+                    if value:
+                        item.setToolTip(str(value))
+                    history.setItem(index,col,item)
 
-        search_ed.textChanged.connect(lambda _t: _load_codes())
-        status_cmb.currentIndexChanged.connect(lambda _i: _load_codes())
-        btn_print_sel.clicked.connect(_print_selected_code)
-        lay.addWidget(codes_tbl, stretch=1)
-        _load_codes()
-        dlg.exec()
+        def load():
+            previous = selected_code()
+            codes.setRowCount(0)
+            history.setRowCount(0)
+            try:
+                rows = (self._pool_stock_manager().supplier_stock(gtin=gtin,point=point,state=state.currentData(),search=search.text().strip())
+                        if server else print_jobs.local_stock_codes(gtin,point,state.currentData(),search.text().strip()))
+            except Exception as exc:
+                note.setText(f"Список кодов недоступен: {exc}")
+                return
+            note.setText("Первые 500 кодов. Уточните поиск, чтобы увидеть остальные."
+                         if len(rows)>500 else f"Кодов в списке: {len(rows)}")
+            selected = 0
+            for index,row in enumerate(rows[:500]):
+                codes.insertRow(index)
+                visible_code = row["code"].replace("\x1d","[GS]")
+                values = (row["sn"],row["point"] or "—",print_jobs.STOCK_STATES[row["state"]],
+                          visible_code[:65] + ("…" if len(visible_code)>65 else ""))
+                for col,value in enumerate(values):
+                    item = cell(value,mono=col in (0,3))
+                    if col==3:
+                        item.setToolTip(visible_code)
+                        item.setData(Qt.UserRole,row["code"])
+                    codes.setItem(index,col,item)
+                if row["code"]==previous:
+                    selected=index
+            if rows:
+                codes.selectRow(selected)
 
+        if not server:
+            button = QPushButton("Напечатать выбранный код")
+            controls.addWidget(button)
+
+            def print_selected():
+                code = selected_code()
+                if not code:
+                    return
+                config = dict(load_config() or {})
+                config["_verified_cz_code"] = True
+                result = print_code(code,config)
+                if result.get("ok"):
+                    self.store.mark_printed(code,point=self.store.current_point,
+                                            printer_name=config.get("printer_name") or config.get("name") or "Драйвер Windows")
+                    load()
+                    self._refresh_pool()
+                else:
+                    QMessageBox.warning(dialog,"Ошибка печати",str(result.get("info") or "Печать не выполнена"))
+
+            button.clicked.connect(print_selected)
+
+        refresh.clicked.connect(load)
+        state.currentIndexChanged.connect(load)
+        search.returnPressed.connect(load)
+        codes.currentItemChanged.connect(show_history)
+        load()
+        dialog.exec()
 
     def _pool_distribute_across_points(self):
         """Распределяет свободные коды выбранного GTIN или всей текущей точки между несколькими точками/ПК."""
@@ -4349,21 +4463,6 @@ class AdminWindow(QWidget):
         except Exception as e:
             self.toast.show_message(f"Ошибка удаления: {e}", "err")
 
-    def _pool_stats_by_point(self, point: str) -> list:
-        import db
-        with db.get_conn() as conn:
-            rows = conn.execute(
-                "SELECT gtin, assigned_point AS point, "
-                "       COUNT(*) AS total, "
-                "       SUM(CASE WHEN used=0 THEN 1 ELSE 0 END) AS free, "
-                "       SUM(CASE WHEN used=1 THEN 1 ELSE 0 END) AS used, "
-                "       SUM(CASE WHEN printed=1 THEN 1 ELSE 0 END) AS printed "
-                "FROM pool_codes WHERE assigned_point = ? "
-                "GROUP BY gtin ORDER BY gtin",
-                (point,)
-            ).fetchall()
-        return [dict(r) for r in rows]
-
     def _export_pool(self):
         result = export_pool(self)
         if result["ok"]:
@@ -4394,6 +4493,51 @@ class AdminWindow(QWidget):
         from product_catalog import import_dialog
         import_dialog(self)
         sync_mod.ensure_packages_from_local_pool(self.store)
+
+    def _assign_batch_to_post(self):
+        try:
+            batches = sync_mod.post_batch_choices(self.store)
+        except Exception as exc:
+            QMessageBox.warning(self, "Назначение партии", str(exc))
+            return
+        workers = {hb["worker_id"]: hb for hb in sync_mod.read_pc_heartbeats(
+            sync_mod.get_sync_folder(self.store)
+        ).values() if hb.get("role") == "worker" and hb.get("worker_id")}
+        if not batches or not workers:
+            QMessageBox.information(self, "Назначение партии",
+                                    "Загрузите партию на сервер и запустите Dotmark на рабочем ПК.")
+            return
+        options = {f"{b['title']} · №{b['id']} · свободно {b['free']}": b for b in batches}
+        choice, ok = QInputDialog.getItem(self, "Назначить партию", "Партия:", list(options), editable=False)
+        if not ok:
+            return
+        batch = options[choice]
+        posts = {f"{hb['node_name']} · {hb['point_id']} · {key[-6:]}": key for key, hb in workers.items()}
+        choice, ok = QInputDialog.getItem(self, "Назначить партию", "Рабочий ПК:", list(posts), editable=False)
+        if not ok:
+            return
+        count, ok = QInputDialog.getInt(
+            self, "Назначить партию", "Сколько новых кодов выдать? 0 — вернуться к ранее выданным.",
+            batch["free"], 0, batch["free"],
+        )
+        if not ok:
+            return
+        try:
+            ready = sync_mod.assign_supplier_batch(self.store, batch["id"], posts[choice], count,
+                                                   workers[posts[choice]]["node_name"])
+        except Exception as exc:
+            QMessageBox.warning(self, "Назначение партии", str(exc))
+            return
+        self.toast.show_message(f"Партия назначена на {choice} · доступно кодов: {ready}", "ok")
+
+    def _import_codes_to_server(self):
+        from import_codes_window import ImportCodesWindow
+
+        if ImportCodesWindow(self.store, self, to_server=True).exec() == QDialog.Accepted:
+            if self.pool_source_filter.findData("server") < 0:
+                self.pool_source_filter.insertItem(0, "SQL Server", "server")
+            self.pool_source_filter.setCurrentIndex(self.pool_source_filter.findData("server"))
+            self._refresh_pool()
 
     def _import_codes_xlsx(self):
         from import_codes_window import ImportCodesWindow
@@ -6509,15 +6653,15 @@ class AdminWindow(QWidget):
                 SELECT
                     scanner_name,
                     COALESCE(NULLIF(MAX(operator_name), ''), '—') AS operator_name,
-                    MAX(printer_name) AS printer_name,
+                    COALESCE(printer_name, '') AS printer_name,
                     point_id,
                     SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_cnt,
                     SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS err_cnt,
                     MAX(ts) AS last_ts
                 FROM scanner_stats
                 WHERE {' AND '.join(where)}
-                GROUP BY scanner_name, operator_name, point_id
-                ORDER BY ok_cnt DESC, scanner_name ASC
+                GROUP BY scanner_name, operator_name, point_id, COALESCE(printer_name, '')
+                ORDER BY ok_cnt DESC, scanner_name ASC, printer_name ASC
             """
             with db.get_conn() as conn:
                 conn.execute(

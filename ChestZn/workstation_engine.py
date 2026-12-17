@@ -1755,9 +1755,11 @@ class _ScannerWorkerThread(QThread):
         self.pair_cfg = pair_cfg
         self.pair_id = pair_cfg.pair_id
         self._running = True
+        self._stop_requested = threading.Event()
 
     def stop(self):
         self._running = False
+        self._stop_requested.set()
         if hasattr(self, "wait"):
             self.wait(1000)
 
@@ -1823,19 +1825,21 @@ class _ScannerWorkerThread(QThread):
                     time.sleep(0.01)
 
             except Exception as e:
-                err_s = str(e).lower()
-                if "access is denied" in err_s or "permission" in err_s or "отказано в доступе" in err_s:
-                    self.status_changed.emit(self.pair_id, f"Порт {port_name} управляется OperatorWindow", True)
-                    return
                 if self._running:
-                    self.status_changed.emit(self.pair_id, f"Сбой порта {port_name}: {e}", False)
-                    time.sleep(2.0)
+                    err_s = str(e).lower()
+                    if "access is denied" in err_s or "permission" in err_s or "отказано в доступе" in err_s:
+                        status = f"Порт {port_name} занят или недоступен. Повтор подключения…"
+                    else:
+                        status = f"Сбой порта {port_name}: {e}"
+                    self.status_changed.emit(self.pair_id, status, False)
             finally:
                 if ser and getattr(ser, "is_open", False):
                     try:
                         ser.close()
                     except Exception:
                         pass
+            buffer.clear()
+            self._stop_requested.wait(2.0)
 
     def _run_tcp_loop(self):
         host = self.pair_cfg.scanner_port
@@ -2299,8 +2303,23 @@ class WorkstationEngine(QObject):
             return {"ok": True, "pallet": True, "pallet_code": code,
                     "info": f"Палета №{pallet['number']} · {pallet['name']}"}
         point = getattr(self.store, "current_point", None) or "T-01"
-        setting = self.store.get_setting
+        import db
+        from sync import uses_assigned_orders
+
+        with db.get_conn() as conn:
+            settings = dict(conn.execute(
+                "SELECT key,value FROM meta WHERE key IN ("
+                "'active_batch_name','active_batch_template_code','active_batch_gtin','active_package_id',"
+                "'assigned_order_revision','assigned_package_id')"
+            ).fetchall())
+        setting = settings.get
         batch_name = setting("active_batch_name") or ""
+        package = setting("active_package_id") or ""
+        if uses_assigned_orders(self.store) and (
+            not setting("assigned_order_revision") or not package or package != setting("assigned_package_id")
+        ):
+            return {"ok": False, "error_code": "NO_ASSIGNED_ORDER",
+                    "info": "Ожидание партии от старшего смены"}
         printer_config = dict(config)
         if batch_name:
             printer_config.setdefault("product_name", batch_name)

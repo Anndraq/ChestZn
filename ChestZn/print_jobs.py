@@ -11,6 +11,104 @@ _PRINT_FIELDS = (
 )
 
 
+
+STOCK_STATES = {
+    "free": "Свободен",
+    "reserved": "Выдан посту",
+    "queued": "В очереди",
+    "printing": "Отправляется",
+    "printed": "Печать зарегистрирована",
+    "failed": "Ошибка печати",
+    "uncertain": "Результат не подтверждён",
+    "unknown": "История недоступна",
+}
+STOCK_EVENTS = {
+    "received": "Добавлен в пул", "allocated": "Назначен посту", "queued": "Поставлен в очередь",
+    "printing": "Отправка на принтер", "printed": "Принят на печать", "failed": "Ошибка печати",
+    "uncertain": "Печать требует проверки", "retry": "Назначена повторная попытка",
+    "confirmed": "Оператор подтвердил печать", "legacy": "Состояние до обновления журнала",
+}
+
+
+def record_code_event(conn, job_id, event, status, detail=""):
+    """История сохраняется в той же транзакции, что и состояние задания."""
+    conn.execute(
+        "INSERT INTO code_history(code,job_id,event,status,point,scanner,printer,operator,detail,is_copy) "
+        "SELECT cz_code,id,?,?,point_id,scanner_id,COALESCE(json_extract(print_config,'$.printer_name'),printer_id),operator,?,is_copy "
+        "FROM scan_events WHERE id=? AND cz_code IS NOT NULL AND cz_code<>'' AND id NOT LIKE 'pallet:%'",
+        (event, status, detail, job_id),
+    )
+
+
+_LOCAL_STATUS_SQL = """
+    SELECT p.*, CASE
+        WHEN p.printed=1 THEN 'printed'
+        WHEN j.status IN ('queued','printing','printed','failed','uncertain') THEN j.status
+        WHEN p.used=0 THEN 'free'
+        ELSE 'unknown'
+    END AS state
+    FROM pool_codes p
+    LEFT JOIN scan_events j ON j.rowid=(
+        SELECT rowid FROM scan_events
+        WHERE cz_code=p.code AND is_copy=0 AND print_config IS NOT NULL ORDER BY rowid DESC LIMIT 1
+    )
+"""
+
+
+def local_stock_summary(point=None):
+    where = " WHERE p.assigned_point=?" if point else ""
+    with db.get_conn() as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT gtin,state,COUNT(*) AS total FROM (" + _LOCAL_STATUS_SQL + where + ") "
+            "GROUP BY gtin,state ORDER BY gtin", (point,) if point else ()
+        )]
+
+
+def local_stock_codes(gtin, point=None, state=None, search=""):
+    where = ["p.gtin=?"]
+    params = [gtin]
+    if point:
+        where.append("p.assigned_point=?")
+        params.append(point)
+    if search:
+        where.append("(instr(lower(p.sn),lower(?))>0 OR instr(lower(p.code),lower(?))>0)")
+        params.extend((search, search))
+    sql = "SELECT code,sn,assigned_point AS point,state FROM (" + _LOCAL_STATUS_SQL + " WHERE "
+    sql += " AND ".join(where) + ")"
+    if state:
+        sql += " WHERE state=?"
+        params.append(state)
+    with db.get_conn() as conn:
+        return [dict(row) for row in conn.execute(sql + " ORDER BY id LIMIT 501", params)]
+
+
+def local_stock_history(code):
+    with db.get_conn() as conn:
+        pool = conn.execute("SELECT created_at,assigned_point,used,printed,printed_at FROM pool_codes WHERE code=?", (code,)).fetchone()
+        if pool is None:
+            return []
+        events = [dict(ts=pool["created_at"], event="received", point=pool["assigned_point"])]
+        recorded = conn.execute(
+            "SELECT ts,event,point,scanner,printer,operator,detail,is_copy FROM code_history WHERE code=? ORDER BY seq",
+            (code,),
+        ).fetchall()
+        old = conn.execute(
+            "SELECT COALESCE(j.printed_at,j.scanned_at) AS ts,j.status,j.point_id AS point,"
+            "j.scanner_id AS scanner,j.printer_id AS printer,j.operator,j.error AS detail,j.is_copy "
+            "FROM scan_events j WHERE j.cz_code=? AND j.print_config IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM code_history h WHERE h.code=j.cz_code AND h.job_id=j.id) "
+            "ORDER BY j.rowid", (code,),
+        ).fetchall()
+        events.extend(dict(row,event="legacy",detail=" · ".join(filter(None,(
+            STOCK_STATES.get(row["status"]),row["detail"]
+        )))) for row in old)
+        if not recorded and not old and (pool["used"] or pool["printed"]):
+            events.append(dict(ts=pool["printed_at"],event="legacy",point=pool["assigned_point"],
+                               detail=STOCK_STATES["printed" if pool["printed"] else "unknown"]))
+        events.extend(dict(row) for row in recorded)
+        return events
+
+
 def printer_target(config):
     ip = str(config.get("printer_ip") or config.get("ip") or "").strip().lower()
     if ip:
@@ -36,6 +134,7 @@ def enqueue(conn, event, result, *, is_copy=False):
          event["batch_name"], event["package_id"], json.dumps(config, ensure_ascii=False), int(is_copy),
          event.get("pallet_batch_key")),
     )
+    record_code_event(conn, event["id"], "queued", "queued")
     if not is_copy:
         conn.execute("UPDATE counters SET scans = scans + 1 WHERE id = 1")
 
@@ -68,6 +167,7 @@ def take_next(printer_id):
             "UPDATE scan_events SET status = 'printing', print_pid = ? WHERE id = ?",
             (os.getpid(), row["id"]),
         )
+        record_code_event(conn, row["id"], "printing", "printing")
         return dict(row)
 
 
@@ -88,6 +188,7 @@ def finish(job_id, success, error="", *, confirmed=False):
             "printed_at = CASE WHEN ? THEN datetime('now','localtime') ELSE NULL END WHERE id = ?",
             (status, None if success else error, int(not success), int(success), job_id),
         )
+        record_code_event(conn, job_id, "confirmed" if confirmed else status, status, error)
         if success and not row["is_copy"]:
             conn.execute(
                 "UPDATE pool_codes SET printed = 1, printed_at = datetime('now','localtime') "
@@ -104,11 +205,14 @@ def finish(job_id, success, error="", *, confirmed=False):
 
 def retry(job_id):
     with db.get_conn() as conn:
-        return conn.execute(
+        updated = conn.execute(
             "UPDATE scan_events SET status = 'queued', error = NULL "
             "WHERE id = ? AND status IN ('failed', 'uncertain') AND print_config IS NOT NULL",
             (job_id,),
         ).rowcount == 1
+        if updated:
+            record_code_event(conn, job_id, "retry", "queued")
+        return updated
 
 
 def _process_is_running(pid):
@@ -149,11 +253,18 @@ def recover_interrupted():
         ).fetchall()
         for row in rows:
             if not _process_is_running(row["print_pid"]):
-                conn.execute(
-                    "UPDATE scan_events SET status = 'uncertain', print_pid = NULL, error = ? "
-                    "WHERE status = 'printing' AND print_pid = ? AND print_config IS NOT NULL",
-                    ("Dotmark был закрыт во время отправки. Проверьте, вышла ли этикетка.", row["print_pid"]),
-                )
+                jobs = conn.execute(
+                    "SELECT id FROM scan_events WHERE status='printing' AND print_pid=? "
+                    "AND print_config IS NOT NULL", (row["print_pid"],)
+                ).fetchall()
+                detail = "Dotmark был закрыт во время отправки. Проверьте, вышла ли этикетка."
+                for job in jobs:
+                    if conn.execute(
+                        "UPDATE scan_events SET status='uncertain',print_pid=NULL,error=? "
+                        "WHERE id=? AND status='printing' AND print_pid=?",
+                        (detail, job["id"], row["print_pid"]),
+                    ).rowcount:
+                        record_code_event(conn, job["id"], "uncertain", "uncertain", detail)
 
 
 def unfinished():

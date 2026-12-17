@@ -12,6 +12,7 @@
 5. Показывается отчёт: добавлено / пропущено / ошибки.
 """
 from pathlib import Path
+from threading import Thread
 
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -19,7 +20,7 @@ from PySide6.QtWidgets import (
     QHeaderView, QAbstractItemView, QMessageBox, QFrame,
     QTextEdit, QSizePolicy
 )
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QBrush, QShortcut, QKeySequence
 
 from logger import get_logger
@@ -46,9 +47,14 @@ class ImportCodesWindow(QDialog):
     reject() — если отменили.
     """
 
-    def __init__(self, store, parent=None):
+    server_import_finished = Signal(object, str)
+
+    def __init__(self, store, parent=None, *, to_server=False):
         super().__init__(parent)
         self.store = store
+        self.to_server = to_server
+        self._uploading = False
+        self.server_import_finished.connect(self._on_server_import_finished)
         self._parsed_rows = []
         self._order_name = None
         self._file_path = None
@@ -70,7 +76,7 @@ class ImportCodesWindow(QDialog):
         root.setSpacing(12)
 
         # ---------- Заголовок ----------
-        title = QLabel("ИМПОРТ КОДОВ ЧЗ (ФАЙЛ ЦРПТ)")
+        title = QLabel("ЗАГРУЗКА ПАРТИИ В SQL SERVER" if self.to_server else "ИМПОРТ КОДОВ ЧЗ (ФАЙЛ ЦРПТ)")
         title.setAlignment(Qt.AlignCenter)
         title.setStyleSheet(
             "color:#e6edf3; font-size:14px; font-weight:600; letter-spacing:2px;"
@@ -81,6 +87,8 @@ class ImportCodesWindow(QDialog):
             "Загрузите файл «КМ для поставщика» (.xlsx), "
             "выберите точку и подтвердите импорт."
         )
+        if self.to_server:
+            subtitle.setText("Выберите Excel, сопоставьте столбцы и подтвердите запись партии на сервер.")
         subtitle.setAlignment(Qt.AlignCenter)
         subtitle.setStyleSheet("color:#8b97a6; font-size:12px;")
         subtitle.setWordWrap(True)
@@ -242,7 +250,7 @@ class ImportCodesWindow(QDialog):
             dialog = MappingDialog(self, path)
             if dialog.exec() != QDialog.Accepted:
                 return
-            rows, self._rejected_rows = mapped_rows(path, *dialog.mapping)
+            rows, self._rejected_rows = mapped_rows(path, *dialog.mapping, preserve_columns=self.to_server)
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка чтения файла", str(exc))
             return
@@ -302,6 +310,10 @@ class ImportCodesWindow(QDialog):
             QMessageBox.warning(self, "Ошибка", "Не выбрана точка")
             return
 
+        if self.to_server:
+            self._upload_server(point)
+            return
+
         # Подтверждение
         reply = QMessageBox.question(
             self, "Подтвердите импорт",
@@ -349,4 +361,65 @@ class ImportCodesWindow(QDialog):
         )
 
         log.info("Импорт выполнен: %s", result["info"])
+        self.accept()
+
+    def reject(self):
+        if not self._uploading:
+            super().reject()
+
+    def closeEvent(self, event):
+        if self._uploading:
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+    def _upload_server(self, point):
+        from sync import upload_supplier_batch
+
+        reply = QMessageBox.question(
+            self, "Загрузить партию на сервер",
+            f"Записать в SQL Server {len(self._parsed_rows)} кодов?\n\n"
+            f"Партия: {self._order_name}\nТочка: {point}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        self._uploading = True
+        for widget in (self.btn_import, self.btn_choose, self.point_combo, self.btn_cancel):
+            widget.setEnabled(False)
+        self.summary_label.setText("Запись партии в SQL Server…")
+
+        def upload():
+            try:
+                result = upload_supplier_batch(
+                    self.store, self._parsed_rows, title=self._order_name,
+                    source_name=Path(self._file_path).name, point=point, rejected=self._rejected_rows,
+                )
+                self.server_import_finished.emit(result, "")
+            except Exception as exc:
+                log.exception("Ошибка загрузки партии на сервер")
+                self.server_import_finished.emit(None, str(exc))
+
+        Thread(target=upload, daemon=True).start()
+
+    def _on_server_import_finished(self, result, error):
+        self._uploading = False
+        for widget in (self.btn_import, self.btn_choose, self.point_combo, self.btn_cancel):
+            widget.setEnabled(True)
+        if error:
+            self.summary_label.setText("Партия не загружена в SQL Server")
+            QMessageBox.critical(self, "Ошибка SQL Server", error)
+            return
+
+        info = (f"SQL Server · {self._order_name}\n"
+                f"Добавлено: {result['added']}\nДубликаты: {result['skipped']}\n"
+                f"Пропущено при чтении: {self._rejected_rows}")
+        if result["batch_id"] is not None:
+            info += f"\nНомер партии на сервере: {result['batch_id']}"
+        if result["publish_error"]:
+            info += "\n\nПартия сохранена. Обновление списка повторит публикацию."
+            QMessageBox.warning(self, "Партия записана в SQL Server", info)
+        else:
+            QMessageBox.information(self, "Импорт завершён", info)
         self.accept()

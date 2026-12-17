@@ -6,7 +6,7 @@ Dotmark — Модуль точного обнаружения реально п
    - Для USB-принтеров (USB001, USB002...) проверяет через Windows PnP (Get-PnpDevice -PresentOnly -Status OK),
      действительно ли принтер прямо сейчас физически воткнут в USB и включён. Старые установленные драйверы
      отключённых принтеров (например, офисный Xerox/HP/Canon без кабеля) НЕ выводятся.
-   - Для сетевых принтеров проверяет доступность по TCP-порту (по умолчанию 9100).
+   - Для стандартных TCP/IP-портов проверяет адрес и номер порта из настроек Windows.
 2. detect_local_scanners(connected_only=True):
    - USB-COM сканеры (физические USB-Serial устройства, воткнутые в USB в данный момент).
    - Bluetooth SPP сканеры (только с активным радиоканалом DSR/CD).
@@ -40,6 +40,7 @@ _CACHE_TTL_SEC: float = 12.0
 
 _PS_SNAPSHOT_TS: float = 0.0
 _PS_OFFLINE_CACHE_DATA: Dict[str, bool] = {}
+_PS_TCP_PRINTER_PORTS: Dict[str, Tuple[str, int]] = {}
 _USB_PNP_CACHE_HAS: bool = False
 _USB_PNP_CACHE_NAMES: List[str] = []
 _HID_PNP_CACHE_ITEMS: List[Dict[str, Any]] = []
@@ -94,7 +95,8 @@ def _refresh_ps_hardware_snapshot(force: bool = False) -> None:
     Объединённый 1-проходный опрос Windows PnP и спулера в одном вызове PowerShell (вместо 3 процессов
     и медленного Get-PnpDeviceProperty в цикле). Работает в 4-5 раз быстрее и никогда не блокирует UI.
     """
-    global _PS_SNAPSHOT_TS, _PS_OFFLINE_CACHE_DATA, _USB_PNP_CACHE_HAS, _USB_PNP_CACHE_NAMES, _HID_PNP_CACHE_ITEMS
+    global _PS_SNAPSHOT_TS, _PS_OFFLINE_CACHE_DATA, _PS_TCP_PRINTER_PORTS
+    global _USB_PNP_CACHE_HAS, _USB_PNP_CACHE_NAMES, _HID_PNP_CACHE_ITEMS
     if platform.system() != "Windows":
         return
 
@@ -110,7 +112,9 @@ def _refresh_ps_hardware_snapshot(force: bool = False) -> None:
         "Where-Object { $_.Class -in @('Printer','PrinterQueue','HIDClass','Keyboard','POSBarcodeScanner') -or "
         "$_.InstanceId -like 'USBPRINT*' -or $_.InstanceId -like '*DOT4*' -or $_.Service -eq 'usbprint' } | "
         "Select-Object FriendlyName, InstanceId, Class, Service); "
-        "@{ printers = $pr; pnp = $pnp } | ConvertTo-Json -Compress -Depth 3"
+        "$tcp = @(Get-CimInstance -ClassName Win32_TCPIPPrinterPort -ErrorAction SilentlyContinue | "
+        "Select-Object Name, HostAddress, PortNumber); "
+        "@{ printers = $pr; pnp = $pnp; tcp = $tcp } | ConvertTo-Json -Compress -Depth 3"
     )
     try:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -145,6 +149,14 @@ def _refresh_ps_hardware_snapshot(force: bool = False) -> None:
             )
             if p_name:
                 offline_map[p_name] = is_off
+
+        tcp_ports: Dict[str, Tuple[str, int]] = {}
+        for item in payload.get("tcp") or []:
+            name = str(item.get("Name") or "").strip().casefold()
+            host = str(item.get("HostAddress") or "").strip()
+            port = item.get("PortNumber")
+            if name and host and isinstance(port, int) and 1 <= port <= 65535:
+                tcp_ports[name] = (host, port)
 
         pnp_raw = payload.get("pnp") or []
         if isinstance(pnp_raw, dict):
@@ -188,6 +200,7 @@ def _refresh_ps_hardware_snapshot(force: bool = False) -> None:
 
         with _DISCOVERY_LOCK:
             _PS_OFFLINE_CACHE_DATA = offline_map
+            _PS_TCP_PRINTER_PORTS = tcp_ports
             _USB_PNP_CACHE_HAS = has_usbprint
             _USB_PNP_CACHE_NAMES = usb_names
             _HID_PNP_CACHE_ITEMS = hid_items
@@ -243,6 +256,8 @@ def _scan_printers_sync(force: bool = False) -> Tuple[List[Dict[str, Any]], List
 
         has_usbprint, present_pnp_printers = _get_present_usb_printers_windows(force=force)
         offline_statuses = _get_windows_printer_offline_statuses(force=False)
+        with _DISCOVERY_LOCK:
+            tcp_ports = dict(_PS_TCP_PRINTER_PORTS)
 
         flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
         printer_info_list = win32print.EnumPrinters(flags, None, 2)
@@ -286,16 +301,17 @@ def _scan_printers_sync(force: bool = False) -> Tuple[List[Dict[str, Any]], List
                     except Exception:
                         physically_connected = False
                 else:
-                    m_ip = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", port)
-                    if m_ip:
-                        ip_addr = m_ip.group(1)
+                    endpoint = tcp_ports.get(port.casefold())
+                    if endpoint is None:
+                        m_ip = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", port)
+                        if m_ip:
+                            endpoint = (m_ip.group(1), 9100)
+                    if endpoint is not None:
                         try:
-                            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                            sock.settimeout(0.25)
-                            physically_connected = (sock.connect_ex((ip_addr, 9100)) == 0)
-                            sock.close()
-                        except Exception:
-                            physically_connected = False
+                            with socket.create_connection(endpoint, timeout=0.25):
+                                physically_connected = True
+                        except OSError:
+                            pass
 
             if is_offline_flag or is_error_flag or work_offline_attr or ps_offline:
                 physically_connected = False

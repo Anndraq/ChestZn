@@ -147,9 +147,9 @@ def inbox_path(folder: Path, point_id: str) -> Path:
     return folder / "master" / "inbox" / f"from_{point_id}.json"
 
 
-def _write_json(path: Path, data: dict) -> None:
+def _write_json(path: Path, data: dict, *, enrich=True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if isinstance(data, dict) and isinstance(data.get("codes"), list):
+    if enrich and isinstance(data, dict) and isinstance(data.get("codes"), list):
         from product_catalog import enrich_codes
         enrich_codes(data["codes"])
     tmp = path.with_suffix(".tmp")
@@ -174,7 +174,7 @@ def _read_json(path: Path) -> Optional[dict]:
 # ==============================================================================
 def _sanitize_filename_part(text: str, max_len: int = 44) -> str:
     """Очищает название партии/заказа/ШК для безопасного и понятного имени JSON-файла."""
-    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(text or "").strip())
+    cleaned = re.sub(r'[\\/:*?"<>|\r\r\n\t]+', "_", str(text or "").strip())
     cleaned = re.sub(r"\s+", "_", cleaned)
     cleaned = cleaned.strip("_.")
     if not cleaned:
@@ -223,7 +223,7 @@ def create_named_json_packages_from_records(
     ensure_layout(folder)
     pkg_dir = packages_dir(folder)
 
-    gs1_re = re.compile(r"^(?:01|\(01\))(\d{14})(?:21|\(21\))([^\x1d\(\r\n]{1,24})")
+    gs1_re = re.compile(r"^(?:01|\(01\))(\d{14})(?:21|\(21\))([^\x1d\(\r\r\n]{1,24})")
     grouped: Dict[str, Dict[str, Any]] = {}
 
     for rec in records:
@@ -427,6 +427,102 @@ def generate_packages_from_master_db(
     )
 
 
+
+_SUPPLIER_PUBLISH_LOCK = threading.Lock()
+
+
+def publish_supplier_batches(manager, folder: Path, batch_id=None) -> None:
+    """Восстанавливает доступные пакеты из серверных партий Dotmark."""
+    with _SUPPLIER_PUBLISH_LOCK:
+        batches = manager.supplier_batches(batch_id)
+        for key, batch in batches.items():
+            path = packages_dir(folder) / f"sql_dotmark_batch_{key}.json"
+            previous = _read_json(path) or {}
+            batch["version"] = SYNC_VERSION
+            batch["direction"] = "server_via_master_to_worker"
+            for name in ("claimed_by", "claimed_at", "template_code", "template_name"):
+                if name in previous:
+                    batch[name] = previous[name]
+            if previous != batch:
+                _write_json(path, batch, enrich=False)
+
+
+def upload_supplier_batch(store, rows, *, title, source_name, point, rejected=0):
+    """Импортирует Excel на настроенный SQL Server и делает партию видимой в обмене."""
+    from mssql import MSSQLManager, load_mssql_config
+
+    manager = MSSQLManager(load_mssql_config(store))
+    result = manager.import_supplier_batch(rows, title=title, source_name=source_name,
+                                           point=point, rejected=rejected)
+    result["publish_error"] = ""
+    if result["batch_id"] is not None:
+        try:
+            publish_supplier_batches(manager, get_sync_folder(store), result["batch_id"])
+        except Exception as exc:
+            log.exception("Партия сохранена в SQL Server, публикация пока не выполнена")
+            result["publish_error"] = str(exc)
+    return result
+
+
+
+def uses_assigned_orders(store) -> bool:
+    return get_pc_role(store) == "worker" and bool(get_master_address(store)[0])
+
+
+def post_batch_choices(store):
+    from mssql import MSSQLManager, load_mssql_config
+    return MSSQLManager(load_mssql_config(store)).post_batch_choices()
+
+
+def assign_supplier_batch(store, batch_id, node_id, quantity, pc_name=''):
+    from mssql import MSSQLManager, load_mssql_config
+    if not re.fullmatch(r"[0-9a-f]{32}", node_id):
+        raise ValueError("Рабочий ПК ещё не зарегистрирован.")
+    marker = packages_dir(get_sync_folder(store)) / f"sql_dotmark_batch_{batch_id}.json"
+    with _SUPPLIER_PUBLISH_LOCK:
+        if (_read_json(marker) or {}).get("claimed_by"):
+            raise ValueError("Партия уже была выдана вручную. Для назначения через мастер загрузите новую партию.")
+        return MSSQLManager(load_mssql_config(store)).assign_supplier_batch(batch_id, node_id, quantity, pc_name)
+
+
+def receive_assigned_order(store):
+    """Читает новое назначение на фоне и атомарно переключает настройки сканирования."""
+    import db
+
+    host, port = get_master_address(store)
+    node_id = db.get_node_id()
+    revision = store.get_setting("assigned_order_revision") or ""
+    response = _http_json_request(host, port, "/api/active-order", method="POST", timeout=8,
+                                  payload={"node_id": node_id, "revision": revision})
+    package = response.get("order") if response.get("ok") else None
+    if not package:
+        return False
+    point = store.current_point or "T-01"
+    package_id = f"assigned_{package['batch_id']}_{node_id}.json"
+    codes = package["codes"]
+    bindings = response.get("template") or {}
+    if bindings.get("code"):
+        upsert_template_in_db(store, bindings)
+    if codes:
+        save_codes_and_shk_links_to_db(store, point, codes, batch_name=package["package_title"],
+                                      package_id=package_id)
+    gtins = {code["gtin"] for code in codes}
+    settings = {
+        "assigned_order_revision": package["revision"],
+        "assigned_package_id": package_id,
+        "active_package_id": package_id,
+        "active_batch_name": package["package_title"],
+        "active_batch_gtin": next(iter(gtins)) if len(gtins) == 1 else "",
+        "active_batch_shk": codes[0]["shk"] if len(gtins) == 1 else "",
+        "active_batch_template_code": bindings.get("code") or "",
+        "active_batch_template_name": bindings.get("name") or "",
+    }
+    with db.get_conn() as conn:
+        conn.executemany("INSERT INTO meta(key,value) VALUES (?,?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", list(settings.items()))
+    return True
+
+
 def list_available_json_packages(
     store=None,
     folder: Optional[Path] = None,
@@ -442,6 +538,13 @@ def list_available_json_packages(
     ensure_layout(folder)
 
     if auto_query_server:
+        from mssql import MSSQLManager, load_mssql_config
+        config = load_mssql_config(store)
+        if config.get("server"):
+            try:
+                publish_supplier_batches(MSSQLManager(config), folder)
+            except Exception as e:
+                log.debug("Не удалось обновить партии Dotmark из SQL Server: %s", e)
         try:
             pull_packages_from_mssql_via_master(store=store, folder=folder, save_to_master_db=False)
         except Exception as e:
@@ -471,7 +574,7 @@ def list_available_json_packages(
                 or data.get("point_id")
                 or p.stem.split("__")[0]
             )
-            mtime = datetime.fromtimestamp(p.stat().st_mtime)
+            mtime = p.stat().st_mtime
             items.append({
                 "filename": p.name,
                 "path": str(p),
@@ -479,7 +582,7 @@ def list_available_json_packages(
                 "shk": shk,
                 "gtin": gtin,
                 "total_codes": len(codes),
-                "created_at": str(data.get("generated_at") or mtime.strftime("%Y-%m-%d %H:%M:%S")),
+                "created_at": str(data.get("generated_at") or datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")),
                 "claimed_by": str(data.get("claimed_by") or ""),
                 "claimed_at": str(data.get("claimed_at") or ""),
                 "source": str(data.get("source") or "MS SQL Server (через Мастер-ПК)"),
@@ -491,6 +594,112 @@ def list_available_json_packages(
 
     items.sort(key=lambda x: (x["batch_title"], x["shk"]))
     return items
+
+
+
+def template_batch_choices(store):
+    """Не запрашивает и не резервирует марки: только список партий для редактора."""
+    import db
+    from mssql import load_mssql_config
+
+    items = {}
+    error = ""
+    if load_mssql_config(store).get("server"):
+        try:
+            for batch in post_batch_choices(store):
+                items[f"sql:{batch['id']}"] = f"{batch['title']} · №{batch['id']} · SQL Server"
+        except Exception as exc:
+            error = str(exc)
+    for row in list_available_json_packages(store, include_outbox=False, auto_query_server=False):
+        filename = row["filename"]
+        if re.fullmatch(r"sql_dotmark_batch_[0-9]+\.json", filename):
+            continue
+        title = row["batch_title"]
+        items[f"package:{title}"] = f"{title} · опубликована"
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT COALESCE(import_batch,'') FROM pool_codes "
+            "GROUP BY COALESCE(import_batch,'') ORDER BY MAX(id) DESC"
+        )
+        for row in rows:
+            items[f"local:{row[0]}"] = f"{row[0] or 'Без партии'} · локальный пул"
+    return items,error
+
+
+def template_batch_products(store, batch_key):
+    """Возвращает образцы и данные именно выбранной партии."""
+    import db
+    from mssql import MSSQLManager, load_mssql_config
+    from product_catalog import ALIASES, load_fields, normalize_field_key
+
+    source, key = batch_key.split(":",1)
+    if source == "sql":
+        records = MSSQLManager(load_mssql_config(store)).supplier_template_products(int(key))
+    elif source == "local":
+        with db.get_conn() as conn:
+            records = [dict(row) for row in conn.execute("""
+                SELECT code,gtin,sn,COALESCE(
+                    (SELECT foreign_gtin FROM gtin_map WHERE cz_gtin=p.gtin ORDER BY length(foreign_gtin),foreign_gtin LIMIT 1),''
+                ) AS shk FROM (
+                    SELECT code,gtin,sn,ROW_NUMBER() OVER (PARTITION BY gtin ORDER BY used,id) AS choice
+                    FROM pool_codes WHERE COALESCE(import_batch,'')=?
+                ) p WHERE choice=1
+            """, (key,))]
+    else:
+        records = []
+        for item in list_available_json_packages(store, include_outbox=False, auto_query_server=False):
+            if item["batch_title"] == key:
+                batch = _read_json(Path(item["path"])) or {}
+                records.extend(batch.get("codes") or [])
+    products = {}
+    for record in records:
+        if not isinstance(record,dict) or not record.get("code") or not record.get("gtin"):
+            continue
+        gtin = str(record["gtin"])
+        batch_fields = record.get("label_fields") or {}
+        if gtin in products and (products[gtin]["has_batch_fields"] or not batch_fields):
+            continue
+        fields = load_fields(gtin)
+        fields.update({name: str(value) for name, value in batch_fields.items() if value is not None})
+        captions = {}
+        for column in record.get("source_fields") or []:
+            name = str(column.get("name") or "").strip()
+            field = column.get("key") or ALIASES.get(name.lower(),normalize_field_key(name))
+            if name and field in fields:
+                captions[field] = name
+        products[gtin] = dict(record, label_fields=fields, field_captions=captions, has_batch_fields=bool(batch_fields))
+    return list(products.values())
+
+
+def find_published_preview_code(store, candidates: set) -> Optional[Dict[str, Any]]:
+    """Ищет образец для предпросмотра среди опубликованных партий без бронирования."""
+    folder = get_sync_folder(store) / "master"
+    best = None
+    priority = (False, "")
+    for directory in (folder / "packages", folder / "outbox"):
+        for path in directory.glob("*.json"):
+            package = _read_json(path)
+            if not isinstance(package, dict):
+                continue
+            mapped = {
+                str(link.get("cz_gtin") or "").strip()
+                for link in package.get("gtin_map") or []
+                if isinstance(link, dict) and str(link.get("foreign_gtin") or "").strip() in candidates
+            }
+            accepted = candidates | mapped
+            for record in package.get("codes") or []:
+                if not isinstance(record, dict) or not record.get("code"):
+                    continue
+                gtin = str(record.get("gtin") or package.get("gtin") or "").strip()
+                shk = str(record.get("shk") or record.get("barcode") or "").strip()
+                if gtin in accepted or shk in candidates:
+                    record_priority = (bool(record.get("label_fields")),
+                                       str(package.get("generated_at") or "").replace("T", " "))
+                    if best is None or record_priority > priority:
+                        best = dict(record, gtin=gtin)
+                        priority = record_priority
+                    break
+    return best
 
 
 def save_codes_and_shk_links_to_db(
@@ -509,7 +718,7 @@ def save_codes_and_shk_links_to_db(
     if not codes:
         return {"ok": True, "added": 0, "shk_links": 0}
 
-    gs1_re = re.compile(r"^(?:01|\(01\))(\d{14})(?:21|\(21\))([^\x1d\(\r\n]{1,24})")
+    gs1_re = re.compile(r"^(?:01|\(01\))(\d{14})(?:21|\(21\))([^\x1d\(\r\r\n]{1,24})")
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     added = 0
     shk_links = 0
@@ -537,7 +746,7 @@ def save_codes_and_shk_links_to_db(
                 save_fields(conn, item.get("gtin"), item["label_fields"])
         seen_pairs = set()
         for idx, c in enumerate(codes):
-            raw_code = str(c.get("code") or c.get("mark_code") or "").strip("\r\n")
+            raw_code = str(c.get("code") or c.get("mark_code") or "").strip("\r\r\n")
             if not raw_code:
                 continue
 
@@ -637,6 +846,8 @@ def claim_and_import_json_package(
     if not data:
         return {"ok": False, "added": 0, "info": f"Повреждённый JSON-файл: {package_path.name}"}
 
+    if "batch_id" in data:
+        return {"ok": False, "added": 0, "info": "Серверную партию назначает старший смены"}
     codes = data.get("codes", [])
     if not codes:
         return {"ok": False, "added": 0, "info": f"В файле {package_path.name} нет кодов маркировки"}
@@ -858,7 +1069,9 @@ def import_results_at_master(
         records = data.get("printed", [])
         if records:
             try:
-                res_sql = mgr.export_code_statuses(mapping, table_name, records)
+                external, updated = mgr.export_supplier_statuses(records)
+                sql_total += updated
+                res_sql = mgr.export_code_statuses(mapping, table_name, external)
                 sql_total += res_sql.get("updated", 0)
             except Exception as e:
                 log.error("Ошибка транзита в MS SQL (%s): %s", point_id, e)
@@ -874,7 +1087,7 @@ def import_results_at_master(
     return {
         "ok": True,
         "total": total,
-        "info": "\n".join([header] + lines) if lines else header,
+        "info": "\r\n".join([header] + lines) if lines else header,
     }
 
 
@@ -951,6 +1164,7 @@ def publish_pc_heartbeat(store=None) -> Optional[Path]:
         if role != "master":
             snapshot = scan_reporting.local_snapshot(payload["node_name"], publish=True)
             payload["scan_summary"] = snapshot
+            payload["worker_id"] = snapshot["node_id"]
             send_http_heartbeat(store, payload)
             _write_json(scanner_summary_path(folder, snapshot["node_id"]), snapshot)
         _write_json(hb_path, payload)
@@ -1299,11 +1513,11 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                             "port": port,
                         })
                     elif self.path == "/api/packages":
-                        pkgs = list_available_json_packages(folder=folder)
+                        pkgs = list_available_json_packages(store, folder=folder)
                         if not pkgs and store is not None:
                             try:
                                 ensure_packages_from_local_pool(store, folder=folder)
-                                pkgs = list_available_json_packages(folder=folder)
+                                pkgs = list_available_json_packages(store, folder=folder, auto_query_server=False)
                             except Exception:
                                 pass
                         self._send_json(200, {"ok": True, "packages": pkgs})
@@ -1327,6 +1541,7 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                             "point_id": str(data.get("point_id") or "T-01").strip(),
                             "node_name": str(data.get("node_name") or data.get("hostname") or client_ip).strip(),
                             "hostname": str(data.get("hostname") or "").strip(),
+                            "worker_id": str(data.get("worker_id") or "").strip(),
                             "ip": client_ip,
                             "role": str(data.get("role") or "worker"),
                             "printers_online": int(data.get("printers_online") or 0),
@@ -1349,27 +1564,75 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                             log.warning("Не удалось сохранить сетевой маячок %s: %s", hb_file, exc)
                         self._send_json(200, {"ok": True})
 
+                    elif self.path == "/api/code-history":
+                        from mssql import MSSQLManager, load_mssql_config
+                        worker_id = str(data.get("node_id") or "")
+                        events = data.get("events")
+                        if not re.fullmatch(r"[0-9a-f]{32}", worker_id) or not isinstance(events, list) or not 1 <= len(events) <= 200:
+                            self._send_json(400, {"ok": False, "error": "Недопустимый отчёт истории"})
+                            return
+                        if not all(
+                            isinstance(e, dict) and type(e.get("seq")) is int and e["seq"] > 0
+                            and all(isinstance(e.get(k), str) for k in ("code", "event", "status", "ts"))
+                            and e["event"] in ("queued","printing","printed","failed","uncertain","retry","confirmed")
+                            and e["status"] in ("queued","printing","printed","failed","uncertain")
+                            and e.get("is_copy") in (0,1)
+                            for e in events
+                        ):
+                            self._send_json(400, {"ok": False, "error": "Недопустимое событие истории"})
+                            return
+                        config = load_mssql_config(store)
+                        if not config.get("server"):
+                            self._send_json(503, {"ok": False, "error": "SQL Server не настроен"})
+                            return
+                        MSSQLManager(config).save_code_history(worker_id, str(data.get("pc_name") or ""), events)
+                        self._send_json(200, {"ok": True})
+
+                    elif self.path == "/api/active-order":
+                        from mssql import MSSQLManager, load_mssql_config
+                        worker_id = str(data.get("node_id") or "")
+                        revision = str(data.get("revision") or "")
+                        if not re.fullmatch(r"[0-9a-f]{32}", worker_id):
+                            self._send_json(400, {"ok": False, "error": "Рабочий ПК не зарегистрирован"})
+                            return
+                        config = load_mssql_config(store)
+                        order = MSSQLManager(config).supplier_order_for_post(worker_id, revision) if config.get("server") else None
+                        template = None
+                        if order and store is not None:
+                            original = packages_dir(folder) / f"sql_dotmark_batch_{order['batch_id']}.json"
+                            key = (_read_json(original) or {}).get("template_code")
+                            if key:
+                                template = next((t for t in store.list_templates() if t.get("code") == key), None)
+                        self._send_json(200, {"ok": True, "order": order, "template": template})
+
                     elif self.path == "/api/packages/claim":
                         fname = str(data.get("file_name") or "").strip()
                         point_id = str(data.get("point_id") or "T-01").strip()
-                        pkg_path = packages_dir(folder) / fname
-                        if not fname or not pkg_path.exists():
+                        if not fname or Path(fname).name != fname or not fname.endswith(".json"):
                             self._send_json(404, {"ok": False, "error": "Пакет не найден на Мастер-ПК"})
                             return
-                        pkg_data = _read_json(pkg_path) or {}
-                        pkg_data["claimed_by"] = point_id
-                        pkg_data["claimed_at"] = datetime.now().isoformat(timespec="seconds")
-                        t_code = str(pkg_data.get("template_code") or "").strip()
-                        if t_code and store is not None and hasattr(store, "list_templates"):
-                            try:
-                                for t in (store.list_templates() or []):
-                                    if t.get("code") == t_code:
-                                        pkg_data["template"] = t
-                                        pkg_data["template_name"] = str(t.get("name") or "")
-                                        break
-                            except Exception:
-                                pass
-                        _write_json(pkg_path, pkg_data)
+                        pkg_path = packages_dir(folder) / fname
+                        with _SUPPLIER_PUBLISH_LOCK:
+                            pkg_data = _read_json(pkg_path)
+                            if not pkg_data or not pkg_data.get("codes"):
+                                self._send_json(404, {"ok": False, "error": "Пакет отсутствует или в нём нет доступных кодов"})
+                                return
+                            if "batch_id" in pkg_data:
+                                self._send_json(409, {"ok": False, "error": "Серверную партию назначает старший смены"})
+                                return
+                            pkg_data["claimed_by"] = point_id
+                            pkg_data["claimed_at"] = datetime.now().isoformat(timespec="seconds")
+                            t_code = str(pkg_data.get("template_code") or "").strip()
+                            if t_code and store is not None and hasattr(store, "list_templates"):
+                                try:
+                                    for t in (store.list_templates() or []):
+                                        if t.get("code") == t_code:
+                                            pkg_data["template"] = t
+                                            pkg_data["template_name"] = str(t.get("name") or "")
+                                            break
+                                except Exception:
+                                    pass
+                            _write_json(pkg_path, pkg_data, enrich="batch_id" not in pkg_data)
                         self._send_json(200, {"ok": True, "package": pkg_data})
 
                     elif self.path == "/api/report":
@@ -1467,6 +1730,27 @@ def maybe_auto_flush_pending_report(store, point_id: str = "T-01") -> None:
     threading.Thread(target=_bg, daemon=True).start()
 
 
+def send_pending_code_history(store, host, port):
+    import db
+
+    # Подтверждение мастера приходит только после записи в SQL Server.
+    for _ in range(4):
+        with db.get_conn() as conn:
+            events = [dict(row) for row in conn.execute(
+                "SELECT seq,code,event,status,point,scanner,printer,operator,detail,is_copy,ts "
+                "FROM code_history WHERE sent=0 ORDER BY seq LIMIT 200"
+            )]
+        if not events:
+            return
+        response = _http_json_request(host, port, "/api/code-history", method="POST", timeout=8,
+                                      payload={"node_id": db.get_node_id(), "pc_name": get_pc_node_name(store),
+                                               "events": events})
+        if not response.get("ok"):
+            return
+        with db.get_conn() as conn:
+            conn.executemany("UPDATE code_history SET sent=1 WHERE seq=?", [(e["seq"],) for e in events])
+
+
 def send_http_heartbeat(store, payload: dict) -> bool:
     """Отправляет живой маячок от Рабочего ПК на Мастер-ПК по HTTP и досылает отчёты после обрыва сети."""
     global _PENDING_REPORT_FLUSH
@@ -1479,6 +1763,7 @@ def send_http_heartbeat(store, payload: dict) -> bool:
         if ok:
             pt = str((payload or {}).get("point_id") or getattr(store, "current_point", None) or "T-01")
             maybe_auto_flush_pending_report(store, point_id=pt)
+            send_pending_code_history(store, host, port)
         else:
             _PENDING_REPORT_FLUSH = True
         return ok

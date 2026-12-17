@@ -14,6 +14,7 @@ import os
 import re
 import json
 import time
+from threading import Thread
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, List
@@ -25,7 +26,7 @@ from PySide6.QtWidgets import (
     QDialog, QMessageBox, QApplication, QSizePolicy,
     QGridLayout, QComboBox
 )
-from PySide6.QtCore import Qt, QTimer, Slot, QSize
+from PySide6.QtCore import Qt, QTimer, Slot, QSize, Signal
 from PySide6.QtGui import QFont, QColor, QBrush, QAction, QCursor
 
 from store import Store
@@ -56,12 +57,16 @@ def get_current_theme() -> str:
 
 
 class OperatorWindow(QWidget):
+    assigned_order_received = Signal(bool)
+
     def __init__(self, store: Store, parent=None):
         super().__init__(parent)
         self.store = store
         self.toast = Toast(self)
         self._last_printed_codes: List[Dict[str, Any]] = []
         self._active_batch_info: Optional[Dict[str, Any]] = None
+        self._assignment_inflight = False
+        self.assigned_order_received.connect(self._on_assigned_order_received)
         self._is_light = (get_current_theme() == "light")
 
         self._init_ui()
@@ -90,6 +95,7 @@ class OperatorWindow(QWidget):
         self._refresh_posts_panel()
         self._refresh_counter()
         self._restore_or_check_active_batch()
+        self._poll_assigned_order()
 
     # ==========================================================================
     # ИНТЕРФЕЙС (КОМПОНОВКА ПО СТАНДАРТУ КОНТУР.МАРКИРОВКИ)
@@ -594,7 +600,33 @@ class OperatorWindow(QWidget):
                 )
         except Exception as e:
             log.debug("_refresh_header_route: %s", e)
+    def _poll_assigned_order(self):
+        if self._assignment_inflight or not sync_mod.uses_assigned_orders(self.store):
+            return
+        self._assignment_inflight = True
+
+        def fetch():
+            changed = False
+            try:
+                changed = sync_mod.receive_assigned_order(self.store)
+            except Exception as exc:
+                log.debug("Не удалось получить назначение партии: %s", exc)
+            finally:
+                try:
+                    self.assigned_order_received.emit(changed)
+                except RuntimeError:
+                    pass
+
+        Thread(target=fetch, daemon=True).start()
+
+    @Slot(bool)
+    def _on_assigned_order_received(self, changed):
+        self._assignment_inflight = False
+        if changed:
+            self._restore_or_check_active_batch()
+
     def _on_poll_tick(self):
+        self._poll_assigned_order()
         if not self.isVisible():
             return
         self._refresh_header_route()
@@ -865,6 +897,12 @@ class OperatorWindow(QWidget):
 
     def _restore_or_check_active_batch(self):
         saved_name = self.store.get_setting("active_batch_name") or ""
+        self._active_batch_info = None
+        if sync_mod.uses_assigned_orders(self.store) and (
+            not self.store.get_setting("assigned_order_revision")
+            or self.store.get_setting("active_package_id") != self.store.get_setting("assigned_package_id")
+        ):
+            saved_name = ""
         saved_shk = self.store.get_setting("active_batch_shk") or ""
         if saved_name:
             self._active_batch_info = {"title": saved_name, "shk": saved_shk,
@@ -875,10 +913,14 @@ class OperatorWindow(QWidget):
         """Обновляет остатки по текущей партии или показывает, что партия не выбрана."""
         import db
 
+        managed = sync_mod.uses_assigned_orders(self.store)
+        self.btn_select_batch.setVisible(not managed)
+
         def _set_empty_state():
             self._refresh_pallet_status()
             self.lbl_batch_title.setText("Заказ / партия не выбрана")
-            self.lbl_batch_sub.setText("Нажмите «Выбрать заказ», чтобы загрузить марки с сервера")
+            self.lbl_batch_sub.setText("Ожидание партии от старшего смены" if managed else
+                                       "Нажмите «Выбрать заказ», чтобы загрузить марки с сервера")
             self.lbl_batch_counter.setText("0 / 0 шт. (0%)")
             self.batch_progress_bar.setValue(0)
             if hasattr(self, "lbl_batch_badge"):
@@ -923,7 +965,7 @@ class OperatorWindow(QWidget):
         except Exception:
             pass
 
-        if total_cnt == 0:
+        if total_cnt == 0 and not managed:
             self._active_batch_info = None
             try:
                 self.store.set_setting("active_batch_name", "")
@@ -964,7 +1006,7 @@ class OperatorWindow(QWidget):
         if hasattr(self, "btn_select_batch"):
             self.btn_select_batch.setText("📦 Сменить заказ")
         if hasattr(self, "btn_clear_batch"):
-            self.btn_clear_batch.setVisible(True)
+            self.btn_clear_batch.setVisible(not managed)
         if hasattr(self, "batch_progress_widget"):
             self.batch_progress_widget.setVisible(True)
     # ==========================================================================

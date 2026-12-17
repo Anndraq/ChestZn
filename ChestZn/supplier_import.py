@@ -81,10 +81,12 @@ def _suggest_code(sample, width):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def mapped_rows(path, sheet, header, code_column, key_column, fields):
+def mapped_rows(path, sheet, header, code_column, key_column, fields, *, preserve_columns=False):
     """Вернуть только строки с валидным выбранным кодом/ключом, сохраняя GS."""
     records, rejected = [], 0
-    for row in islice(_rows(path, sheet), header, None):
+    tail = islice(_rows(path, sheet), header - 1, None)
+    headings = next(tail, ())
+    for row in tail:
         if not any(_text(value) for value in row):
             continue
         def value(index):
@@ -96,9 +98,15 @@ def mapped_rows(path, sheet, header, code_column, key_column, fields):
             if not parsed.get("sn"):
                 rejected += 1
                 continue
-            records.append(dict(parsed, code=code, external_key=external,
-                                article=selected.get("article") or selected.get("model"),
-                                order=selected.get("order"), label_fields=selected))
+            record = dict(parsed, code=code, external_key=external,
+                          article=selected.get("article") or selected.get("model"),
+                          order=selected.get("order"), label_fields=selected)
+            if preserve_columns:
+                record["source_fields"] = [
+                    {"column": i + 1, "name": _text(value_header), "key": fields.get(i, ""), "value": _text(value(i))}
+                    for i, value_header in enumerate(headings) if i not in (code_column, key_column)
+                ]
+            records.append(record)
         elif external:
             records.append({"external_key": external, "label_fields": selected})
         else:

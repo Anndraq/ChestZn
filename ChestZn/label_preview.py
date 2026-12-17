@@ -101,6 +101,9 @@ class LabelPreviewWidget(QWidget):
         self._current_shk: str = ""
         self._current_gtin: str = ""
         self._current_sn: str = ""
+        self.product_fields: Dict[str, str] = {}
+        self.field_captions: Dict[str, str] = {}
+        self._explicit_preview_lookup = False
         self._cached_base_code: str = ""
         self._cached_base_pixmap: Optional[QPixmap] = None
 
@@ -413,112 +416,130 @@ class LabelPreviewWidget(QWidget):
     def set_template(self, tpl: Optional[dict], demo_code: str = ""):
         self._tpl = tpl
         if demo_code and demo_code != self._demo_code:
-            self._apply_dm_code(demo_code)
+            self.set_demo_code(demo_code)
         self.update()
 
     def set_demo_code(self, demo_code: str, shk: str = ""):
         if demo_code:
+            self._explicit_preview_lookup = False
             self._apply_dm_code(demo_code, shk=shk)
+            if self._current_gtin:
+                from product_catalog import load_fields
+                self.product_fields = load_fields(self._current_gtin)
             self.update()
 
     def _apply_dm_code(self, dm_code: str, shk: str = "", gtin: str = "", sn: str = ""):
         """Устанавливает активный код ДМ и разбирает из него GTIN и серийный номер (SN) для полей шаблона."""
+        self.product_fields = {}
+        self.field_captions = {}
         clean_dm = (dm_code or "").strip()
         if clean_dm != self._demo_code:
             self._demo_code = clean_dm
             self._cached_base_pixmap = None
 
-        m = re.match(r"^(?:01|\(01\))(\d{14})(?:21|\(21\))([^\x1d\(\r\n]{1,24})", clean_dm.lstrip("\x1d"))
+        m = re.match(r"^(?:01|\(01\))(\d{14})(?:21|\(21\))([^\x1d\(\r\r\n]{1,24})", clean_dm.lstrip("\x1d"))
         if m:
             self._current_gtin = gtin or m.group(1)
             self._current_sn = sn or m.group(2).strip()
         else:
-            self._current_gtin = gtin or self._current_gtin
-            self._current_sn = sn or self._current_sn
+            self._current_gtin = gtin
+            self._current_sn = sn
 
         if shk:
             self._current_shk = shk
-        elif self._current_gtin:
+        else:
             self._current_shk = (
                 self._current_gtin[1:]
                 if len(self._current_gtin) == 14 and self._current_gtin.startswith("0")
                 else self._current_gtin
             )
 
+
+    def set_product_for_preview(self, product):
+        """Устанавливает точный образец из партии, без поиска кода в другой партии."""
+        self._explicit_preview_lookup = True
+        self._apply_dm_code(product["code"], shk=product.get("shk") or "",
+                            gtin=product["gtin"], sn=product.get("sn") or "")
+        self.product_fields = dict(product.get("label_fields") or {})
+        self.field_captions = dict(product.get("field_captions") or {})
+        self.update()
+
     def set_shk_for_preview(self, shk_or_gtin: str) -> Dict[str, Any]:
         """
         По переданному ШК товара (или GTIN) находит в базе данных соответствующий ему
         настоящий DataMatrix (ДМ) и обновляет предпросмотр шаблона.
         """
+
+        import db
+        from product_catalog import load_fields, normalize_field_key
+        from sync import find_published_preview_code
+
         raw_q = (shk_or_gtin or "").strip()
+        self._explicit_preview_lookup = bool(raw_q)
+        candidates = {raw_q} if raw_q else set()
+        if raw_q.isdigit() and len(raw_q) == 13:
+            candidates.add("0" + raw_q)
+        elif len(raw_q) == 14 and raw_q.isdigit() and raw_q.startswith("0"):
+            candidates.add(raw_q[1:])
+
+        row = None
         try:
-            import db
             with db.get_conn() as conn:
-                if raw_q:
-                    candidates = [raw_q]
-                    if raw_q.isdigit() and len(raw_q) == 13:
-                        candidates.append("0" + raw_q)
-                    elif raw_q.isdigit() and len(raw_q) == 14 and raw_q.startswith("0"):
-                        candidates.append(raw_q[1:])
-
-                    ph = ",".join(["?"] * len(candidates))
-                    for r_m in conn.execute(
-                        f"SELECT cz_gtin FROM gtin_map WHERE foreign_gtin IN ({ph})",
-                        tuple(candidates)
-                    ).fetchall():
-                        cz_g = str(r_m[0] or "").strip()
-                        if cz_g and cz_g not in candidates:
-                            candidates.append(cz_g)
-
-                    ph2 = ",".join(["?"] * len(candidates))
-                    row = conn.execute(
-                        f"SELECT code, gtin, sn FROM pool_codes WHERE gtin IN ({ph2}) ORDER BY used ASC, id ASC LIMIT 1",
-                        tuple(candidates)
-                    ).fetchone()
-                    if row and row[0]:
-                        self._apply_dm_code(str(row[0]), shk=raw_q, gtin=str(row[1] or ""), sn=str(row[2] or ""))
-                        self.update()
-                        return {
-                            "ok": True,
-                            "code": self._demo_code,
-                            "gtin": self._current_gtin,
-                            "sn": self._current_sn,
-                            "shk": raw_q,
-                        }
-
-                row_any = conn.execute(
-                    "SELECT code, gtin, sn FROM pool_codes ORDER BY used ASC, id ASC LIMIT 1"
-                ).fetchone()
-                if row_any and row_any[0]:
-                    self._apply_dm_code(
-                        str(row_any[0]),
-                        gtin=str(row_any[1] or ""),
-                        sn=str(row_any[2] or "")
+                if candidates:
+                    placeholders = ",".join("?" for _ in candidates)
+                    candidates.update(
+                        str(r[0]).strip() for r in conn.execute(
+                            f"SELECT cz_gtin FROM gtin_map WHERE foreign_gtin IN ({placeholders})",
+                            tuple(candidates),
+                        ).fetchall() if r[0]
                     )
-                    self.update()
-                    return {
-                        "ok": True,
-                        "code": self._demo_code,
-                        "gtin": self._current_gtin,
-                        "sn": self._current_sn,
-                        "shk": self._current_shk,
-                    }
+                    placeholders = ",".join("?" for _ in candidates)
+                    row = conn.execute(
+                        f"SELECT code, gtin, sn FROM pool_codes WHERE gtin IN ({placeholders}) "
+                        "ORDER BY used ASC, id ASC LIMIT 1",
+                        tuple(candidates),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT code, gtin, sn FROM pool_codes ORDER BY used ASC, id ASC LIMIT 1"
+                    ).fetchone()
         except Exception:
-            pass
+            from logging import getLogger
+            getLogger(__name__).exception("Ошибка поиска ДМ в локальном пуле")
 
-        return {
-            "ok": False,
-            "code": self._demo_code or DEFAULT_REALISTIC_CZ_CODE,
-            "gtin": self._current_gtin or SAMPLE_FIELD_VALUES["gtin"],
-            "sn": self._current_sn or SAMPLE_FIELD_VALUES["sn"],
-            "shk": raw_q,
-        }
+        published = find_published_preview_code(getattr(self.parent_admin, "store", None), candidates) if candidates else None
+        if row and row[0]:
+            self._apply_dm_code(str(row[0]), shk=raw_q, gtin=str(row[1] or ""), sn=str(row[2] or ""))
+        elif published:
+            self._apply_dm_code(str(published["code"]), shk=raw_q, gtin=published["gtin"],
+                                sn=str(published.get("sn") or ""))
+        else:
+            self._apply_dm_code("", shk=raw_q)
+            self.update()
+            return {"ok": False, "shk": raw_q}
+
+        fields = published.get("label_fields") if published and published["gtin"] == self._current_gtin else None
+        if isinstance(fields, dict):
+            self.product_fields.update({
+                normalize_field_key(key): str(value)
+                for key, value in fields.items() if value is not None and str(value).strip()
+            })
+        try:
+            self.product_fields.update(load_fields(self._current_gtin))
+        except Exception:
+            from logging import getLogger
+            getLogger(__name__).exception("Ошибка чтения полей товара для предпросмотра")
+        self.update()
+        return {"ok": True, "code": self._demo_code, "gtin": self._current_gtin,
+                "sn": self._current_sn, "shk": self._current_shk}
 
     def _resolve_active_code(self) -> str:
         """Возвращает реальный код ДМ, подтянутый к выбранному ШК из пула (или дефолтный код)."""
         if self._demo_code:
             return self._demo_code
 
+        if self._explicit_preview_lookup:
+            return ""
         res = self.set_shk_for_preview("")
         if res.get("ok") and self._demo_code:
             return self._demo_code
@@ -536,6 +557,8 @@ class LabelPreviewWidget(QWidget):
     def _get_fast_dm_pixmap(self, target_px: int) -> QPixmap:
         """Мгновенно возвращает QPixmap настоящего GS1 DataMatrix ECC200."""
         code = self._resolve_active_code()
+        if not code:
+            return None
         if self._cached_base_pixmap is None or self._cached_base_code != code:
             self._cached_base_code = code
             self._cached_base_pixmap = render_datamatrix(code, size=360)
@@ -1003,10 +1026,10 @@ class LabelPreviewWidget(QWidget):
         elif fname_l == "shk" and self._current_shk:
             sample_val = self._current_shk
         else:
-            if self._current_gtin:
-                from product_catalog import load_fields
-                sample_val = load_fields(self._current_gtin).get(fname_l, "")
-            else:
+            sample_val = self.product_fields.get(fname_l, "")
+            if fname_l == "name" and not sample_val:
+                sample_val = self.product_fields.get("name_ru", "")
+            if not self._current_gtin and not self._explicit_preview_lookup:
                 sample_val = SAMPLE_FIELD_VALUES.get(fname_l, "")
 
         if flabel and sample_val and fname_l not in ("name", "name_ru"):

@@ -636,7 +636,7 @@ class Store:
             ).fetchall()
         return {r["point_id"]: dict(r) for r in rows}
 
-    def mark_printed(self, code: str, point: str = None):
+    def mark_printed(self, code: str, point: str = None, *, printer_name: str = ''):
         if point is None:
             point = self.current_point
         with db.get_conn() as conn:
@@ -646,6 +646,12 @@ class Store:
                 "WHERE code = ?",
                 (code,)
             )
+            if printer_name:
+                conn.execute(
+                    "INSERT INTO code_history(code,job_id,event,status,point,printer,operator,detail) "
+                    "SELECT code,'','printed','printed',?,?,?,? FROM pool_codes WHERE code=?",
+                    (point, printer_name, self.current_operator, "Печать из склада", code),
+                )
 
     def pool_stats(self, point: str = None) -> list:
         with db.get_conn() as conn:
