@@ -39,7 +39,6 @@ class Store:
 
         self._ensure_seed_data()
         self._ensure_users_seeded()
-        self._ensure_templates_seeded()
 
         try:
             self.migrate_audit_hmac()
@@ -1020,148 +1019,6 @@ class Store:
     # ==========================================================
     # Шаблоны этикеток
     # ==========================================================
-    _DEFAULT_TEMPLATES = [
-        {
-            "code": "electronics",
-            "name": "Электроника",
-            "is_default": 1,
-            "config": {
-                "print_mode": "combined",
-                "combined": {
-                    "w": 58, "h": 40, "dpi": 203,
-                    "fields": [
-                        {"name": "dataMatrix", "label": "", "required": True,
-                         "font_size": 0, "x": 5, "y": 5},
-                        {"name": "name_ru", "label": "", "required": True,
-                         "font_size": 13, "x": 100, "y": 5},
-                        {"name": "model", "label": "Модель", "required": False,
-                         "font_size": 11, "x": 100, "y": 25},
-                        {"name": "importer", "label": "Импортёр", "required": True,
-                         "font_size": 10, "x": 100, "y": 40},
-                        {"name": "exp_date", "label": "Срок годности", "required": False,
-                         "font_size": 10, "x": 100, "y": 55},
-                    ],
-                },
-                "cz": {
-                    "w": 30, "h": 30, "dpi": 203,
-                    "fields": [
-                        {"name": "dataMatrix", "label": "", "required": True,
-                         "font_size": 0, "x": 5, "y": 5},
-                    ],
-                },
-                "label": {
-                    "w": 58, "h": 40, "dpi": 203,
-                    "fields": [
-                        {"name": "name_ru", "label": "", "required": True,
-                         "font_size": 13, "x": 5, "y": 5},
-                        {"name": "model", "label": "Модель", "required": False,
-                         "font_size": 11, "x": 5, "y": 25},
-                        {"name": "importer", "label": "Импортёр", "required": True,
-                         "font_size": 10, "x": 5, "y": 40},
-                        {"name": "exp_date", "label": "Срок годности", "required": False,
-                         "font_size": 10, "x": 5, "y": 55},
-                    ],
-                },
-            },
-        },
-        {
-            "code": "shoes",
-            "name": "Обувь (ТР ТС 017)",
-            "is_default": 0,
-            "config": {
-                "print_mode": "separate",
-                "combined": {
-                    "w": 58, "h": 40, "dpi": 203,
-                    "fields": [
-                        {"name": "dataMatrix", "label": "", "required": True,
-                         "font_size": 0, "x": 5, "y": 5},
-                        {"name": "name_ru", "label": "", "required": True,
-                         "font_size": 13, "x": 100, "y": 5},
-                    ],
-                },
-                "cz": {
-                    "w": 30, "h": 30, "dpi": 203,
-                    "fields": [
-                        {"name": "dataMatrix", "label": "", "required": True,
-                         "font_size": 0, "x": 5, "y": 5},
-                    ],
-                },
-                "label": {
-                    "w": 58, "h": 40, "dpi": 203,
-                    "fields": [
-                        {"name": "name_ru", "label": "", "required": True,
-                         "font_size": 13, "x": 5, "y": 5},
-                        {"name": "material", "label": "Материал", "required": True,
-                         "font_size": 11, "x": 5, "y": 25},
-                        {"name": "size_eu", "label": "Размер EU", "required": True,
-                         "font_size": 11, "x": 5, "y": 40},
-                        {"name": "importer", "label": "Импортёр", "required": True,
-                         "font_size": 10, "x": 5, "y": 55},
-                    ],
-                },
-            },
-        },
-        {
-            "code": "clothing",
-            "name": "Одежда (ТР ТС 017)",
-            "is_default": 0,
-            "config": {
-                "print_mode": "separate",
-                "combined": {
-                    "w": 58, "h": 40, "dpi": 203,
-                    "fields": [
-                        {"name": "dataMatrix", "label": "", "required": True,
-                         "font_size": 0, "x": 5, "y": 5},
-                        {"name": "name_ru", "label": "", "required": True,
-                         "font_size": 13, "x": 100, "y": 5},
-                    ],
-                },
-                "cz": {
-                    "w": 30, "h": 30, "dpi": 203,
-                    "fields": [
-                        {"name": "dataMatrix", "label": "", "required": True,
-                         "font_size": 0, "x": 5, "y": 5},
-                    ],
-                },
-                "label": {
-                    "w": 58, "h": 40, "dpi": 203,
-                    "fields": [
-                        {"name": "name_ru", "label": "", "required": True,
-                         "font_size": 13, "x": 5, "y": 5},
-                        {"name": "composition", "label": "Состав", "required": True,
-                         "font_size": 11, "x": 5, "y": 25},
-                        {"name": "importer", "label": "Импортёр", "required": True,
-                         "font_size": 10, "x": 5, "y": 40},
-                    ],
-                },
-            },
-        },
-    ]
-
-    def _ensure_templates_seeded(self):
-        """Наполнить таблицу шаблонов, если она пустая."""
-        import json
-        with db.get_conn() as conn:
-            n = conn.execute(
-                "SELECT COUNT(*) AS c FROM label_templates"
-            ).fetchone()["c"]
-            if n > 0:
-                return
-
-            for i, tpl in enumerate(self._DEFAULT_TEMPLATES):
-                conn.execute(
-                    "INSERT INTO label_templates "
-                    "(code, name, is_default, width_mm, height_mm, dpi, "
-                    " fields_json, sort_order, config_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (tpl["code"], tpl["name"], tpl["is_default"],
-                     58, 40, 203,
-                     json.dumps(tpl["config"]["combined"]["fields"],
-                                ensure_ascii=False),
-                     i * 10,
-                     json.dumps(tpl["config"], ensure_ascii=False))
-                )
-
     def list_templates(self) -> list:
         """Список шаблонов с конфигурацией."""
         import json
@@ -1370,8 +1227,6 @@ class Store:
         tpl = self.get_template(code)
         if not tpl:
             return {"ok": False, "info": "Шаблон не найден"}
-        if tpl["is_default"]:
-            return {"ok": False, "info": "Нельзя удалить шаблон по умолчанию"}
 
         try:
             with db.get_conn() as conn:

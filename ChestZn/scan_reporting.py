@@ -1,5 +1,6 @@
 """Учёт событий сканирования и сводки текущей смены по компьютерам."""
 import json
+import re
 
 import db
 
@@ -25,6 +26,13 @@ def record_rejected(event, point, barcode, reason):
         )
         if row.rowcount:
             conn.execute("UPDATE counters SET scans=scans+1, errors=errors+1 WHERE id=1")
+            batch = re.fullmatch(r"assigned_([0-9]+)_[0-9a-f]{32}\.json", event["package_id"])
+            if batch:
+                conn.execute(
+                    "INSERT INTO code_history(code,job_id,event,status,point,scanner,operator,detail,batch_id) "
+                    "VALUES (?,?,'rejected','rejected',?,?,?,?,?)",
+                    (barcode, event["id"], point, event["scanner"], event["operator"], reason, int(batch[1])),
+                )
         return bool(row.rowcount)
 
 

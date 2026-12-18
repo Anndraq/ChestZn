@@ -431,6 +431,9 @@ class MSSQLManager:
                         source_fields nvarchar(max) NOT NULL,
                         printed_at datetime2(0) NULL
                     );
+                IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.DotmarkImportCodes')
+                               AND name=N'IX_DotmarkImportCodes_Batch')
+                    CREATE INDEX IX_DotmarkImportCodes_Batch ON dbo.DotmarkImportCodes(batch_id,digest);
             """)
             existing = cursor.execute(
                 "SELECT id FROM dbo.DotmarkImportBatches WHERE fingerprint=?", fingerprint
@@ -461,6 +464,84 @@ class MSSQLManager:
         finally:
             conn.close()
 
+    def import_supplier_catalog(self, products, source_name):
+        from product_catalog import normalize_gtin
+
+        records = {normalize_gtin(key): fields for key, fields in products.items() if normalize_gtin(key)}
+        if not records:
+            raise ValueError("В Excel нет действительных GTIN в столбце Barcode, ШК или GTIN.")
+        conn = self.connect()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
+                DECLARE @result int;
+                EXEC @result = sys.sp_getapplock
+                    @Resource=N'Dotmark.SupplierCatalog', @LockMode='Exclusive',
+                    @LockOwner='Transaction', @LockTimeout=10000;
+                IF @result < 0 THROW 50001, N'Не удалось получить блокировку каталога Dotmark.', 1;
+                IF OBJECT_ID(N'dbo.DotmarkSupplierCatalog', N'U') IS NULL
+                    CREATE TABLE dbo.DotmarkSupplierCatalog (
+                        gtin varchar(14) PRIMARY KEY, fields nvarchar(max) NOT NULL
+                    );
+                IF OBJECT_ID(N'dbo.DotmarkCatalogImports', N'U') IS NULL
+                    CREATE TABLE dbo.DotmarkCatalogImports (
+                        id bigint IDENTITY PRIMARY KEY, imported_at datetime2(0) NOT NULL DEFAULT SYSDATETIME(),
+                        source_name nvarchar(max) NOT NULL, product_count int NOT NULL
+                    );
+            """)
+            previous = {row.gtin: json.loads(row.fields) for row in cursor.execute(
+                "SELECT gtin,fields FROM dbo.DotmarkSupplierCatalog"
+            ) if row.gtin in records}
+            for gtin, fields in records.items():
+                fields = dict(previous.get(gtin, {}), **{key: val for key, val in fields.items() if val})
+                payload = json.dumps(fields, ensure_ascii=False)
+                if gtin in previous:
+                    cursor.execute("UPDATE dbo.DotmarkSupplierCatalog SET fields=? WHERE gtin=?", payload, gtin)
+                else:
+                    cursor.execute("INSERT dbo.DotmarkSupplierCatalog(gtin,fields) VALUES (?,?)", gtin, payload)
+            cursor.execute("INSERT dbo.DotmarkCatalogImports(source_name,product_count) VALUES (?,?)",
+                           source_name, len(records))
+            conn.commit()
+            return len(records)
+        finally:
+            conn.close()
+
+    def supplier_catalog_imports(self):
+        conn = self.connect()
+        try:
+            cursor = conn.cursor()
+            if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkCatalogImports', N'U')").fetchone()[0]:
+                return []
+            return cursor.execute("SELECT imported_at,source_name,product_count FROM dbo.DotmarkCatalogImports").fetchall()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _supplier_catalog_join(cursor, code_alias="c"):
+        if cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkSupplierCatalog', N'U')").fetchone()[0]:
+            return ("p.fields", f" LEFT JOIN dbo.DotmarkSupplierCatalog p ON p.gtin={code_alias}.gtin ")
+        return "NULL", " "
+
+    @staticmethod
+    def _supplier_label_fields(row):
+        fields = json.loads(row.catalog_fields or "{}")
+        fields.update({key: value for key, value in json.loads(row.label_fields).items() if value})
+        return fields
+
+    def bind_supplier_template(self, batch_id, template_code):
+        conn = self.connect()
+        try:
+            cursor = conn.cursor()
+            if not cursor.execute("SELECT COL_LENGTH('dbo.DotmarkImportBatches','template_code')").fetchone()[0]:
+                cursor.execute("ALTER TABLE dbo.DotmarkImportBatches ADD template_code nvarchar(128) NULL")
+            cursor.execute("UPDATE dbo.DotmarkImportBatches SET template_code=? WHERE id=?", template_code, batch_id)
+            if cursor.rowcount == 0:
+                raise ValueError("Партия не найдена.")
+            conn.commit()
+        finally:
+            conn.close()
+
     def supplier_batches(self, batch_id=None):
         """Читает опубликованные данные Dotmark независимо от внешнего сопоставления SQL."""
         conn = self.connect()
@@ -468,9 +549,11 @@ class MSSQLManager:
             cursor = conn.cursor()
             if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkImportCodes', N'U')").fetchone()[0]:
                 return {}
+            field, join = self._supplier_catalog_join(cursor)
             sql = (
-                "SELECT b.id,b.title,b.point,b.imported_at,c.code,c.gtin,c.sn,c.shk,c.label_fields "
+                f"SELECT b.id,b.title,b.point,b.imported_at,c.code,c.gtin,c.sn,c.shk,c.label_fields,{field} AS catalog_fields "
                 "FROM dbo.DotmarkImportBatches b LEFT JOIN dbo.DotmarkImportCodes c ON c.batch_id=b.id AND c.printed_at IS NULL"
+                + join
             )
             if batch_id is not None:
                 rows = cursor.execute(sql + " WHERE b.id=? ORDER BY c.digest", batch_id)
@@ -485,7 +568,7 @@ class MSSQLManager:
                 })
                 if row.code:
                     current["codes"].append({"code": row.code, "gtin": row.gtin, "sn": row.sn,
-                                             "shk": row.shk, "label_fields": json.loads(row.label_fields)})
+                                             "shk": row.shk, "label_fields": self._supplier_label_fields(row)})
             for batch in batches.values():
                 codes = batch["codes"]
                 gtins = {r["gtin"] for r in codes}
@@ -501,16 +584,18 @@ class MSSQLManager:
         """Один образец на GTIN из выбранной партии, включая уже напечатанные коды."""
         conn = self.connect()
         try:
-            rows = conn.cursor().execute("""
-                SELECT code,gtin,sn,shk,label_fields,source_fields FROM (
+            cursor = conn.cursor()
+            field, join = self._supplier_catalog_join(cursor)
+            rows = cursor.execute(f"""
+                SELECT c.code,c.gtin,c.sn,c.shk,c.label_fields,c.source_fields,{field} AS catalog_fields FROM (
                     SELECT code,gtin,sn,shk,label_fields,source_fields,
                            ROW_NUMBER() OVER (PARTITION BY gtin
                                ORDER BY CASE WHEN printed_at IS NULL THEN 0 ELSE 1 END,digest) AS choice
                     FROM dbo.DotmarkImportCodes WHERE batch_id=?
-                ) products WHERE choice=1 ORDER BY gtin
+                ) c {join} WHERE choice=1 ORDER BY c.gtin
             """, batch_id)
             return [dict(code=row.code,gtin=row.gtin,sn=row.sn,shk=row.shk,
-                         label_fields=json.loads(row.label_fields),source_fields=json.loads(row.source_fields))
+                         label_fields=self._supplier_label_fields(row),source_fields=json.loads(row.source_fields))
                     for row in rows]
         finally:
             conn.close()
@@ -569,7 +654,7 @@ class MSSQLManager:
         finally:
             conn.close()
 
-    def assign_supplier_batch(self, batch_id, node_id, quantity, pc_name=''):
+    def assign_supplier_batch(self, batch_id, node_id, quantity, pc_name='', *, template=None):
         """Резервирует непересекающуюся часть партии и делает её текущей на ПК."""
         from uuid import uuid4
 
@@ -589,8 +674,11 @@ class MSSQLManager:
                 IF OBJECT_ID(N'dbo.DotmarkPostOrders', N'U') IS NULL
                     CREATE TABLE dbo.DotmarkPostOrders (
                         node_id char(32) PRIMARY KEY, revision char(32) NOT NULL,
-                        batch_id bigint NOT NULL REFERENCES dbo.DotmarkImportBatches(id)
+                        batch_id bigint NOT NULL REFERENCES dbo.DotmarkImportBatches(id),
+                        template_json nvarchar(max) NULL
                     );
+                IF COL_LENGTH('dbo.DotmarkPostOrders','template_json') IS NULL
+                    ALTER TABLE dbo.DotmarkPostOrders ADD template_json nvarchar(max) NULL;
                 IF OBJECT_ID(N'dbo.DotmarkCodeAllocations', N'U') IS NULL
                     CREATE TABLE dbo.DotmarkCodeAllocations (
                         digest binary(32) PRIMARY KEY REFERENCES dbo.DotmarkImportCodes(digest),
@@ -620,10 +708,11 @@ class MSSQLManager:
                     [(row.digest, node_id, pc_name[:128]) for row in candidates],
                 )
             revision = uuid4().hex
+            template_json = json.dumps(template, ensure_ascii=False) if template else None
             cursor.execute(
-                "UPDATE dbo.DotmarkPostOrders SET revision=?,batch_id=? WHERE node_id=?; "
-                "IF @@ROWCOUNT=0 INSERT dbo.DotmarkPostOrders(node_id,revision,batch_id) VALUES (?,?,?);",
-                revision,batch_id,node_id,node_id,revision,batch_id,
+                "UPDATE dbo.DotmarkPostOrders SET revision=?,batch_id=?,template_json=? WHERE node_id=?; "
+                "IF @@ROWCOUNT=0 INSERT dbo.DotmarkPostOrders(node_id,revision,batch_id,template_json) VALUES (?,?,?,?);",
+                revision, batch_id, template_json, node_id, node_id, revision, batch_id, template_json,
             )
             conn.commit()
             return already + quantity
@@ -637,22 +726,26 @@ class MSSQLManager:
             cursor = conn.cursor()
             if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkPostOrders', N'U')").fetchone()[0]:
                 return None
+            has_template = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkPostOrders','template_json')").fetchone()[0]
+            template_column = "o.template_json" if has_template else "NULL"
+            field, join = self._supplier_catalog_join(cursor)
             # Выбор назначения и набора кодов идёт в одном SQL-операторе.
             rows = cursor.execute(
-                "SELECT o.revision,b.id,b.title,c.code,c.gtin,c.sn,c.shk,c.label_fields "
+                f"SELECT o.revision,b.id,b.title,c.code,c.gtin,c.sn,c.shk,c.label_fields,{template_column} AS template_json,{field} AS catalog_fields "
                 "FROM dbo.DotmarkPostOrders o JOIN dbo.DotmarkImportBatches b ON b.id=o.batch_id "
                 "LEFT JOIN (dbo.DotmarkImportCodes c JOIN dbo.DotmarkCodeAllocations a ON a.digest=c.digest) "
                 "ON c.batch_id=b.id AND a.node_id=o.node_id AND c.printed_at IS NULL "
-                "WHERE o.node_id=? AND o.revision<>? ORDER BY c.digest", node_id, known_revision,
+                + join + "WHERE o.node_id=? AND o.revision<>? ORDER BY c.digest", node_id, known_revision,
             ).fetchall()
             if not rows:
                 return None
             first = rows[0]
             return {
                 "revision": first.revision, "batch_id": int(first.id),
+                "template": json.loads(first.template_json) if first.template_json else None,
                 "package_title": f"{first.title} · №{first.id}",
                 "codes": [{"code": row.code,"gtin": row.gtin,"sn": row.sn,"shk": row.shk,
-                           "label_fields": json.loads(row.label_fields)} for row in rows if row.code],
+                           "label_fields": self._supplier_label_fields(row)} for row in rows if row.code],
             }
         finally:
             conn.close()
@@ -673,12 +766,23 @@ class MSSQLManager:
                         ts datetime2(0) NOT NULL, event varchar(16) NOT NULL, status varchar(16) NOT NULL,
                         point nvarchar(64), pc_name nvarchar(128), scanner nvarchar(256),
                         printer nvarchar(256), operator_name nvarchar(256), detail nvarchar(max),
-                        is_copy bit NOT NULL, PRIMARY KEY (node_id,seq)
+                        is_copy bit NOT NULL, barcode nvarchar(max) NULL, PRIMARY KEY (node_id,seq)
                     );
                     CREATE INDEX IX_DotmarkCodeHistory_Digest ON dbo.DotmarkCodeHistory(digest,is_copy,seq);
                 END;
             END;
         """)
+        if not cursor.execute("SELECT COL_LENGTH('dbo.DotmarkCodeHistory','barcode')").fetchone()[0]:
+            cursor.execute("""
+                IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
+                DECLARE @result int;
+                EXEC @result = sys.sp_getapplock
+                    @Resource=N'Dotmark.CodeHistory', @LockMode='Exclusive',
+                    @LockOwner='Transaction', @LockTimeout=10000;
+                IF @result < 0 THROW 50001, N'Не удалось обновить журнал кодов Dotmark.', 1;
+                IF COL_LENGTH('dbo.DotmarkCodeHistory','barcode') IS NULL
+                    ALTER TABLE dbo.DotmarkCodeHistory ADD barcode nvarchar(max) NULL;
+            """)
 
     def save_code_history(self, node_id, pc_name, events):
         """Принимает журнал только для кодов, выданных этому посту."""
@@ -689,11 +793,18 @@ class MSSQLManager:
             cursor = conn.cursor()
             if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkCodeAllocations', N'U')").fetchone()[0]:
                 return
+            accepted = [entry for entry in events if entry["event"] != "rejected"]
+            rejected = [entry for entry in events if entry["event"] == "rejected"]
+            if rejected:
+                self._save_rejected_scans(cursor, node_id, pc_name, rejected)
+            if not accepted:
+                conn.commit()
+                return
             self._ensure_code_history(cursor)
             cursor.executemany("""
                 INSERT dbo.DotmarkCodeHistory
-                    (node_id,seq,digest,ts,event,status,point,pc_name,scanner,printer,operator_name,detail,is_copy)
-                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?
+                    (node_id,seq,digest,ts,event,status,point,pc_name,scanner,printer,operator_name,detail,is_copy,barcode)
+                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?
                 WHERE EXISTS (SELECT 1 FROM dbo.DotmarkCodeAllocations WHERE digest=? AND node_id=?)
                   AND NOT EXISTS (SELECT 1 FROM dbo.DotmarkCodeHistory WITH (UPDLOCK,HOLDLOCK)
                                   WHERE node_id=? AND seq=?)
@@ -702,9 +813,10 @@ class MSSQLManager:
                     node_id, event["seq"], digest, event["ts"], event["event"], event["status"],
                     str(event.get("point") or "")[:64], pc_name[:128], str(event.get("scanner") or "")[:256],
                     str(event.get("printer") or "")[:256], str(event.get("operator") or "")[:256],
-                    str(event.get("detail") or ""), bool(event["is_copy"]), digest, node_id, node_id,event["seq"],
+                    str(event.get("detail") or ""), bool(event["is_copy"]), event.get("barcode"),
+                    digest, node_id, node_id, event["seq"],
                 )
-                for event in events
+                for event in accepted
                 for digest in (sha256(event["code"].encode("utf-8")).digest(),)
             ])
             cursor.execute("""
@@ -719,6 +831,39 @@ class MSSQLManager:
         finally:
             conn.close()
 
+    def _save_rejected_scans(self, cursor, node_id, pc_name, events):
+        cursor.execute("""
+            IF OBJECT_ID(N'dbo.DotmarkRejectedScans', N'U') IS NULL BEGIN
+                IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
+                DECLARE @result int;
+                EXEC @result = sys.sp_getapplock
+                    @Resource=N'Dotmark.RejectedScans', @LockMode='Exclusive',
+                    @LockOwner='Transaction', @LockTimeout=10000;
+                IF @result < 0 THROW 50001, N'Не удалось подготовить журнал сканов Dotmark.', 1;
+                IF OBJECT_ID(N'dbo.DotmarkRejectedScans', N'U') IS NULL BEGIN
+                    CREATE TABLE dbo.DotmarkRejectedScans (
+                        node_id char(32) NOT NULL, seq bigint NOT NULL,
+                        batch_id bigint NOT NULL REFERENCES dbo.DotmarkImportBatches(id),
+                        ts datetime2(0) NOT NULL, barcode nvarchar(max), pc_name nvarchar(128),
+                        scanner nvarchar(256), operator_name nvarchar(256), detail nvarchar(max),
+                        PRIMARY KEY (node_id,seq)
+                    );
+                    CREATE INDEX IX_DotmarkRejectedScans_Batch ON dbo.DotmarkRejectedScans(batch_id,ts);
+                END;
+            END
+        """)
+        cursor.executemany("""
+            INSERT dbo.DotmarkRejectedScans (node_id,seq,batch_id,ts,barcode,pc_name,scanner,operator_name,detail)
+            SELECT ?,?,?,?,?,?,?,?,?
+            WHERE EXISTS (SELECT 1 FROM dbo.DotmarkCodeAllocations a
+                          JOIN dbo.DotmarkImportCodes c ON c.digest=a.digest WHERE a.node_id=? AND c.batch_id=?)
+              AND NOT EXISTS (SELECT 1 FROM dbo.DotmarkRejectedScans WITH (UPDLOCK,HOLDLOCK)
+                              WHERE node_id=? AND seq=?)
+        """, [(node_id, entry["seq"], entry["batch_id"], entry["ts"], entry["code"], pc_name[:128],
+                str(entry.get("scanner") or "")[:256], str(entry.get("operator") or "")[:256],
+                str(entry.get("detail") or ""), node_id, entry["batch_id"], node_id, entry["seq"])
+               for entry in events])
+
     def _stock_select(self, cursor):
         if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkImportCodes', N'U')").fetchone()[0]:
             return None
@@ -729,11 +874,11 @@ class MSSQLManager:
         status = "WHEN last_event.status IS NOT NULL THEN last_event.status " if history else ""
         alloc_expr = ("WHEN EXISTS (SELECT 1 FROM dbo.DotmarkCodeAllocations a WHERE a.digest=c.digest) "
                       "THEN 'reserved' " if allocations else "")
-        return ("SELECT c.gtin,c.code,c.sn,b.point,CASE WHEN c.printed_at IS NOT NULL THEN 'printed' "
+        return ("SELECT c.batch_id,c.digest,c.gtin,c.code,c.sn,b.point,CASE WHEN c.printed_at IS NOT NULL THEN 'printed' "
                 + status + alloc_expr + "ELSE 'free' END state FROM dbo.DotmarkImportCodes c "
                 "JOIN dbo.DotmarkImportBatches b ON b.id=c.batch_id " + hist_join)
 
-    def supplier_stock(self, *, point=None, gtin=None, state=None, search=""):
+    def supplier_stock(self, *, batch_id=None, point=None, gtin=None, state=None, search=""):
         conn = self.connect()
         try:
             cursor = conn.cursor()
@@ -741,6 +886,9 @@ class MSSQLManager:
             if sql is None:
                 return []
             parts, params = [], []
+            if batch_id is not None:
+                parts.append("batch_id=?")
+                params.append(batch_id)
             if point:
                 parts.append("point=?")
                 params.append(point)
@@ -754,7 +902,7 @@ class MSSQLManager:
                 parts.append("(CHARINDEX(?,sn)>0 OR CHARINDEX(?,code)>0)")
                 params.extend((search,search))
             where = " WHERE " + " AND ".join(parts) if parts else ""
-            if gtin:
+            if gtin or batch_id is not None:
                 query = "SELECT TOP (501) code,sn,point,state FROM (" + sql + ") stock" + where + " ORDER BY sn"
             else:
                 query = ("SELECT gtin,state,COUNT(*) AS total FROM (" + sql + ") stock" + where +
@@ -762,6 +910,64 @@ class MSSQLManager:
             rows = cursor.execute(query, *params)
             columns = [col[0] for col in cursor.description]
             return [dict(zip(columns,row)) for row in rows]
+        finally:
+            conn.close()
+
+    def supplier_batch_index(self):
+        conn = self.connect()
+        try:
+            cursor = conn.cursor()
+            stock = self._stock_select(cursor)
+            if stock is None:
+                return []
+            has_template = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkImportBatches','template_code')").fetchone()[0]
+            template_field = "b.template_code" if has_template else "NULL"
+            rows = cursor.execute(
+                f"SELECT b.id,b.title,b.source_name,b.point,b.imported_at,{template_field} AS template_code,COUNT(s.digest) AS total,"
+                "SUM(CASE WHEN s.state='free' THEN 1 ELSE 0 END) AS free,"
+                "SUM(CASE WHEN s.state='printed' THEN 1 ELSE 0 END) AS printed "
+                "FROM dbo.DotmarkImportBatches b LEFT JOIN (" + stock + ") s ON s.batch_id=b.id "
+                "GROUP BY b.id,b.title,b.source_name,b.point,b.imported_at"
+                + (",b.template_code" if has_template else "") + " ORDER BY b.id DESC"
+            )
+            columns = [col[0] for col in cursor.description]
+            return [dict(zip(columns, row)) for row in rows]
+        finally:
+            conn.close()
+
+    def supplier_batch_scans(self, batch_id):
+        conn = self.connect()
+        try:
+            cursor = conn.cursor()
+            stock = self._stock_select(cursor)
+            if stock is None:
+                return []
+            scans = []
+            if cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkCodeHistory', N'U')").fetchone()[0]:
+                has_barcode = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkCodeHistory','barcode')").fetchone()[0]
+                scan_barcode = "NULLIF(h.barcode,'')," if has_barcode else ""
+                rows = cursor.execute(
+                    f"SELECT h.ts,COALESCE({scan_barcode}NULLIF(c.shk,''),c.gtin) AS shk,"
+                    "c.sn,h.pc_name,h.scanner,h.printer,h.operator_name AS operator,s.state,"
+                    "last_event.detail FROM dbo.DotmarkImportCodes c "
+                    "JOIN dbo.DotmarkCodeHistory h ON h.digest=c.digest "
+                    "JOIN (" + stock + ") s ON s.digest=c.digest "
+                    "OUTER APPLY (SELECT TOP (1) detail FROM dbo.DotmarkCodeHistory "
+                    "WHERE digest=c.digest AND is_copy=0 ORDER BY seq DESC) last_event "
+                    "WHERE c.batch_id=? AND h.event='queued' AND h.is_copy=0",
+                    batch_id,
+                )
+                columns = [col[0] for col in cursor.description]
+                scans.extend(dict(zip(columns, row)) for row in rows)
+            if cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkRejectedScans', N'U')").fetchone()[0]:
+                rows = cursor.execute(
+                    "SELECT ts,barcode AS shk,NULL AS sn,pc_name,scanner,NULL AS printer,"
+                    "operator_name AS operator,'rejected' AS state,detail "
+                    "FROM dbo.DotmarkRejectedScans WHERE batch_id=?", batch_id,
+                )
+                columns = [col[0] for col in cursor.description]
+                scans.extend(dict(zip(columns, row)) for row in rows)
+            return sorted(scans, key=lambda row: row["ts"], reverse=True)
         finally:
             conn.close()
 

@@ -81,6 +81,14 @@ def _suggest_code(sample, width):
     return candidates[0] if len(candidates) == 1 else None
 
 
+def workbook_has_marking_codes(path):
+    for sheet in _sheets(path):
+        rows = islice(_rows(path, sheet), 100)
+        if any(marking_code(cell)[1] for row in rows for cell in row):
+            return True
+    return False
+
+
 def mapped_rows(path, sheet, header, code_column, key_column, fields, *, preserve_columns=False):
     """Вернуть только строки с валидным выбранным кодом/ключом, сохраняя GS."""
     records, rejected = [], 0

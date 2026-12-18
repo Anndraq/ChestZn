@@ -16,7 +16,7 @@ from threading import Thread
 
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QFileDialog, QComboBox, QTableWidget, QTableWidgetItem,
+    QFileDialog, QInputDialog, QComboBox, QTableWidget, QTableWidgetItem,
     QHeaderView, QAbstractItemView, QMessageBox, QFrame,
     QTextEdit, QSizePolicy
 )
@@ -76,7 +76,7 @@ class ImportCodesWindow(QDialog):
         root.setSpacing(12)
 
         # ---------- Заголовок ----------
-        title = QLabel("ЗАГРУЗКА ПАРТИИ В SQL SERVER" if self.to_server else "ИМПОРТ КОДОВ ЧЗ (ФАЙЛ ЦРПТ)")
+        title = QLabel("ЗАГРУЗКА EXCEL В SQL SERVER" if self.to_server else "ИМПОРТ КОДОВ ЧЗ (ФАЙЛ ЦРПТ)")
         title.setAlignment(Qt.AlignCenter)
         title.setStyleSheet(
             "color:#e6edf3; font-size:14px; font-weight:600; letter-spacing:2px;"
@@ -88,7 +88,7 @@ class ImportCodesWindow(QDialog):
             "выберите точку и подтвердите импорт."
         )
         if self.to_server:
-            subtitle.setText("Выберите Excel, сопоставьте столбцы и подтвердите запись партии на сервер.")
+            subtitle.setText("Загрузите коды маркировки или данные товаров из Excel.")
         subtitle.setAlignment(Qt.AlignCenter)
         subtitle.setStyleSheet("color:#8b97a6; font-size:12px;")
         subtitle.setWordWrap(True)
@@ -227,7 +227,7 @@ class ImportCodesWindow(QDialog):
     def _choose_file(self):
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Выберите файл кодов маркировки",
+            "Выберите файл Excel",
             "",
             "Excel и CSV (*.xlsx *.xlsm *.csv)"
         )
@@ -241,12 +241,28 @@ class ImportCodesWindow(QDialog):
     # ------------------------------------------------------------------
     def _load_preview(self, path: str):
         """Загрузить и распарсить файл, показать предпросмотр."""
-        from supplier_import import MappingDialog, mapped_rows
+        from supplier_import import MappingDialog, mapped_rows, workbook_has_marking_codes
 
         self._parsed_rows = []
+        self._catalog_products = {}
         self.btn_import.setEnabled(False)
         self.gtin_table.setRowCount(0)
         try:
+            if self.to_server and Path(path).suffix.lower() != ".csv":
+                types = ["Коды маркировки", "Данные товаров по GTIN"]
+                index = 0 if workbook_has_marking_codes(path) else 1
+                kind, ok = QInputDialog.getItem(self, "Загрузка Excel", "Что содержится в файле", types, index, False)
+                if not ok:
+                    return
+                if kind == types[1]:
+                    from product_catalog import parse_catalog
+
+                    self._catalog_products = parse_catalog(path)
+                    if not self._catalog_products:
+                        raise ValueError("В Excel не найден столбец Barcode, ШК или GTIN с данными товаров.")
+                    self.summary_label.setText(f"Данные товаров · {len(self._catalog_products)} GTIN\nФайл: {Path(path).name}")
+                    self.btn_import.setEnabled(True)
+                    return
             dialog = MappingDialog(self, path)
             if dialog.exec() != QDialog.Accepted:
                 return
@@ -302,6 +318,9 @@ class ImportCodesWindow(QDialog):
 
     # ------------------------------------------------------------------
     def _do_import(self):
+        if self.to_server and getattr(self, "_catalog_products", None):
+            self._upload_server(None)
+            return
         if not self._parsed_rows:
             return
 
@@ -376,10 +395,12 @@ class ImportCodesWindow(QDialog):
     def _upload_server(self, point):
         from sync import upload_supplier_batch
 
+        products = self._catalog_products
+        message = (f"Записать данные {len(products)} товаров в SQL Server?" if products else
+                   f"Записать в SQL Server {len(self._parsed_rows)} кодов?\n\n"
+                   f"Партия: {self._order_name}\nТочка: {point}")
         reply = QMessageBox.question(
-            self, "Загрузить партию на сервер",
-            f"Записать в SQL Server {len(self._parsed_rows)} кодов?\n\n"
-            f"Партия: {self._order_name}\nТочка: {point}",
+            self, "Загрузить Excel на сервер", message,
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
         )
         if reply != QMessageBox.Yes:
@@ -388,10 +409,17 @@ class ImportCodesWindow(QDialog):
         self._uploading = True
         for widget in (self.btn_import, self.btn_choose, self.point_combo, self.btn_cancel):
             widget.setEnabled(False)
-        self.summary_label.setText("Запись партии в SQL Server…")
+        self.summary_label.setText("Запись данных в SQL Server…")
 
         def upload():
             try:
+                if products:
+                    from mssql import MSSQLManager, load_mssql_config
+
+                    manager = MSSQLManager(load_mssql_config(self.store))
+                    count = manager.import_supplier_catalog(products, Path(self._file_path).name)
+                    self.server_import_finished.emit({"products": count}, "")
+                    return
                 result = upload_supplier_batch(
                     self.store, self._parsed_rows, title=self._order_name,
                     source_name=Path(self._file_path).name, point=point, rejected=self._rejected_rows,
@@ -408,10 +436,14 @@ class ImportCodesWindow(QDialog):
         for widget in (self.btn_import, self.btn_choose, self.point_combo, self.btn_cancel):
             widget.setEnabled(True)
         if error:
-            self.summary_label.setText("Партия не загружена в SQL Server")
+            self.summary_label.setText("Данные не загружены в SQL Server")
             QMessageBox.critical(self, "Ошибка SQL Server", error)
             return
 
+        if "products" in result:
+            QMessageBox.information(self, "Импорт завершён", f"Записано товаров: {result['products']}")
+            self.accept()
+            return
         info = (f"SQL Server · {self._order_name}\n"
                 f"Добавлено: {result['added']}\nДубликаты: {result['skipped']}\n"
                 f"Пропущено при чтении: {self._rejected_rows}")

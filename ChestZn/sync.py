@@ -474,15 +474,18 @@ def post_batch_choices(store):
     return MSSQLManager(load_mssql_config(store)).post_batch_choices()
 
 
-def assign_supplier_batch(store, batch_id, node_id, quantity, pc_name=''):
+def assign_supplier_batch(store, batch_id, node_id, quantity, pc_name='', *, template_code):
     from mssql import MSSQLManager, load_mssql_config
     if not re.fullmatch(r"[0-9a-f]{32}", node_id):
         raise ValueError("Рабочий ПК ещё не зарегистрирован.")
+    template = next((item for item in store.list_templates() if item["code"] == template_code), None)
+    if not template or not template.get("config", {}).get("combined", {}).get("fields"):
+        raise ValueError("Сохраните макет этикетки перед назначением партии.")
     marker = packages_dir(get_sync_folder(store)) / f"sql_dotmark_batch_{batch_id}.json"
     with _SUPPLIER_PUBLISH_LOCK:
         if (_read_json(marker) or {}).get("claimed_by"):
             raise ValueError("Партия уже была выдана вручную. Для назначения через мастер загрузите новую партию.")
-        return MSSQLManager(load_mssql_config(store)).assign_supplier_batch(batch_id, node_id, quantity, pc_name)
+        return MSSQLManager(load_mssql_config(store)).assign_supplier_batch(batch_id, node_id, quantity, pc_name, template=template)
 
 
 def receive_assigned_order(store):
@@ -501,8 +504,8 @@ def receive_assigned_order(store):
     package_id = f"assigned_{package['batch_id']}_{node_id}.json"
     codes = package["codes"]
     bindings = response.get("template") or {}
-    if bindings.get("code"):
-        upsert_template_in_db(store, bindings)
+    if not upsert_template_in_db(store, bindings):
+        raise RuntimeError("Не удалось сохранить шаблон назначенной партии")
     if codes:
         save_codes_and_shk_links_to_db(store, point, codes, batch_name=package["package_title"],
                                       package_id=package_id)
@@ -598,32 +601,16 @@ def list_available_json_packages(
 
 
 def template_batch_choices(store):
-    """Не запрашивает и не резервирует марки: только список партий для редактора."""
-    import db
+    """Список серверных партий для предпросмотра."""
     from mssql import load_mssql_config
 
-    items = {}
-    error = ""
-    if load_mssql_config(store).get("server"):
-        try:
-            for batch in post_batch_choices(store):
-                items[f"sql:{batch['id']}"] = f"{batch['title']} · №{batch['id']} · SQL Server"
-        except Exception as exc:
-            error = str(exc)
-    for row in list_available_json_packages(store, include_outbox=False, auto_query_server=False):
-        filename = row["filename"]
-        if re.fullmatch(r"sql_dotmark_batch_[0-9]+\.json", filename):
-            continue
-        title = row["batch_title"]
-        items[f"package:{title}"] = f"{title} · опубликована"
-    with db.get_conn() as conn:
-        rows = conn.execute(
-            "SELECT COALESCE(import_batch,'') FROM pool_codes "
-            "GROUP BY COALESCE(import_batch,'') ORDER BY MAX(id) DESC"
-        )
-        for row in rows:
-            items[f"local:{row[0]}"] = f"{row[0] or 'Без партии'} · локальный пул"
-    return items,error
+    if not load_mssql_config(store).get("server"):
+        return {}, "Укажите параметры SQL Server"
+    try:
+        return {f"sql:{batch['id']}": f"{batch['title']} · №{batch['id']}"
+                for batch in post_batch_choices(store)}, ""
+    except Exception as exc:
+        return {}, str(exc)
 
 
 def template_batch_products(store, batch_key):
@@ -798,19 +785,21 @@ def save_codes_and_shk_links_to_db(
                         pass
 
             try:
+                fields = c.get("label_fields")
+                label_fields = json.dumps(fields, ensure_ascii=False) if isinstance(fields, dict) else None
                 cur = conn.execute(
                     "INSERT OR IGNORE INTO pool_codes "
-                    "(gtin, code, sn, assigned_point, used, printed, import_batch, package_id, created_at) "
-                    "VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)",
-                    (cz_gtin, raw_code, sn, point_id, order_lbl, package_id, now_str),
+                    "(gtin, code, sn, assigned_point, used, printed, import_batch, package_id, created_at, label_fields) "
+                    "VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, ?)",
+                    (cz_gtin, raw_code, sn, point_id, order_lbl, package_id, now_str, label_fields),
                 )
                 if cur.rowcount and cur.rowcount > 0:
                     added += 1
                 else:
                     conn.execute(
-                        "UPDATE pool_codes SET assigned_point = ?, package_id = COALESCE(?, package_id) "
-                        "WHERE code = ? AND used = 0",
-                        (point_id, package_id, raw_code),
+                        "UPDATE pool_codes SET assigned_point = ?, package_id = COALESCE(?, package_id), "
+                        "label_fields = COALESCE(?, label_fields) WHERE code = ? AND used = 0",
+                        (point_id, package_id, label_fields, raw_code),
                     )
             except Exception:
                 cur = conn.execute(
@@ -1574,8 +1563,12 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                         if not all(
                             isinstance(e, dict) and type(e.get("seq")) is int and e["seq"] > 0
                             and all(isinstance(e.get(k), str) for k in ("code", "event", "status", "ts"))
-                            and e["event"] in ("queued","printing","printed","failed","uncertain","retry","confirmed")
-                            and e["status"] in ("queued","printing","printed","failed","uncertain")
+                            and (
+                                (e["event"] in ("queued", "printing", "printed", "failed", "uncertain", "retry", "confirmed")
+                                 and e["status"] in ("queued", "printing", "printed", "failed", "uncertain"))
+                                or (e["event"] == e["status"] == "rejected" and type(e.get("batch_id")) is int
+                                    and 0 < e["batch_id"] < 2**63 and e.get("is_copy") == 0)
+                            )
                             and e.get("is_copy") in (0,1)
                             for e in events
                         ):
@@ -1597,12 +1590,7 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                             return
                         config = load_mssql_config(store)
                         order = MSSQLManager(config).supplier_order_for_post(worker_id, revision) if config.get("server") else None
-                        template = None
-                        if order and store is not None:
-                            original = packages_dir(folder) / f"sql_dotmark_batch_{order['batch_id']}.json"
-                            key = (_read_json(original) or {}).get("template_code")
-                            if key:
-                                template = next((t for t in store.list_templates() if t.get("code") == key), None)
+                        template = order.pop("template", None) if order else None
                         self._send_json(200, {"ok": True, "order": order, "template": template})
 
                     elif self.path == "/api/packages/claim":
@@ -1675,6 +1663,10 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
             return False
 
 
+def is_master_http_running():
+    return _HTTP_SERVER is not None and _HTTP_SERVER_THREAD is not None and _HTTP_SERVER_THREAD.is_alive()
+
+
 def stop_master_http_server() -> None:
     global _HTTP_SERVER
     with _HTTP_SERVER_LOCK:
@@ -1737,7 +1729,7 @@ def send_pending_code_history(store, host, port):
     for _ in range(4):
         with db.get_conn() as conn:
             events = [dict(row) for row in conn.execute(
-                "SELECT seq,code,event,status,point,scanner,printer,operator,detail,is_copy,ts "
+                "SELECT seq,code,event,status,point,scanner,printer,operator,detail,is_copy,ts,batch_id,barcode "
                 "FROM code_history WHERE sent=0 ORDER BY seq LIMIT 200"
             )]
         if not events:
@@ -1882,10 +1874,7 @@ def upsert_template_in_db(store, tpl_obj: Dict[str, Any]) -> bool:
         try:
             existing = {t.get("code"): t for t in (store.list_templates() or []) if isinstance(t, dict)}
             if t_code in existing and hasattr(store, "update_template"):
-                store.update_template(code=t_code, name=t_name, config=t_cfg)
-                if t_def:
-                    store.update_template(code=t_code, is_default=True)
-                return True
+                return bool(store.update_template(code=t_code, name=t_name, config=t_cfg).get("ok"))
             elif hasattr(store, "create_template"):
                 res = store.create_template(code=t_code, name=t_name, config=t_cfg)
                 if t_def and hasattr(store, "update_template"):

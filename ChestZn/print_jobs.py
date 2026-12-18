@@ -33,8 +33,8 @@ STOCK_EVENTS = {
 def record_code_event(conn, job_id, event, status, detail=""):
     """История сохраняется в той же транзакции, что и состояние задания."""
     conn.execute(
-        "INSERT INTO code_history(code,job_id,event,status,point,scanner,printer,operator,detail,is_copy) "
-        "SELECT cz_code,id,?,?,point_id,scanner_id,COALESCE(json_extract(print_config,'$.printer_name'),printer_id),operator,?,is_copy "
+        "INSERT INTO code_history(code,job_id,event,status,point,scanner,printer,operator,detail,is_copy,barcode) "
+        "SELECT cz_code,id,?,?,point_id,scanner_id,COALESCE(json_extract(print_config,'$.printer_name'),printer_id),operator,?,is_copy,barcode "
         "FROM scan_events WHERE id=? AND cz_code IS NOT NULL AND cz_code<>'' AND id NOT LIKE 'pallet:%'",
         (event, status, detail, job_id),
     )

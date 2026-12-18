@@ -316,7 +316,9 @@ CREATE TABLE IF NOT EXISTS code_history (
     detail TEXT,
     is_copy INTEGER NOT NULL DEFAULT 0,
     ts TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-    sent INTEGER NOT NULL DEFAULT 0
+    sent INTEGER NOT NULL DEFAULT 0,
+    batch_id INTEGER,
+    barcode TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_code_history_code ON code_history(code, seq);
 CREATE INDEX IF NOT EXISTS idx_code_history_unsent ON code_history(sent, seq);
@@ -996,6 +998,15 @@ def _migrate_schema(conn):
     _migrate_missing_computer_ids(conn)
     _migrate_computers_to_tables(conn)
     sync_computers_json(conn)
+
+    history_columns = {row[1] for row in conn.execute("PRAGMA table_info(code_history)")}
+    if "batch_id" not in history_columns:
+        conn.execute("ALTER TABLE code_history ADD COLUMN batch_id INTEGER")
+    if "barcode" not in history_columns:
+        conn.execute("ALTER TABLE code_history ADD COLUMN barcode TEXT")
+    pool_columns = {row[1] for row in conn.execute("PRAGMA table_info(pool_codes)")}
+    if "label_fields" not in pool_columns:
+        conn.execute("ALTER TABLE pool_codes ADD COLUMN label_fields TEXT")
 
     # --- scan_events: отметка выгрузки в SQL Server ---
     cols = [r[1] for r in conn.execute(

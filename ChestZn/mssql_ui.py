@@ -1,18 +1,10 @@
-r"""
-Dotmark — Пользовательский интерфейс настройки и управления интеграцией с MS SQL Server (mssql_ui.py).
-Включает:
-1. SQLServerConfigDialog — модальный диалог настройки реквизитов, сопоставления колонок (ДМ, ШК/GTIN, Серия, Заказ/Партия)
-   и предпросмотра запросов (Dry Run).
-2. SQLServerAdminPage — страница 'SQL Server' в админ-панели (выгрузка кодов ШК+ДМ с сервера, формирование
-   именованных JSON-пакетов для обычных ПК и выгрузка отчётов о печати обратно в MS SQL Server).
-"""
+"""Настройки подключения Dotmark к SQL Server и проверка состояния."""
 
 from typing import Dict, Any, Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QWidget, QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGridLayout,
-    QLabel, QLineEdit, QPushButton, QComboBox, QCheckBox, QTabWidget,
-    QGroupBox, QTextEdit, QMessageBox, QFileDialog, QSpinBox
+    QWidget, QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
+    QLabel, QLineEdit, QPushButton, QComboBox, QGroupBox, QMessageBox, QSpinBox
 )
 
 from mssql import MSSQLManager, load_mssql_config, save_mssql_config
@@ -20,16 +12,15 @@ from mssql import MSSQLManager, load_mssql_config, save_mssql_config
 
 class SQLServerConfigDialog(QDialog):
     """
-    Модальное окно настройки подключения к MS SQL Server и сопоставления таблиц/колонок (ШК ↔ ДМ).
+    Модальное окно настройки подключения к SQL Server.
     """
     settings_saved = Signal(dict)
 
     def __init__(self, current_config: Optional[Dict[str, Any]] = None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Настройка интеграции с Microsoft SQL Server")
-        self.setMinimumSize(780, 620)
+        self.setMinimumWidth(560)
         self.config = current_config or load_mssql_config()
-        self._cached_tables = []
 
         self._init_ui()
         self._load_config_to_ui()
@@ -37,30 +28,10 @@ class SQLServerConfigDialog(QDialog):
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
 
-        self.tabs = QTabWidget()
-        main_layout.addWidget(self.tabs)
-
         self.tab_conn = QWidget()
         self._setup_connection_tab()
-        self.tabs.addTab(self.tab_conn, "🔌 Реквизиты подключения")
-
-        self.tab_mapping = QWidget()
-        self._setup_mapping_tab()
-        self.tabs.addTab(self.tab_mapping, "🗂 Сопоставление таблиц и полей (ШК ↔ ДМ)")
-
-        self.tab_preview = QWidget()
-        self._setup_preview_tab()
-        self.tabs.addTab(self.tab_preview, "🔍 Предпросмотр SQL (Dry Run)")
-
+        main_layout.addWidget(self.tab_conn)
         btn_layout = QHBoxLayout()
-
-        self.btn_export_tpl = QPushButton("📄 Скачать шаблон структуры (JSON)")
-        self.btn_export_tpl.clicked.connect(self._on_export_template)
-        btn_layout.addWidget(self.btn_export_tpl)
-
-        self.btn_import_tpl = QPushButton("📂 Загрузить шаблон структуры")
-        self.btn_import_tpl.clicked.connect(self._on_import_template)
-        btn_layout.addWidget(self.btn_import_tpl)
 
         btn_layout.addStretch()
 
@@ -136,131 +107,6 @@ class SQLServerConfigDialog(QDialog):
         layout.addLayout(test_box)
         layout.addStretch()
 
-    def _setup_mapping_tab(self):
-        layout = QVBoxLayout(self.tab_mapping)
-
-        top_schema_layout = QHBoxLayout()
-        self.btn_fetch_schema = QPushButton("🔄 Загрузить список таблиц с сервера")
-        self.btn_fetch_schema.clicked.connect(self._on_fetch_schema_clicked)
-        top_schema_layout.addWidget(self.btn_fetch_schema)
-
-        self.lbl_schema_status = QLabel("Схема: таблицы не загружены")
-        top_schema_layout.addWidget(self.lbl_schema_status)
-        top_schema_layout.addStretch()
-        layout.addLayout(top_schema_layout)
-
-        mapping_tabs = QTabWidget()
-        layout.addWidget(mapping_tabs)
-
-        # 1. Импорт кодов (ДМ + ШК + Партия)
-        tab_imp = QWidget()
-        layout_imp = QFormLayout(tab_imp)
-        self.cmb_imp_table = QComboBox()
-        self.cmb_imp_table.setEditable(True)
-        layout_imp.addRow("Таблица источников кодов на сервере:", self.cmb_imp_table)
-
-        self.cmb_imp_code = QComboBox()
-        self.cmb_imp_code.setEditable(True)
-        layout_imp.addRow("Колонка DataMatrix / ДМ (обязательно):", self.cmb_imp_code)
-
-        self.cmb_imp_gtin = QComboBox()
-        self.cmb_imp_gtin.setEditable(True)
-        layout_imp.addRow("Колонка ШК товара (EAN-13 / GTIN):", self.cmb_imp_gtin)
-
-        self.cmb_imp_sn = QComboBox()
-        self.cmb_imp_sn.setEditable(True)
-        layout_imp.addRow("Колонка Серийного номера (SN):", self.cmb_imp_sn)
-
-        self.cmb_imp_order = QComboBox()
-        self.cmb_imp_order.setEditable(True)
-        layout_imp.addRow("Колонка Заказа / Названия партии (для имени JSON):", self.cmb_imp_order)
-
-        self.txt_imp_where = QLineEdit()
-        self.txt_imp_where.setPlaceholderText("например: is_printed = 0")
-        layout_imp.addRow("Условие отбора WHERE:", self.txt_imp_where)
-
-        mapping_tabs.addTab(tab_imp, "1. Загрузка ШК и ДМ (SELECT)")
-
-        # 2. Выгрузка статусов печати
-        tab_status = QWidget()
-        layout_status = QFormLayout(tab_status)
-        self.cmb_stat_table = QComboBox()
-        self.cmb_stat_table.setEditable(True)
-        layout_status.addRow("Таблица обновления кодов:", self.cmb_stat_table)
-
-        self.cmb_stat_code = QComboBox()
-        self.cmb_stat_code.setEditable(True)
-        layout_status.addRow("Ключевая колонка ДМ (WHERE):", self.cmb_stat_code)
-
-        self.cmb_stat_printed = QComboBox()
-        self.cmb_stat_printed.setEditable(True)
-        layout_status.addRow("Колонка флага печати (is_printed):", self.cmb_stat_printed)
-
-        self.cmb_stat_date = QComboBox()
-        self.cmb_stat_date.setEditable(True)
-        layout_status.addRow("Колонка даты печати (printed_at):", self.cmb_stat_date)
-
-        self.cmb_stat_status = QComboBox()
-        self.cmb_stat_status.setEditable(True)
-        layout_status.addRow("Колонка статуса (status_code):", self.cmb_stat_status)
-
-        mapping_tabs.addTab(tab_status, "2. Статус печати (UPDATE)")
-
-        # 3. Выгрузка событий
-        tab_ev = QWidget()
-        layout_ev = QFormLayout(tab_ev)
-        self.cmb_ev_table = QComboBox()
-        self.cmb_ev_table.setEditable(True)
-        layout_ev.addRow("Таблица журнала событий:", self.cmb_ev_table)
-
-        self.txt_ev_id = QLineEdit("event_id")
-        layout_ev.addRow("Колонка ID события:", self.txt_ev_id)
-
-        self.txt_ev_time = QLineEdit("scanned_at")
-        layout_ev.addRow("Колонка даты/времени:", self.txt_ev_time)
-
-        self.txt_ev_op = QLineEdit("operator_name")
-        layout_ev.addRow("Колонка поста / сканера:", self.txt_ev_op)
-
-        self.txt_ev_station = QLineEdit("station_id")
-        layout_ev.addRow("Колонка точки:", self.txt_ev_station)
-
-        self.txt_ev_barcode = QLineEdit("barcode")
-        layout_ev.addRow("Колонка штрихкода:", self.txt_ev_barcode)
-
-        self.txt_ev_status = QLineEdit("status")
-        layout_ev.addRow("Колонка результата (status):", self.txt_ev_status)
-
-        mapping_tabs.addTab(tab_ev, "3. Журнал событий (INSERT)")
-
-    def _setup_preview_tab(self):
-        layout = QVBoxLayout(self.tab_preview)
-
-        btn_gen = QPushButton("⚡ Сгенерировать SQL-запросы на основе текущих настроек")
-        btn_gen.clicked.connect(self._generate_sql_preview)
-        layout.addWidget(btn_gen)
-
-        self.txt_preview_sql = QTextEdit()
-        self.txt_preview_sql.setReadOnly(True)
-        self.txt_preview_sql.setStyleSheet(
-            "font-family: Consolas, monospace; font-size: 13px; background-color: #1e1e1e; color: #d4d4d4;"
-        )
-        layout.addWidget(self.txt_preview_sql)
-
-    def _on_mock_mode_toggled(self, checked: bool):
-        if checked:
-            self.txt_server.setText("MOCK")
-            self.txt_server.setEnabled(False)
-            self.cmb_auth.setEnabled(False)
-            self.txt_user.setEnabled(False)
-            self.txt_password.setEnabled(False)
-        else:
-            if self.txt_server.text() == "MOCK":
-                self.txt_server.setText("")
-            self.txt_server.setEnabled(True)
-            self.cmb_auth.setEnabled(True)
-            self._on_auth_type_changed()
-
     def _on_auth_type_changed(self):
         is_sql = (self.cmb_auth.currentData() == "sql")
         self.txt_user.setEnabled(is_sql)
@@ -279,32 +125,6 @@ class SQLServerConfigDialog(QDialog):
         cfg["encryption"] = self.cmb_encrypt.currentData()
         cfg["timeout"] = self.spn_timeout.value()
 
-        cfg["mapping"] = {
-            "import": {
-                "table": self.cmb_imp_table.currentText().strip() or "dbo.ChestnyZnakCodes",
-                "code_col": self.cmb_imp_code.currentText().strip() or "mark_code",
-                "gtin_col": self.cmb_imp_gtin.currentText().strip() or "gtin",
-                "sn_col": self.cmb_imp_sn.currentText().strip() or "serial_number",
-                "order_col": self.cmb_imp_order.currentText().strip() or "order_id",
-                "where": self.txt_imp_where.text().strip(),
-            },
-            "status": {
-                "table": self.cmb_stat_table.currentText().strip() or "dbo.ChestnyZnakCodes",
-                "code_col": self.cmb_stat_code.currentText().strip() or "mark_code",
-                "is_printed_col": self.cmb_stat_printed.currentText().strip() or "is_printed",
-                "printed_at_col": self.cmb_stat_date.currentText().strip() or "printed_at",
-                "status_col": self.cmb_stat_status.currentText().strip() or "status_code",
-            },
-            "events": {
-                "table": self.cmb_ev_table.currentText().strip() or "dbo.MarkingEvents",
-                "event_id": self.txt_ev_id.text().strip() or "event_id",
-                "scanned_at": self.txt_ev_time.text().strip() or "scanned_at",
-                "operator_name": self.txt_ev_op.text().strip() or "operator_name",
-                "station_id": self.txt_ev_station.text().strip() or "station_id",
-                "barcode": self.txt_ev_barcode.text().strip() or "barcode",
-                "status": self.txt_ev_status.text().strip() or "status",
-            },
-        }
         return cfg
 
     def _load_config_to_ui(self):
@@ -332,25 +152,6 @@ class SQLServerConfigDialog(QDialog):
         if idx_enc >= 0:
             self.cmb_encrypt.setCurrentIndex(idx_enc)
 
-        m = cfg.get("mapping", {})
-        m_imp = m.get("import", {})
-        self.cmb_imp_table.setCurrentText(m_imp.get("table", "dbo.ChestnyZnakCodes"))
-        self.cmb_imp_code.setCurrentText(m_imp.get("code_col", "mark_code"))
-        self.cmb_imp_gtin.setCurrentText(m_imp.get("gtin_col", "gtin"))
-        self.cmb_imp_sn.setCurrentText(m_imp.get("sn_col", "serial_number"))
-        self.cmb_imp_order.setCurrentText(m_imp.get("order_col", "order_id"))
-        self.txt_imp_where.setText(m_imp.get("where", "is_printed = 0"))
-
-        m_stat = m.get("status", {})
-        self.cmb_stat_table.setCurrentText(m_stat.get("table", "dbo.ChestnyZnakCodes"))
-        self.cmb_stat_code.setCurrentText(m_stat.get("code_col", "mark_code"))
-        self.cmb_stat_printed.setCurrentText(m_stat.get("is_printed_col", "is_printed"))
-        self.cmb_stat_date.setCurrentText(m_stat.get("printed_at_col", "printed_at"))
-        self.cmb_stat_status.setCurrentText(m_stat.get("status_col", "status_code"))
-
-        m_ev = m.get("events", {})
-        self.cmb_ev_table.setCurrentText(m_ev.get("table", "dbo.MarkingEvents"))
-
         self._on_auth_type_changed()
 
     def _on_test_connection(self):
@@ -367,89 +168,6 @@ class SQLServerConfigDialog(QDialog):
             self.lbl_test_result.setText("✗ " + msg)
             QMessageBox.critical(self, "Ошибка подключения", msg)
 
-    def _on_fetch_schema_clicked(self):
-        cfg = self._collect_config_from_ui()
-        mgr = MSSQLManager(cfg)
-        try:
-            tables = mgr.get_tables()
-            self._cached_tables = [f"{t[0]}.{t[1]}" for t in tables]
-            for cmb in (self.cmb_imp_table, self.cmb_stat_table, self.cmb_ev_table):
-                cmb.clear()
-                for tbl in self._cached_tables:
-                    cmb.addItem(tbl)
-
-            self.lbl_schema_status.setText(f"✓ Загружено {len(self._cached_tables)} таблиц")
-            self.lbl_schema_status.setStyleSheet("color: #4caf50;")
-            QMessageBox.information(self, "Схема", f"Успешно получено таблиц с сервера: {len(self._cached_tables)}")
-        except Exception as e:
-            QMessageBox.critical(self, "Сбой загрузки схемы", str(e))
-
-    def _generate_sql_preview(self):
-        cfg = self._collect_config_from_ui()
-        mgr = MSSQLManager(cfg)
-        m = cfg["mapping"]
-
-        try:
-            sql_imp, _ = mgr.build_import_sql(
-                m["import"], m["import"]["table"], limit=50000, where_clause=m["import"].get("where", "")
-            )
-            sql_stat = mgr.build_status_update_sql(m["status"], m["status"]["table"])
-            sql_ev, _ = mgr.build_event_insert_sql(m["events"], m["events"]["table"])
-
-            lines = [
-                "-- ========================================================",
-                "-- 1. ЗАПРОС ЗАГРУЗКИ ШК И DATAMATRIX (SELECT)",
-                "-- ========================================================",
-                f"{sql_imp};",
-                "",
-                "-- ========================================================",
-                "-- 2. ЗАПРОС ОБНОВЛЕНИЯ СТАТУСА ПЕЧАТИ (UPDATE)",
-                "-- ========================================================",
-                f"{sql_stat};",
-                "",
-                "-- ========================================================",
-                "-- 3. ЗАПРОС ВЫГРУЗКИ ЖУРНАЛА СОБЫТИЙ (INSERT)",
-                "-- ========================================================",
-                f"{sql_ev};",
-            ]
-            self.txt_preview_sql.setPlainText("\n".join(lines))
-        except Exception as e:
-            self.txt_preview_sql.setPlainText(f"-- Ошибка построения запроса: {e}")
-
-    def _on_export_template(self):
-        filename, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить шаблон структуры", "mssql_template.json", "JSON (*.json)"
-        )
-        if filename:
-            try:
-                MSSQLManager.export_structure_template(filename)
-                QMessageBox.information(self, "Шаблон сохранен", f"Файл шаблона успешно экспортирован:\n{filename}")
-            except Exception as e:
-                QMessageBox.critical(self, "Ошибка экспорта", str(e))
-
-    def _on_import_template(self):
-        filename, _ = QFileDialog.getOpenFileName(self, "Загрузить шаблон структуры", "", "JSON (*.json)")
-        if filename:
-            try:
-                data = MSSQLManager.load_structure_template(filename)
-                imp = data.get("import_codes_mapping", {})
-                self.cmb_imp_table.setCurrentText(imp.get("source_table", ""))
-                self.cmb_imp_code.setCurrentText(imp.get("code_col", ""))
-                self.cmb_imp_gtin.setCurrentText(imp.get("gtin_col", ""))
-                self.cmb_imp_sn.setCurrentText(imp.get("sn_col", ""))
-                self.cmb_imp_order.setCurrentText(imp.get("order_col", "order_id"))
-
-                stat = data.get("code_status_mapping", {})
-                self.cmb_stat_table.setCurrentText(stat.get("target_table", ""))
-                self.cmb_stat_code.setCurrentText(stat.get("code_col", ""))
-                self.cmb_stat_printed.setCurrentText(stat.get("is_printed_col", ""))
-                self.cmb_stat_date.setCurrentText(stat.get("printed_at_col", ""))
-                self.cmb_stat_status.setCurrentText(stat.get("status_col", ""))
-
-                QMessageBox.information(self, "Шаблон применен", "Данные сопоставления успешно загружены из файла!")
-            except Exception as e:
-                QMessageBox.critical(self, "Ошибка импорта", str(e))
-
     def _on_save_clicked(self):
         cfg = self._collect_config_from_ui()
         self.settings_saved.emit(cfg)
@@ -457,130 +175,76 @@ class SQLServerConfigDialog(QDialog):
 
 
 class SQLServerAdminPage(QWidget):
-    """
-    Страница панели администратора 'SQL Server' (доступна на Мастер-ПК).
-    """
-    sync_requested = Signal(str)  # 'import', 'build_packages', 'export_status', 'export_events', 'all'
+    connection_checked = Signal(object, bool, str)
 
     def __init__(self, config_store=None, parent=None):
         super().__init__(parent)
         self.store = config_store
-        self._init_ui()
-        self._refresh_labels_from_cfg()
-
-    def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(18)
+        layout.setContentsMargins(24, 20, 24, 20)
+        header = QHBoxLayout()
+        title = QLabel("SQL Server")
+        title.setStyleSheet("font-size:18px; font-weight:600;")
+        header.addWidget(title)
+        header.addStretch()
+        settings = QPushButton("Параметры подключения")
+        settings.clicked.connect(self._open_settings_dialog)
+        header.addWidget(settings)
+        layout.addLayout(header)
 
-        header_layout = QHBoxLayout()
-        title_box = QVBoxLayout()
-        lbl_title = QLabel("Интеграция с Microsoft SQL Server (Мастер-ПК)")
-        lbl_title.setStyleSheet("font-size: 20px; font-weight: bold;")
-        lbl_subtitle = QLabel(
-            "Загрузка кодов маркировки (ШК ↔ ДМ) с сервера, формирование JSON-пакетов для обычных ПК и выгрузка отчётов"
-        )
-        lbl_subtitle.setStyleSheet("color: #8b97a6; font-size: 13px;")
-        title_box.addWidget(lbl_title)
-        title_box.addWidget(lbl_subtitle)
-        header_layout.addLayout(title_box)
-        header_layout.addStretch()
-
-        self.btn_open_settings = QPushButton("⚙ Параметры подключения и таблиц")
-        self.btn_open_settings.setProperty("primary", True)
-        self.btn_open_settings.setStyleSheet("padding: 8px 16px; font-size: 13px;")
-        self.btn_open_settings.clicked.connect(self._open_settings_dialog)
-        header_layout.addWidget(self.btn_open_settings)
-        layout.addLayout(header_layout)
-
-        status_box = QGroupBox("Состояние соединения с MS SQL Server")
-        status_layout = QGridLayout(status_box)
-
-        status_layout.addWidget(QLabel("Сервер:"), 0, 0)
-        self.lbl_cur_server = QLabel("Не настроен")
-        self.lbl_cur_server.setStyleSheet("font-weight: bold;")
-        status_layout.addWidget(self.lbl_cur_server, 0, 1)
-
-        status_layout.addWidget(QLabel("База данных:"), 0, 2)
-        self.lbl_cur_db = QLabel("ChestnyZnakDB")
-        self.lbl_cur_db.setStyleSheet("font-weight: bold;")
-        status_layout.addWidget(self.lbl_cur_db, 0, 3)
-
-        status_layout.addWidget(QLabel("Текущий статус:"), 1, 0)
-        self.lbl_conn_status = QLabel("● Готов к обмену")
-        self.lbl_conn_status.setStyleSheet("color: #22c55e; font-weight: bold;")
-        status_layout.addWidget(self.lbl_conn_status, 1, 1)
-
-
-
-        layout.addWidget(status_box)
-
-        actions_box = QGroupBox("Операции обмена с MS SQL Server")
-        actions_layout = QVBoxLayout(actions_box)
-        actions_layout.setSpacing(12)
-
-        btns_row = QHBoxLayout()
-        self.btn_import_codes = QPushButton("📥 1. Вытянуть ШК + ДМ с сервера и создать JSON-пакеты")
-        self.btn_import_codes.setProperty("primary", True)
-        self.btn_import_codes.setStyleSheet("padding: 10px; font-size: 13px; font-weight: 600;")
-        self.btn_import_codes.clicked.connect(lambda: self.sync_requested.emit("import"))
-        btns_row.addWidget(self.btn_import_codes)
-
-        self.btn_export_status = QPushButton("📤 2. Выгрузить статусы напечатанных ДМ")
-        self.btn_export_status.setStyleSheet("padding: 10px; font-size: 13px;")
-        self.btn_export_status.clicked.connect(lambda: self.sync_requested.emit("export_status"))
-        btns_row.addWidget(self.btn_export_status)
-
-        self.btn_export_events = QPushButton("📤 3. Выгрузить журнал сканирований")
-        self.btn_export_events.setStyleSheet("padding: 10px; font-size: 13px;")
-        self.btn_export_events.clicked.connect(lambda: self.sync_requested.emit("export_events"))
-        btns_row.addWidget(self.btn_export_events)
-
-        self.btn_full_sync = QPushButton("⚡ Полный цикл обмена")
-        self.btn_full_sync.setStyleSheet(
-            "background-color: #3b6ea5; color: white; font-weight: bold; padding: 10px 18px; font-size: 13px;"
-        )
-        self.btn_full_sync.clicked.connect(lambda: self.sync_requested.emit("all"))
-        btns_row.addWidget(self.btn_full_sync)
-
-        actions_layout.addLayout(btns_row)
-
-
-
-        layout.addWidget(actions_box)
-
-        log_box = QGroupBox("Лог операций обмена с MS SQL Server")
-        log_layout = QVBoxLayout(log_box)
-        self.txt_log = QTextEdit()
-        self.txt_log.setReadOnly(True)
-        self.txt_log.setStyleSheet("background-color: #0d1117; color: #c9d1d9; font-family: Consolas; font-size: 12px;")
-        self.txt_log.append(
-            "[Система] Модуль MS SQL Server готов. Нажмите «1. Вытянуть ШК + ДМ с сервера», "
-            "чтобы загрузить коды в пул Мастер-ПК и сформировать именованные JSON-пакеты для обычных ПК."
-        )
-        log_layout.addWidget(self.txt_log)
-        layout.addWidget(log_box)
+        form = QFormLayout()
+        self.lbl_cur_server = QLabel()
+        self.lbl_cur_db = QLabel()
+        self.lbl_conn_status = QLabel()
+        self.lbl_conn_status.setWordWrap(True)
+        form.addRow("Сервер", self.lbl_cur_server)
+        form.addRow("База данных", self.lbl_cur_db)
+        form.addRow("Статус", self.lbl_conn_status)
+        layout.addLayout(form)
+        self.btn_check = QPushButton("Проверить подключение")
+        self.btn_check.clicked.connect(self._refresh_labels_from_cfg)
+        layout.addWidget(self.btn_check, alignment=Qt.AlignLeft)
+        layout.addStretch()
+        self.connection_checked.connect(self._show_status)
+        self._refresh_labels_from_cfg()
 
     def _refresh_labels_from_cfg(self):
+        from threading import Thread
+
         cfg = load_mssql_config(self.store)
-        server_name = cfg.get("server") or "Не указан"
-        self.lbl_cur_server.setText(server_name)
-        if not server_name or server_name == "Не указан":
-            self.lbl_conn_status.setText("🔴 Не подключён (укажите адрес сервера)")
-            self.lbl_conn_status.setStyleSheet("color: #ef4444; font-weight: bold;")
-        else:
-            self.lbl_conn_status.setText(f"🟡 Настроен ({server_name}) — нажмите тест или обмен")
-            self.lbl_conn_status.setStyleSheet("color: #f59e0b; font-weight: bold;")
-        self.lbl_cur_db.setText(cfg.get("database", "ChestnyZnakDB"))
+        self.lbl_cur_server.setText(cfg.get("server") or "Не указан")
+        self.lbl_cur_db.setText(cfg.get("database") or "ChestnyZnakDB")
+        self._connection_check = object()
+        token = self._connection_check
+        if not cfg.get("server"):
+            self._show_status(token, False, "Укажите адрес сервера")
+            return
+        self.btn_check.setEnabled(False)
+        self.lbl_conn_status.setStyleSheet("color:#8b97a6;")
+        self.lbl_conn_status.setText("Проверка подключения…")
+
+        def check():
+            try:
+                ok, message = MSSQLManager(cfg).test_connection()
+            except Exception as exc:
+                ok, message = False, str(exc)
+            self.connection_checked.emit(token, ok, message)
+
+        Thread(target=check, daemon=True).start()
+
+    def _show_status(self, token, ok, message):
+        if token is not self._connection_check:
+            return
+        self.btn_check.setEnabled(True)
+        color = "#22c55e" if ok else "#ef4444"
+        self.lbl_conn_status.setStyleSheet(f"color:{color}; font-weight:bold;")
+        self.lbl_conn_status.setText("Подключено" if ok else message)
 
     def _open_settings_dialog(self):
-        curr_cfg = load_mssql_config(self.store)
-        dlg = SQLServerConfigDialog(curr_cfg, self)
-        dlg.settings_saved.connect(self._on_settings_saved)
-        dlg.exec()
+        dialog = SQLServerConfigDialog(load_mssql_config(self.store), self)
+        dialog.settings_saved.connect(self._on_settings_saved)
+        dialog.exec()
 
-    def _on_settings_saved(self, new_cfg: dict):
-        save_mssql_config(self.store, new_cfg)
+    def _on_settings_saved(self, config):
+        save_mssql_config(self.store, config)
         self._refresh_labels_from_cfg()
-        server_name = new_cfg.get("server") or "Не указан"
-        self.txt_log.append(f"[Настройки] Сохранены параметры сервера: {server_name} / {new_cfg.get('database')}")

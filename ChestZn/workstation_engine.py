@@ -2320,10 +2320,13 @@ class WorkstationEngine(QObject):
         ):
             return {"ok": False, "error_code": "NO_ASSIGNED_ORDER",
                     "info": "Ожидание партии от старшего смены"}
+        if uses_assigned_orders(self.store) and not setting("active_batch_template_code"):
+            return {"ok": False, "error_code": "NO_ASSIGNED_TEMPLATE",
+                    "info": "Старшему смены нужно назначить партию с шаблоном этикетки"}
         printer_config = dict(config)
         if batch_name:
             printer_config.setdefault("product_name", batch_name)
-            printer_config.setdefault("template_code", setting("active_batch_template_code") or "")
+            printer_config["template_code"] = setting("active_batch_template_code") or ""
         event = {
             "id": event_id or uuid4().hex,
             "scanner": scanner_key,

@@ -339,155 +339,38 @@ DEFAULT_TEMPLATE_FALLBACK: Dict[str, Any] = {
 
 
 def resolve_template_for_gtin(gtin: str = "", store: Any = None, template_code: str = "") -> Dict[str, Any]:
-    """
-    Находит подходящий шаблон этикетки из БД (`templates` и `bindings`):
-    1. Если задан `gtin` и в таблице `bindings` есть привязка по префиксу GTIN — берёт привязанный шаблон.
-    2. Иначе берёт шаблон с флагом `is_default = 1` (⭐ По умолчанию).
-    3. Если такого нет — берёт первый шаблон из таблицы `templates` или встроенный стандартный макет 58×40 мм.
-    """
-    templates: List[Dict[str, Any]] = []
-    bindings: List[Dict[str, Any]] = []
+    if template_code:
+        import db
 
-    if store is not None:
-        try:
-            if hasattr(store, "list_templates"):
-                templates = store.list_templates() or []
-            if hasattr(store, "list_bindings"):
-                bindings = store.list_bindings() or []
-        except Exception:
-            pass
-
-    if not templates:
-        try:
-            import db
-            with db.get_conn() as conn:
-                has_tpl_tbl = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='templates'"
-                ).fetchone()
-                rows = (
-                    conn.execute("SELECT code, name, print_mode, is_default, config_json FROM templates").fetchall()
-                    if has_tpl_tbl else []
-                )
-                for r in rows:
-                    rd = dict(r) if hasattr(r, "keys") else {
-                        "code": r[0], "name": r[1], "print_mode": r[2], "is_default": r[3], "config_json": r[4]
-                    }
-                    try:
-                        cfg_obj = json.loads(rd.get("config_json") or "{}")
-                    except Exception:
-                        cfg_obj = {}
-                    templates.append({
-                        "code": rd.get("code", ""),
-                        "name": rd.get("name", "Шаблон"),
-                        "print_mode": rd.get("print_mode") or cfg_obj.get("print_mode", "combined"),
-                        "is_default": bool(rd.get("is_default")),
-                        "config": cfg_obj,
-                    })
-                try:
-                    has_bnd_tbl = conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bindings'"
-                    ).fetchone()
-                    b_rows = (
-                        conn.execute(
-                            "SELECT gtin_prefix, template_code, priority FROM bindings ORDER BY priority DESC, LENGTH(gtin_prefix) DESC"
-                        ).fetchall()
-                        if has_bnd_tbl else []
-                    )
-                    for br in b_rows:
-                        bd = dict(br) if hasattr(br, "keys") else {
-                            "gtin_prefix": br[0], "template_code": br[1], "priority": br[2]
-                        }
-                        bindings.append(bd)
-                except Exception:
-                    pass
-        except Exception as e:
-            log.debug("Не удалось загрузить шаблоны из БД: %s", e)
-
-    chosen_tpl: Optional[Dict[str, Any]] = None
-    tpl_code_clean = (template_code or "").strip()
-    gtin_clean = (gtin or "").strip()
-
-    if tpl_code_clean and templates:
-        for t in templates:
-            if t.get("code") == tpl_code_clean:
-                chosen_tpl = t
-                break
-
-    if chosen_tpl is None and gtin_clean and bindings and templates:
-        tpl_by_code = {t.get("code"): t for t in templates if t.get("code")}
-        sorted_b = sorted(
-            bindings,
-            key=lambda b: (int(b.get("priority") or 0), len(str(b.get("gtin_prefix") or ""))),
-            reverse=True,
-        )
-        for b in sorted_b:
-            pref = str(b.get("gtin_prefix") or "").strip()
-            t_code = b.get("template_code")
-            if pref and (gtin_clean.startswith(pref) or gtin_clean.lstrip("0").startswith(pref.lstrip("0"))):
-                if t_code in tpl_by_code:
-                    chosen_tpl = tpl_by_code[t_code]
-                    break
-
-    if chosen_tpl is None and templates:
-        for t in templates:
-            if t.get("is_default"):
-                chosen_tpl = t
-                break
-        if chosen_tpl is None:
-            chosen_tpl = templates[0]
-
-    if chosen_tpl is None:
-        return {
-            "code": "default",
-            "name": "Стандартный 58×40",
-            "print_mode": "combined",
-            "config": {"combined": dict(DEFAULT_TEMPLATE_FALLBACK)},
-        }
-    return chosen_tpl
+        with db.get_conn() as conn:
+            row = conn.execute("SELECT name, config_json FROM label_templates WHERE code=?", (template_code,)).fetchone()
+        if row is None:
+            raise ValueError(f"Шаблон партии «{template_code}» не найден")
+        return {"code": template_code, "name": row[0], "config": json.loads(row[1] or "{}")}
+    return {"code": "default", "name": "Стандартный 58×40", "config": {"combined": DEFAULT_TEMPLATE_FALLBACK}}
 
 
 def get_active_template_spec(gtin: str = "", store: Any = None, tab_override: str = "", template_code: str = "") -> Dict[str, Any]:
-    """
-    Возвращает готовую спецификацию макета для печати:
-      {
-        "template_code": ...,
-        "template_name": ...,
-        "print_mode": "combined" | "separate",
-        "w": float (мм),
-        "h": float (мм),
-        "dpi": int,
-        "fields": list,
-        "secondary_section": Optional[dict],  # если print_mode == "separate" (вторая этикетка «Русификатор»)
-      }
-    """
+    """Возвращает единственный макет этикетки."""
     tpl = resolve_template_for_gtin(gtin=gtin, store=store, template_code=template_code)
     cfg = tpl.get("config") or {}
-    mode = str(tpl.get("print_mode") or cfg.get("print_mode") or "combined").lower()
-
-    if tab_override and tab_override in cfg and isinstance(cfg[tab_override], dict):
-        primary_sec = cfg[tab_override]
-        secondary_sec = None
-    elif mode == "separate":
-        primary_sec = cfg.get("cz") or cfg.get("combined") or DEFAULT_TEMPLATE_FALLBACK
-        secondary_sec = cfg.get("label") if isinstance(cfg.get("label"), dict) else None
-    else:
-        primary_sec = cfg.get("combined") or cfg.get("cz") or DEFAULT_TEMPLATE_FALLBACK
-        secondary_sec = None
+    primary_sec = cfg.get("combined") or {}
 
     w_mm = float(primary_sec.get("w") or 58.0)
     h_mm = float(primary_sec.get("h") or 40.0)
     dpi = int(primary_sec.get("dpi") or 203)
-    fields = list(primary_sec.get("fields") or DEFAULT_TEMPLATE_FALLBACK["fields"])
+    fields = list(primary_sec.get("fields") or [])
+    if not fields:
+        raise ValueError(f"Макет «{tpl['name']}» пуст")
 
     return {
         "template_code": tpl.get("code", "default"),
         "template_name": tpl.get("name", "По умолчанию"),
-        "print_mode": mode,
+        "print_mode": "combined",
         "w": w_mm,
         "h": h_mm,
         "dpi": dpi,
         "fields": fields,
-        "secondary_section": secondary_sec,
     }
 
 
@@ -559,8 +442,12 @@ def resolve_label_field_values(code: str, cfg: Optional[Dict[str, Any]] = None) 
     for k, v in cfg.items():
         if isinstance(v, (str, int, float)) and k.lower() not in values:
             values[k.lower()] = str(v)
+    import db
     from product_catalog import load_fields
-    fields = load_fields(gtin)
+
+    with db.get_conn() as conn:
+        record = conn.execute("SELECT label_fields FROM pool_codes WHERE code=?", (code,)).fetchone()
+    fields = json.loads(record[0]) if record and record[0] is not None else load_fields(gtin)
     if fields.get("name_ru"):
         values["name"] = fields["name_ru"]
     values.update(fields)
@@ -1213,7 +1100,7 @@ def print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs)
     """
     Печать настоящей этикетки строго по активному макету из вкладки «Шаблоны»:
     1. Проверяет реальное физическое подключение принтера.
-    2. Определяет GTIN из кода ЧЗ и загружает соответствующий шаблон из БД (по привязке GTIN или шаблон по умолчанию).
+    2. Загружает из БД шаблон, выбранный при назначении партии.
     3. Берёт из шаблона ширину (`w`), высоту (`h`), `dpi` и список полей (`fields`).
     4. Для режимов `zpl` / `tspl` / `ezpl` генерирует нативные команды принтера по координатам шаблона;
        для режима `windows` (и `auto` на обычных/GDI принтерах) рендерит макет 1-в-1 как на предпросмотре
@@ -1263,9 +1150,6 @@ def print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs)
             "fields": tpl_spec["fields"],
         }
         sections = [primary_section]
-        if tpl_spec.get("print_mode") == "separate" and isinstance(tpl_spec.get("secondary_section"), dict):
-            sections.append(tpl_spec["secondary_section"])
-
         copies = max(1, int(cfg.get("copies") or 1))
         lang = str(cfg.get("printer_lang") or cfg.get("lang") or "auto").lower().strip()
         if lang == "auto":

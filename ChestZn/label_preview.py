@@ -356,17 +356,12 @@ class LabelPreviewWidget(QWidget):
         return True
 
     def delete_selected_field(self) -> bool:
-        """Удаляет выбранное текстовое поле с этикетки (защищая обязательный DataMatrix)."""
+        """Удаляет выбранный элемент с этикетки."""
         if not self._selected:
             return False
         tab_key, row_idx = self._selected
         _, _, _, _, fields = self._get_active_tab_context()
         if not (0 <= row_idx < len(fields)):
-            return False
-        f = fields[row_idx]
-        if f.get("name") == "dataMatrix" and tab_key in ("combined", "cz"):
-            if self.parent_admin and hasattr(self.parent_admin, "toast"):
-                self.parent_admin.toast.show_message("Поле DataMatrix обязательно для этого режима", "warn")
             return False
         if self.parent_admin and hasattr(self.parent_admin, "_tpl_remove_field"):
             self.parent_admin._tpl_remove_field(tab_key, row_idx)
@@ -574,11 +569,9 @@ class LabelPreviewWidget(QWidget):
     # ------------------------------------------------------------
 
     def _get_active_tab_context(self) -> Tuple[str, float, float, int, List[Dict[str, Any]]]:
-        if self.parent_admin is not None and hasattr(self.parent_admin, "tpl_tabs") and hasattr(self.parent_admin, "_tpl_tab_widgets"):
+        if self.parent_admin is not None and hasattr(self.parent_admin, "_tpl_tab_widgets"):
             try:
-                tab_idx = self.parent_admin.tpl_tabs.currentIndex()
-                tab_keys = ["combined", "cz", "label"]
-                tab_key = tab_keys[tab_idx] if 0 <= tab_idx < len(tab_keys) else "combined"
+                tab_key = "combined"
                 widgets = self.parent_admin._tpl_tab_widgets.get(tab_key)
                 if widgets:
                     w_mm = float(widgets["w"].value())
