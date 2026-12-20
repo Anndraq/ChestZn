@@ -86,9 +86,51 @@ def exercise(profile):
         assert len(pallet_jobs()) == 2
         verify_progress(aggregation, db, print_jobs)
         verify_dialog(aggregation)
+        verify_pallet_highwater(aggregation, db, print_jobs)
     finally:
         db.close_all_connections()
 
+
+
+def verify_pallet_highwater(aggregation, db, print_jobs):
+    from unittest.mock import patch
+
+    local_point = "T-ROLLBACK"
+    pallet_printer = {"printer_name": "Rollback label printer"}
+    name, package = "Rollback test order", "rollback-test"
+    key = aggregation.batch_key(local_point, name, package, "")
+    aggregation.configure(key, name, 1, pallet_printer)
+    prefix = aggregation.batch_state(key)["prefix"]
+    with db.get_conn() as conn:
+        meta_key = "pallet_highwater:" + prefix
+        # Simulate the metadata merged from a more recent database at staged restore.
+        conn.execute("INSERT INTO meta(key,value) VALUES (?,?)", (meta_key, "18"))
+
+    def print_product(n):
+        product = f"rollback-product-{n}"
+        config = {"printer_name": "Rollback product printer"}
+        event = {"id": product, "scanner": "COM17", "operator": "Test",
+                 "batch_name": name, "package_id": package, "pallet_batch_key": key, "config": config}
+        result = {"point": local_point, "code": product, "gtin": "", "sn": "", "barcode": product}
+        with db.get_conn() as conn:
+            print_jobs.enqueue(conn, event, result)
+        assert print_jobs.take_next(print_jobs.printer_target(config))["id"] == product
+        assert print_jobs.finish(product, True)
+
+    print_product(1)
+    print_product(2)
+    rows = aggregation.history(name)
+    assert [r["number"] for r in rows] == [20, 19], rows
+    assert [r["code"] for r in rows] == [f"90{prefix}000020", f"90{prefix}000019"], rows
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT value FROM meta WHERE key=?", (meta_key,)).fetchone()[0] == "20"
+        # The newer order itself may be gone after rollback, but its barcode prefix is reserved.
+        conn.execute("INSERT INTO meta(key,value) VALUES ('pallet_highwater:000000000011','2')")
+
+    another_key = aggregation.batch_key(local_point, "After rollback", "another-rollback-test", "")
+    with patch.object(aggregation, "randbelow", side_effect=[11, 12]):
+        aggregation.configure(another_key, "After rollback", 1, pallet_printer)
+    assert aggregation.batch_state(another_key)["prefix"] == "000000000012"
 
 
 def verify_progress(aggregation, db, print_jobs):

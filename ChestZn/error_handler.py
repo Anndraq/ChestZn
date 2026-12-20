@@ -61,7 +61,7 @@ def _handle_exception(exc_type, exc_value, exc_tb):
     # --- 3. Пишем в audit ---
     if _store:
         try:
-            short_msg = f"{exc_type.__name__}: {exc_value}"
+            short_msg = exc_type.__name__
             _store.log(
                 "Ошибка",
                 point="—",
@@ -92,8 +92,8 @@ def _show_error_dialog(exc_type, exc_value, tb_text):
             "Произошла внутренняя ошибка.\n"
             "Она записана в журнал. Обратитесь к администратору."
         )
-        msg.setInformativeText(f"{exc_type.__name__}: {exc_value}")
-        msg.setDetailedText(tb_text)
+        msg.setTextFormat(Qt.PlainText)
+        msg.setInformativeText(f"Тип ошибки: {exc_type.__name__}. Подробности: «Админ → Логи».")
         msg.setStandardButtons(QMessageBox.Ok)
         msg.exec()
     except Exception:

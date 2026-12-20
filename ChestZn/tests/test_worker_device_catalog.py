@@ -125,6 +125,14 @@ def exercise(profile):
         assert not store.get_point("СКЛАД 1")  # view-only, not an invented local assignment
         assert shared.child(0).data(0, Qt.UserRole) == ("computer", "wired-pc")
         assert "wired-pc-printer" in shared.child(0).child(1).text(4)
+        report = profile / "recent-point-report.json"
+        report.write_text("{}", encoding="utf-8")
+        with patch.object(sync, "inbox_path", return_value=report):
+            wnd._refresh_devices()
+            current, shared = rows()
+            remote = shared.child(0)
+            assert "офлайн" in remote.text(2), remote.text(2)
+            assert "обмен по точке" in remote.text(4), remote.text(4)
         wnd._devices_edit_item(current)
         assert "Мастер-ПК" in wnd.toast.show_message.call_args.args[0]
         assert not hasattr(wnd, "sync_target_point_combo")  # Sync UI has never been opened
@@ -179,6 +187,25 @@ def exercise(profile):
         wnd.refresh("devices")
         assert names() == ["🏢  ОБУВЬ — Обувь", "🏢  same — Старое название"] and request.call_count == count
         assert set(store.writes) == {"master_point_catalog"}
+
+        store.cfg["pc_role"] = "worker"
+        store.cfg["worker_point_id"] = "same"
+        sync_page = wnd._page_sync()
+        sync_page.setParent(wnd)
+        wnd.sync_master_ip_edit.setText("master-b.invalid")
+        with patch.object(sync, "test_master_connection",
+                          return_value={"ok": False, "info": "Точка не зарегистрирована"}) as probe:
+            wnd._sync_test_master_connection()
+            wait(lambda: wnd.btn_test_master.isEnabled())
+            probe.assert_called_once_with("master-b.invalid", sync.DEFAULT_SYNC_PORT, timeout=2.5, store=store)
+            assert "Точка не зарегистрирована" in wnd.lbl_http_status.text()
+            probe.return_value = {"ok": True, "latency_ms": 13.1}
+            wnd._sync_test_master_connection()
+            wait(lambda: wnd.btn_test_master.isEnabled())
+            assert "Доступ этого ПК к точке подтверждён" in wnd.lbl_http_status.text()
+            store.local_point = sync.LocalPoint(point_id="OTHER")
+            wnd._sync_update_probe_label()
+            assert "ещё не проверялся" in wnd.lbl_http_status.text()
         wnd.close()
 
 

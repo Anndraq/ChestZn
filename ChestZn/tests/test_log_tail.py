@@ -51,6 +51,17 @@ class LogTailTests(TestCase):
         self.assertEqual(self.preview(data, search="archived-needle")[0], [])
         self.assertEqual(self.preview(data, limit=1)[0][0][3], "no-final-newline")
 
+    def test_traceback_is_preserved_and_searchable(self):
+        data = (b"2026-12-18 12:00:00 ERROR [app] operation failed\n"
+                b"Traceback (most recent call last):\n"
+                b"  File \"test.py\", line 12, in check\n"
+                b"ValueError: malformed trace sample\n"
+                b"2026-12-18 12:00:02 INFO [app] ok\n")
+        entries, _, _ = self.preview(data, search="trace sample")
+        self.assertEqual(len(entries), 1)
+        self.assertIn("test.py", entries[0][3])
+        self.assertTrue(entries[0][3].endswith("malformed trace sample"))
+
     def test_line_start_at_exact_cut_is_not_discarded(self):
         entry = b"2026-12-18 12:00:00 INFO [app] boundary\n"
         data = b"earlier\n" + entry + b"#" * (LOG_PREVIEW_BYTES - len(entry))

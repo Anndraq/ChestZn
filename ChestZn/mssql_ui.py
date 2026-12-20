@@ -81,6 +81,7 @@ class SQLServerConfigDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Настройка интеграции с Microsoft SQL Server")
         self.setMinimumWidth(560)
+        self.config_store = None
         self.config = current_config or load_mssql_config()
 
         self._init_ui()
@@ -150,9 +151,9 @@ class SQLServerConfigDialog(QDialog):
         form_layout.addRow("Пароль SQL:", self.txt_password)
 
         self.cmb_encrypt = QComboBox()
-        self.cmb_encrypt.addItem("Без требования шифрования", "no")
-        self.cmb_encrypt.addItem("Шифрование без проверки сертификата", "optional")
-        self.cmb_encrypt.addItem("Шифрование с проверкой сертификата", "strict")
+        self.cmb_encrypt.addItem("Шифрование с проверкой сертификата (рекомендуется)", "strict")
+        self.cmb_encrypt.addItem("Совместимость: шифрование без проверки сертификата", "optional")
+        self.cmb_encrypt.addItem("Совместимость: без требования шифрования", "no")
         form_layout.addRow("Режим шифрования TLS:", self.cmb_encrypt)
 
         self.spn_timeout = QSpinBox()
@@ -185,9 +186,14 @@ class SQLServerConfigDialog(QDialog):
         cfg["driver"] = self.cmb_driver.currentText()
         cfg["auth_type"] = self.cmb_auth.currentData()
         cfg["user"] = self.txt_user.text().strip()
-        if self.txt_password.text():
+        if cfg["auth_type"] == "windows":
+            cfg["password_encrypted"] = ""
+        elif self.txt_password.text():
             cfg["password_encrypted"] = MSSQLManager._encrypt_password(self.txt_password.text())
+        elif str(cfg.get("password_encrypted") or "") and not cfg["password_encrypted"].startswith("dpapi:"):
+            raise ValueError("Введите пароль SQL Server заново: ранее сохранённый пароль не защищён Windows.")
         cfg["encryption"] = self.cmb_encrypt.currentData()
+        cfg["allow_legacy_encryption"] = cfg["encryption"] in ("no", "optional")
         cfg["timeout"] = self.spn_timeout.value()
 
         return cfg
@@ -214,7 +220,7 @@ class SQLServerConfigDialog(QDialog):
         self.txt_user.setText(cfg.get("user", ""))
         self.spn_timeout.setValue(int(cfg.get("timeout", 10)))
 
-        enc_val = cfg.get("encryption", "no")
+        enc_val = cfg.get("encryption", "strict")
         idx_enc = self.cmb_encrypt.findData(enc_val)
         if idx_enc >= 0:
             self.cmb_encrypt.setCurrentIndex(idx_enc)
@@ -236,7 +242,11 @@ class SQLServerConfigDialog(QDialog):
     def _on_test_connection(self):
         if not self.btn_test_conn.isEnabled():
             return
-        cfg = self._collect_config_from_ui()
+        try:
+            cfg = self._collect_config_from_ui()
+        except (RuntimeError, ValueError) as exc:
+            _status_label(self.lbl_test_result, "error", str(exc))
+            return
         if not cfg.get("server"):
             _status_label(self.lbl_test_result, "warning", "Введите адрес сервера.")
             return
@@ -256,7 +266,12 @@ class SQLServerConfigDialog(QDialog):
     def _on_save_clicked(self):
         if not self.btn_save.isEnabled():
             return
-        cfg = self._collect_config_from_ui()
+        try:
+            cfg = self._collect_config_from_ui()
+            save_mssql_config(self.config_store, cfg)
+        except (RuntimeError, ValueError, OSError) as exc:
+            _status_label(self.lbl_test_result, "error", str(exc))
+            return
         self.settings_saved.emit(cfg)
         self.accept()
 
@@ -339,7 +354,7 @@ class SQLServerAdminPage(QWidget):
             "no": "Шифрование не требуется",
             "optional": "Шифрование без проверки сертификата",
             "strict": "Шифрование с проверкой сертификата",
-        }.get(cfg.get("encryption", "no"), "Неизвестный режим"))
+        }.get(cfg.get("encryption", "strict"), "Неизвестный режим"))
         self._connection_check = token = object()
         self.lbl_last_check.setText("Результата проверки пока нет")
         if not server:
@@ -371,9 +386,9 @@ class SQLServerAdminPage(QWidget):
 
     def _open_settings_dialog(self):
         dialog = SQLServerConfigDialog(load_mssql_config(self.store), self)
+        dialog.config_store = self.store
         dialog.settings_saved.connect(self._on_settings_saved)
         dialog.exec()
 
     def _on_settings_saved(self, config):
-        save_mssql_config(self.store, config)
         self._refresh_labels_from_cfg()

@@ -61,14 +61,10 @@ BARCODE_SCANNER_HID_VENDORS = {
     "23d0": "Urovo / iData",
 }
 
-SCANNER_COM_VENDORS = {
-    **BARCODE_SCANNER_HID_VENDORS,
-    "1a86": "WCH (CH340/CH341 USB-COM сканер)",
-    "10c4": "Silicon Labs (CP210x USB-COM сканер)",
-    "0483": "STM (Virtual COM сканер)",
-    "0403": "FTDI (USB-COM сканер)",
-    "067b": "Prolific (USB-COM сканер)",
-}
+# USB-Serial мосты CH340/CP210x/FTDI и универсальные контроллеры сами
+# по себе не доказывают, что подключён сканер.
+SCANNER_COM_VENDORS = {key: name for key, name in BARCODE_SCANNER_HID_VENDORS.items()
+                       if key not in {"0525", "28e9"}}
 
 SCANNER_KNOWN_VENDORS = SCANNER_COM_VENDORS
 
@@ -291,7 +287,6 @@ def _scan_printers_sync(force: bool = False) -> Tuple[List[Dict[str, Any]], List
                         if (
                             _is_printer_name_matching_pnp(name, present_pnp_printers)
                             or _is_printer_name_matching_pnp(driver, present_pnp_printers)
-                            or (not is_offline_flag and not is_error_flag and not work_offline_attr and not ps_offline)
                         ):
                             physically_connected = True
                 elif port_up.startswith("COM"):
@@ -357,6 +352,30 @@ def _registered_hid_names():
         return {}
 
 
+def _configured_com_scanners() -> dict:
+    path = Path(os.environ.get("APPDATA", Path.home())) / "ChestZn" / "devices_config.json"
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(cfg, dict):
+        return {}
+    result = {}
+    for pair in cfg.get("pairs") or ():
+        if not isinstance(pair, dict) or not pair.get("enabled", True):
+            continue
+        key = str(pair.get("scanner_port") or "").strip().upper().rstrip(":")
+        if re.fullmatch(r"COM[1-9][0-9]*", key):
+            result[key] = str(pair.get("name") or "").strip()
+    bindings = cfg.get("bindings")
+    if isinstance(bindings, dict):
+        for key in bindings:
+            key = str(key).strip().upper().rstrip(":")
+            if re.fullmatch(r"COM[1-9][0-9]*", key):
+                result.setdefault(key, "")
+    return result
+
+
 def _scan_scanners_sync(force: bool = False) -> List[Dict[str, Any]]:
     """Синхронно формирует список реально подключенных сканеров штрихкодов."""
     if platform.system() != "Windows":
@@ -369,6 +388,7 @@ def _scan_scanners_sync(force: bool = False) -> List[Dict[str, Any]]:
     try:
         import serial.tools.list_ports
         ports = serial.tools.list_ports.comports()
+        configured = _configured_com_scanners()
 
         for port in ports:
             dev = str(port.device or "").strip().upper()
@@ -390,11 +410,17 @@ def _scan_scanners_sync(force: bool = False) -> List[Dict[str, Any]]:
             if is_bluetooth and ("_localmfg" in hwid_l or "localmfg" in hwid_l):
                 continue
 
-            detected_vendor = None
-            for vid, vname in SCANNER_COM_VENDORS.items():
-                if f"vid_{vid}" in hwid_l:
-                    detected_vendor = vname
-                    break
+            raw_vid = getattr(port, "vid", None)
+            vid = f"{raw_vid:04x}" if isinstance(raw_vid, int) else ""
+            detected_vendor = SCANNER_COM_VENDORS.get(vid)
+            if not detected_vendor:
+                detected_vendor = next((v for key, v in SCANNER_COM_VENDORS.items()
+                                        if f"vid_{key}" in hwid_l), "")
+            product_text = (" ".join(str(getattr(port, attr, "") or "") for attr in
+                                     ("description", "product", "manufacturer"))).casefold()
+            named_scanner = any(key in product_text for key in SCANNER_NAME_KEYWORDS)
+            if dev not in configured and not detected_vendor and not named_scanner:
+                continue
 
             is_connected = False
             status_text = "Отключен"
@@ -405,23 +431,21 @@ def _scan_scanners_sync(force: bool = False) -> List[Dict[str, Any]]:
             elif is_bluetooth:
                 try:
                     import serial
-                    s = serial.Serial(dev, timeout=0.08, write_timeout=0.08)
-                    has_carrier = getattr(s, "dsr", False) or getattr(s, "cd", False)
-                    s.close()
-                    if has_carrier:
-                        is_connected = True
-                        status_text = "Подключен по Bluetooth"
-                except Exception as e:
-                    err_str = str(e).lower()
-                    if "access is denied" in err_str or "permission" in err_str or "отказано в доступе" in err_str:
-                        is_connected = True
-                        status_text = "Активен (задействован)"
+                    with serial.Serial(dev, timeout=0.08, write_timeout=0.08) as s:
+                        if getattr(s, "dsr", False) or getattr(s, "cd", False):
+                            is_connected = True
+                            status_text = "Подключен по Bluetooth"
+                except (OSError, serial.SerialException):
+                    # Занятый или только спаренный порт не подтверждает радиоканал.
+                    pass
 
             if not is_connected:
                 continue
 
-            if detected_vendor:
-                display_name = f"USB-сканер {detected_vendor} ({dev})"
+            if configured.get(dev):
+                display_name = configured[dev]
+            elif detected_vendor:
+                display_name = f"Сканер {detected_vendor} ({dev})"
             elif is_physical_usb:
                 display_name = f"USB-сканер ({dev})"
             else:
@@ -432,7 +456,8 @@ def _scan_scanners_sync(force: bool = False) -> List[Dict[str, Any]]:
                 "device": dev,
                 "scanner_uid": (
                     f"usb:{port.vid}:{port.pid}:{port.serial_number}"
-                    if port.serial_number and port.vid is not None and port.pid is not None else dev
+                    if getattr(port, "serial_number", None) and port.vid is not None
+                    and getattr(port, "pid", None) is not None else dev
                 ),
                 "description": desc,
                 "connect_type": "USB-COM" if is_physical_usb else "BT-SPP",
@@ -460,7 +485,7 @@ def _scan_scanners_sync(force: bool = False) -> List[Dict[str, Any]]:
             instance = "\\".join(path.lower().removeprefix("\\\\?\\").split("#")[:3])
             name = pnp_names.get(instance, "")
             vendor_name = next((label for vid, label in BARCODE_SCANNER_HID_VENDORS.items()
-                                if f"vid_{vid}" in instance), "")
+                                if vid not in {"0525", "28e9"} and f"vid_{vid}" in instance), "")
             uid = device_key(path)
             if uid not in enrolled and not vendor_name and not any(key in name.lower() for key in SCANNER_NAME_KEYWORDS):
                 continue

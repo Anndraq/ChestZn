@@ -4,7 +4,6 @@
 Полностью адаптировано под мягкую светлую и тёмную темы Dotmark.
 """
 import os
-import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -36,11 +35,15 @@ class StartupProblemsWindow(QDialog):
     """
 
     problems_changed = Signal(list)
+    check_finished = Signal(object, bool)
 
     def __init__(self, store, parent=None, initial_problems=None):
         super().__init__(parent)
         self.store = store
         self.problems = list(initial_problems) if initial_problems is not None else []
+        self._check_pending = False
+        self._manual_check_queued = False
+        self.check_finished.connect(self._apply_check_result, Qt.QueuedConnection)
 
         self.setWindowTitle("Dotmark · Проверка при запуске")
         base_dir = Path(__file__).resolve().parent
@@ -106,7 +109,7 @@ class StartupProblemsWindow(QDialog):
 
         self.btn_docs = QPushButton("📖 Все руководства")
         self.btn_docs.setObjectName("auxButton")
-        self.btn_docs.clicked.connect(lambda: docs_helper.open_doc("README.md"))
+        self.btn_docs.clicked.connect(lambda: self._open_guide("README.md"))
 
         aux_row.addWidget(self.btn_refresh, stretch=1)
         aux_row.addWidget(self.btn_save, stretch=1)
@@ -114,7 +117,7 @@ class StartupProblemsWindow(QDialog):
         aux_row.addWidget(self.btn_docs, stretch=1)
         root.addLayout(aux_row)
 
-        self.btn_restart = QPushButton("🔁 Перезапустить приложение")
+        self.btn_restart = QPushButton("🔁 Закрыть для перезапуска")
         self.btn_restart.setObjectName("restartButton")
         self.btn_restart.setMinimumHeight(36)
         self.btn_restart.clicked.connect(self.restart_app)
@@ -260,75 +263,55 @@ class StartupProblemsWindow(QDialog):
 
     # ------------------------------------------------------------------
     def _trigger_async_hardware_check(self):
-        """Фоновое обновление статуса оборудования без зависания окна при старте."""
-        import threading
-        from PySide6.QtCore import QTimer
-
-        self._startup_bg_done = False
-
-        def _bg():
-            try:
-                from device_discovery import _refresh_all_caches_sync
-                _refresh_all_caches_sync()
-            except Exception:
-                pass
-            finally:
-                self._startup_bg_done = True
-
-        def _poll():
-            if not self.isVisible():
-                return
-            if self._startup_bg_done:
-                self._apply_cached_check()
-            else:
-                QTimer.singleShot(150, _poll)
-
-        threading.Thread(target=_bg, daemon=True).start()
-        QTimer.singleShot(150, _poll)
-
-    def _apply_cached_check(self):
-        if not self.isVisible():
-            return
-        try:
-            new_probs = check_all(force_refresh=False)
-            if new_probs != self.problems:
-                self.problems = new_probs
-                self._render()
-                self.problems_changed.emit(self.problems)
-        except Exception:
-            pass
+        self._start_check(manual=False)
 
     def refresh_problems(self):
-        """Перепроверить состояние и обновить окно в фоновом потоке без зависания UI."""
-        import threading
-        from PySide6.QtCore import QTimer
+        self._start_check(manual=True)
 
-        self.btn_refresh.setEnabled(False)
-        self.btn_refresh.setText("⏳ Проверка...")
-        self._manual_refresh_done = False
+    def _start_check(self, *, manual):
+        from threading import Thread
+        if self._check_pending:
+            if manual:
+                self._manual_check_queued = True
+                self.btn_refresh.setEnabled(False)
+            return
+        self._check_pending = True
+        if manual:
+            self.btn_refresh.setEnabled(False)
+            self.btn_refresh.setText("⏳ Проверка…")
+        sink = self.check_finished
 
-        def _bg():
+        def run_check():
             try:
-                from device_discovery import _refresh_all_caches_sync
-                _refresh_all_caches_sync()
+                if not manual:
+                    from device_discovery import _refresh_all_caches_sync
+                    _refresh_all_caches_sync()
+                results = check_all(force_refresh=manual)
             except Exception:
+                from logger import get_logger
+                get_logger("startup").exception("Не удалось обновить диагностику")
+                results = None
+            try:
+                sink.emit(results, manual)
+            except RuntimeError:
                 pass
-            finally:
-                self._manual_refresh_done = True
 
-        def _poll_done():
-            if not self._manual_refresh_done:
-                QTimer.singleShot(120, _poll_done)
-                return
-            self.problems = check_all(force_refresh=False)
+        Thread(target=run_check, name="dotmark-startup-checks", daemon=True).start()
+
+    def _apply_check_result(self, results, manual):
+        self._check_pending = False
+        if results is not None and self.isVisible() and results != self.problems:
+            self.problems = results
             self._render()
             self.problems_changed.emit(self.problems)
-            self.btn_refresh.setEnabled(True)
-            self.btn_refresh.setText("🔄 Обновить список")
-            print("[startup] проверка обновлена")
-
-        threading.Thread(target=_bg, daemon=True).start()
-        QTimer.singleShot(120, _poll_done)
+        if self._manual_check_queued and self.isVisible():
+            self._manual_check_queued = False
+            self.refresh_problems()
+            return
+        self.btn_refresh.setEnabled(True)
+        self.btn_refresh.setText("🔄 Обновить список")
+        if results is None and manual and self.isVisible():
+            QMessageBox.warning(self, "Проверка не завершена", "Не удалось обновить диагностику. Проверьте журнал.")
 
     # ------------------------------------------------------------------
     def _render(self):
@@ -438,7 +421,7 @@ class StartupProblemsWindow(QDialog):
             btn_doc = QPushButton("📖 " + self._doc_label(name))
             btn_doc.setObjectName("actionButton")
             btn_doc.clicked.connect(
-                lambda _, d=p["doc"]: docs_helper.open_doc(d)
+                lambda _, d=p["doc"]: self._open_guide(d)
             )
             buttons.append(btn_doc)
 
@@ -446,7 +429,7 @@ class StartupProblemsWindow(QDialog):
             btn_url = QPushButton("🌐 Скачать Ghostscript")
             btn_url.setObjectName("actionButton")
             btn_url.clicked.connect(
-                lambda _, u=p["url"]: docs_helper.open_url(u)
+                lambda _, u=p["url"]: self._open_help_url(u)
             )
             buttons.append(btn_url)
 
@@ -480,8 +463,8 @@ class StartupProblemsWindow(QDialog):
             parent=self,
             reason="Открытие папки с данными"
         )
-        if ok:
-            docs_helper.open_app_folder()
+        if ok and not docs_helper.open_app_folder():
+            QMessageBox.warning(self, "Не удалось открыть папку", "Проверьте доступ к папке профиля Dotmark.")
 
     # ------------------------------------------------------------------
     def save_report(self):
@@ -544,24 +527,25 @@ class StartupProblemsWindow(QDialog):
             QMessageBox.warning(self, "Ошибка", f"Не удалось скопировать:\n{e}")
 
     # ------------------------------------------------------------------
+    def _open_guide(self, name):
+        if not docs_helper.open_doc(name):
+            QMessageBox.warning(self, "Не удалось открыть руководство", f"Не удалось открыть файл {name}.")
+
+    def _open_help_url(self, url):
+        if not docs_helper.open_url(url):
+            QMessageBox.warning(self, "Не удалось открыть ссылку", "Проверьте настройки браузера Windows.")
+
     def restart_app(self):
-        """Перезапустить приложение."""
+        """Do not start a second process using this profile."""
         reply = QMessageBox.question(
-            self,
-            "Перезапуск",
-            "Перезапустить приложение?\n\n"
-            "Все несохранённые данные будут потеряны.",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
+            self, "Перезапуск", "Закрыть Dotmark? Запустите его снова после закрытия.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
             return
-
-        try:
-            from PySide6.QtCore import QProcess
-            QProcess.startDetached(sys.executable, sys.argv)
-            self.accept()
-            QApplication.quit()
-            sys.exit(0)
-        except Exception as e:
-            QMessageBox.warning(self, "Ошибка", f"Не удалось перезапустить:\n{e}")
+        if self.parentWidget() is not None:
+            window = self.parentWidget().window()
+            self.reject()
+            window.close()
+        else:
+            self.reject()

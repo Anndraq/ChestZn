@@ -9,6 +9,8 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QShortcut, QKeySequence
 
+from auth import MIN_ADMIN_PASSWORD_LENGTH, NEW_ADMIN_PASSWORD_HINT, validate_new_admin_password
+
 
 class ChangePasswordWindow(QDialog):
     """
@@ -63,7 +65,7 @@ class ChangePasswordWindow(QDialog):
         self.new_input = QLineEdit()
         self.new_input.setObjectName("pwdInput")
         self.new_input.setEchoMode(QLineEdit.Password)
-        self.new_input.setPlaceholderText("Минимум 3 символа")
+        self.new_input.setPlaceholderText(f"Минимум {MIN_ADMIN_PASSWORD_LENGTH} символов")
         self.new_input.setMinimumHeight(38)
         root.addWidget(self.new_input)
 
@@ -147,9 +149,8 @@ class ChangePasswordWindow(QDialog):
                            operator=self.login, result="отказ")
             return
 
-        # 3. Новый пароль — минимум 3 символа
-        if len(new_pwd) < 3:
-            self.error_label.setText("Новый пароль — минимум 3 символа")
+        if not validate_new_admin_password(new_pwd):
+            self.error_label.setText(NEW_ADMIN_PASSWORD_HINT)
             self.new_input.setFocus()
             return
 

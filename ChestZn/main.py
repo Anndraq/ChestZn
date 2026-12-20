@@ -28,178 +28,9 @@ from login_window import LoginWindow
 from security_question_window import SecurityQuestionWindow
 
 
-APP_VERSION = "1.0"
+APP_VERSION = "1.0.1"
 ADMIN_LOGIN = "admin"
 
-
-
-def _ensure_store_compat(store) -> None:
-    """Гарантирует наличие check_security_answer в Store для recovery_window.py."""
-    if store is None:
-        return
-    if not hasattr(store, "check_security_answer"):
-        def _check_security_answer(login: str, answer: str) -> bool:
-            if hasattr(store, "verify_security_answer"):
-                try:
-                    return bool(store.verify_security_answer(login, answer))
-                except Exception:
-                    pass
-            ans_clean = str(answer or "").strip()
-            if not ans_clean:
-                return False
-            try:
-                import hashlib
-                import db
-                ans_low = ans_clean.lower()
-                h_raw = hashlib.sha256(ans_clean.encode("utf-8")).hexdigest()
-                h_low = hashlib.sha256(ans_low.encode("utf-8")).hexdigest()
-                with db.get_conn() as conn:
-                    cols_raw = conn.execute("PRAGMA table_info(users)").fetchall()
-                    cols = [c[1] if isinstance(c, (list, tuple)) else c["name"] for c in cols_raw]
-                    ans_cols = [c for c in ("security_answer_hash", "security_answer", "answer_hash", "answer") if c in cols]
-                    if not ans_cols:
-                        return False
-                    row = conn.execute(
-                        f"SELECT {', '.join(ans_cols)} FROM users WHERE login = ? LIMIT 1",
-                        (login,),
-                    ).fetchone()
-                    if row is None:
-                        return False
-                    for idx, col in enumerate(ans_cols):
-                        val = row[idx] if isinstance(row, (list, tuple)) else row[col]
-                        if not val:
-                            continue
-                        val_s = str(val).strip()
-                        if val_s in (ans_clean, ans_low, h_raw, h_low) or val_s.lower() == ans_low:
-                            return True
-            except Exception:
-                pass
-            return False
-
-        store.check_security_answer = _check_security_answer
-
-    if not hasattr(store, "reset_password"):
-        def _reset_password(login: str, new_password: str) -> bool:
-            import inspect
-            for alt_fn in ("set_password", "update_password", "change_user_password", "set_user_password", "update_user_password"):
-                if hasattr(store, alt_fn):
-                    try:
-                        fn = getattr(store, alt_fn)
-                        sig = inspect.signature(fn)
-                        if len(sig.parameters) >= 2:
-                            fn(login, new_password)
-                            return True
-                    except Exception:
-                        pass
-            try:
-                import hashlib
-                import os as _os
-                import db
-                import store as store_mod
-
-                pw_str = str(new_password or "")
-                login_str = str(login or "").strip()
-
-                with db.get_conn() as conn:
-                    cols_raw = conn.execute("PRAGMA table_info(users)").fetchall()
-                    cols = [c[1] if isinstance(c, (list, tuple)) else c["name"] for c in cols_raw]
-                    pw_col = next((c for c in ("password_hash", "pass_hash", "password") if c in cols), None)
-                    if not pw_col:
-                        return False
-                    salt_col = next((c for c in ("salt", "password_salt", "pass_salt") if c in cols), None)
-
-                    sel_cols = [pw_col] + ([salt_col] if salt_col else [])
-                    existing = conn.execute(
-                        f"SELECT {', '.join(sel_cols)} FROM users WHERE login = ? LIMIT 1",
-                        (login_str,),
-                    ).fetchone()
-                    existing_pw = None
-                    existing_salt = None
-                    if existing is not None:
-                        existing_pw = existing[0] if isinstance(existing, (list, tuple)) else existing[pw_col]
-                        if salt_col:
-                            existing_salt = existing[1] if isinstance(existing, (list, tuple)) else existing[salt_col]
-
-                hash_fn = getattr(store_mod, "hash_password", None) or getattr(store, "_hash_password", None)
-                pw_out = None
-                salt_out = None
-                passed_salt = None
-
-                if hash_fn is not None:
-                    try:
-                        sig = inspect.signature(hash_fn)
-                        params = list(sig.parameters.values())
-                        if len(params) >= 2 and ("salt" in sig.parameters or salt_col):
-                            passed_salt = _os.urandom(16).hex()
-                            res = hash_fn(pw_str, passed_salt)
-                        else:
-                            res = hash_fn(pw_str)
-                    except TypeError:
-                        res = hash_fn(pw_str)
-
-                    if isinstance(res, (tuple, list)):
-                        if len(res) >= 2:
-                            a, b = res[0], res[1]
-                            if passed_salt is not None and str(a) == passed_salt:
-                                salt_out, pw_out = a, b
-                            elif passed_salt is not None and str(b) == passed_salt:
-                                pw_out, salt_out = a, b
-                            elif existing_pw is not None and existing_salt is not None:
-                                if len(str(a)) == len(str(existing_salt)) and len(str(b)) == len(str(existing_pw)):
-                                    salt_out, pw_out = a, b
-                                else:
-                                    pw_out, salt_out = a, b
-                            else:
-                                # Обычно hash (64+ симв.) длиннее salt (16-32 симв.)
-                                if len(str(a)) >= len(str(b)):
-                                    pw_out, salt_out = a, b
-                                else:
-                                    salt_out, pw_out = a, b
-                        elif len(res) == 1:
-                            pw_out = res[0]
-                    elif isinstance(res, dict):
-                        pw_out = res.get("password_hash") or res.get("pass_hash") or res.get("hash") or res.get("password")
-                        salt_out = res.get("salt") or res.get("password_salt") or res.get("pass_salt")
-                    else:
-                        pw_out = res
-
-                if pw_out is None:
-                    pw_out = hashlib.sha256(pw_str.encode("utf-8")).hexdigest()
-
-                def _to_sql_scalar(val):
-                    if val is None or isinstance(val, (str, bytes, int, float)):
-                        return val
-                    if isinstance(val, memoryview):
-                        return bytes(val)
-                    return str(val)
-
-                pw_out = _to_sql_scalar(pw_out)
-                if salt_col and salt_out is None and passed_salt is not None:
-                    salt_out = passed_salt
-                salt_out = _to_sql_scalar(salt_out) if salt_out is not None else None
-
-                with db.get_conn() as conn:
-                    if salt_col and salt_out is not None:
-                        conn.execute(
-                            f"UPDATE users SET {pw_col} = ?, {salt_col} = ? WHERE login = ?",
-                            (pw_out, salt_out, login_str),
-                        )
-                    else:
-                        conn.execute(
-                            f"UPDATE users SET {pw_col} = ? WHERE login = ?",
-                            (pw_out, login_str),
-                        )
-                    conn.commit()
-                if hasattr(store, "reload"):
-                    try:
-                        store.reload()
-                    except Exception:
-                        pass
-                return True
-            except Exception:
-                return False
-
-        store.reset_password = _reset_password
 
 
 def _resolve_app_icon() -> QIcon:
@@ -228,7 +59,6 @@ class MainWindow(QMainWindow):
 
         # Resolve the workstation before constructing the operator and its hardware engine.
         self.store = store if store is not None else Store()
-        _ensure_store_compat(self.store)
         self._manual_local_point = ""
         location = self.refresh_local_point()
         point = location.point_id
@@ -258,6 +88,11 @@ class MainWindow(QMainWindow):
 
         # --------- Флаг: админ авторизован? ---------
         self.admin_authenticated = False
+        self._shutdown_timer = QTimer(self)
+        self._shutdown_timer.setSingleShot(True)
+        self._shutdown_timer.setInterval(120)
+        self._shutdown_timer.timeout.connect(self.close)
+        self._closing_started = False
 
         # --------- Оверлей для размытия ---------
         self.overlay = None
@@ -399,6 +234,37 @@ class MainWindow(QMainWindow):
         print(f"[Dotmark] Точка работы: {point} · Оператор: {operator}")
 
     # -----------------------------------------------------------------
+    def closeEvent(self, event):
+        engine = getattr(getattr(self, "operator", None), "engine", None)
+        begin = getattr(engine, "begin_shutdown", None)
+        ready = getattr(engine, "shutdown_ready", None)
+        if callable(begin) and callable(ready):
+            if not self._closing_started:
+                self._closing_started = True
+                for timer in (self._device_poll_timer, self._hb_timer):
+                    timer.stop()
+                self.tabs.setEnabled(False)
+                hid = getattr(self.operator, "hid_scanners", None)
+                stop_hid = getattr(hid, "shutdown", None)
+                if callable(stop_hid):
+                    hid.failed = True
+                    timer = getattr(hid, "timer", None)
+                    if timer is not None:
+                        timer.stop()
+                    stop_hid()
+                self.toast.show_message("Завершение работы: ожидаем сканеры и задания печати…", "warn")
+                begin()
+            if not ready():
+                event.ignore()
+                if not self._shutdown_timer.isActive():
+                    self._shutdown_timer.start()
+                return
+            self._shutdown_timer.stop()
+            warning = getattr(engine, "shutdown_warning", lambda: "")()
+            if warning:
+                QMessageBox.warning(self, "Проверьте задания печати", warning)
+        super().closeEvent(event)
+
     def _toggle_workspace_theme(self):
         theme = "dark" if get_current_theme() == "light" else "light"
         saved = True
@@ -458,6 +324,8 @@ class MainWindow(QMainWindow):
         set_state(badge, state)
 
     def _publish_heartbeat_async(self):
+        if getattr(self, "_closing_started", False):
+            return
         import threading
         def _bg():
             try:
@@ -555,6 +423,9 @@ class MainWindow(QMainWindow):
     def _on_tab_changed(self, idx: int):
         """При клике на «Админ» — требуем пароль."""
         if idx != 1:
+            self._expire_admin_session()
+            return
+        if getattr(self, "_closing_started", False):
             return
 
         if self.admin_authenticated:
@@ -562,9 +433,7 @@ class MainWindow(QMainWindow):
             self.admin.switch("dashboard")
             return
 
-        QApplication.processEvents()
         self._set_blur(True)
-        QApplication.processEvents()
 
         login = LoginWindow(self.store, self)
         if "ChestZn" in login.windowTitle() or not login.windowTitle():
@@ -589,9 +458,7 @@ class MainWindow(QMainWindow):
         if not self.store.has_security_question(login.user["login"]):
             print("[Dotmark] Секретный вопрос не настроен — принудительная настройка")
 
-            QApplication.processEvents()
             self._set_blur(True)
-            QApplication.processEvents()
 
             question_window = SecurityQuestionWindow(
                 self.store, login.user["login"], self
@@ -635,10 +502,30 @@ class MainWindow(QMainWindow):
         self.tabs.blockSignals(False)
 
     # -----------------------------------------------------------------
+    def _expire_admin_session(self):
+        self.admin_authenticated = False
+        self.store.current_user = None
+        admin = self.admin
+        if admin is None:
+            return
+        self.admin = None
+        signals_were_blocked = self.tabs.blockSignals(True)
+        try:
+            idx = self.tabs.indexOf(admin)
+            if idx >= 0:
+                self.tabs.removeTab(idx)
+                self._admin_placeholder = QWidget()
+                self.tabs.insertTab(idx, self._admin_placeholder, "Админ")
+            admin.close()
+            admin.deleteLater()
+        finally:
+            self.tabs.blockSignals(signals_were_blocked)
+
     def _return_to_operator(self, message: str = ""):
         self.tabs.blockSignals(True)
         self.tabs.setCurrentIndex(0)
         self.tabs.blockSignals(False)
+        self._expire_admin_session()
         if message:
             print(f"[Dotmark] {message}")
 
@@ -751,7 +638,7 @@ def _run_first_run_wizard(store) -> bool:
         "чтобы программа знала, куда отправлять и откуда брать заказы."
     )
     sub.setWordWrap(True)
-    sub.setStyleSheet("color: #8b949e; font-size: 13px;")
+    sub.setObjectName("integrationHelp")
     lay.addWidget(sub)
 
     role_card = QFrame()
@@ -899,6 +786,25 @@ def main():
     theme = get_current_theme(force_reload=True)
     app.setStyleSheet(get_qss(theme))
 
+    # Не открывать БД/очередь, пока другое приложение использует тот же профиль.
+    import backup
+    if not backup.acquire_profile_lock():
+        QMessageBox.warning(None, "Dotmark уже запущен",
+                            "Не удалось получить доступ к профилю. Закройте другое окно Dotmark и попробуйте снова.")
+        return 1
+    restore = backup.apply_staged_restore()
+    if restore is not None:
+        if not restore["ok"]:
+            QMessageBox.critical(None, "Восстановление не завершено", str(restore["info"]))
+            if QMessageBox.question(None, "Отменить подготовленное восстановление?",
+                                    "Текущая база останется на месте. После отмены запустите Dotmark заново.",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+                cancelled = backup.cancel_staged_restore()
+                if not cancelled["ok"]:
+                    QMessageBox.warning(None, "Не удалось отменить восстановление", str(cancelled["info"]))
+            return 1
+        QMessageBox.information(None, "База восстановлена", str(restore["info"]))
+
     # --------- 1. Скопировать руководства в фоне (не задерживая запуск) ---------
     import threading
     threading.Thread(target=docs_helper.ensure_docs_copied, daemon=True).start()
@@ -914,10 +820,18 @@ def main():
     # --------- 3. Создаём единый Store и показываем окно проверки (передавая уже собранные problems) ---------
     try:
         store_for_dialog = Store()
-        _ensure_store_compat(store_for_dialog)
-    except Exception as e:
-        store_for_dialog = None
-        print(f"[Dotmark] Store не создан: {e}")
+    except Exception:
+        from logger import get_logger
+        get_logger("startup").exception("Не удалось открыть рабочий профиль")
+        details = [f"{entry['name']}: {entry['message']}\n{entry.get('hint', '')}"
+                   for entry in problems if entry.get("status") == "error"]
+        box = QMessageBox(QMessageBox.Critical, "Рабочий профиль недоступен",
+                          "Не удалось открыть локальную базу. Подробнее в техническом журнале.")
+        box.setTextFormat(Qt.PlainText)
+        if details:
+            box.setDetailedText("\n\n".join(details))
+        box.exec()
+        return 1
 
     dlg = StartupProblemsWindow(store_for_dialog, parent=None, initial_problems=problems)
     result = dlg.exec()
@@ -925,25 +839,28 @@ def main():
     # Если критические — не пускаем
     if has_critical(dlg.problems):
         print("[Dotmark] Критические проблемы — выход")
-        sys.exit(1)
+        return 1
 
     # Если оператор закрыл окно без «Продолжить» — выход
     if result != StartupProblemsWindow.Accepted:
         print("[Dotmark] Оператор закрыл окно проблем — выход")
-        sys.exit(0)
+        return 0
 
     # --------- 3.5. Первичная настройка роли и точки (только при первом запуске на новом ПК) ---------
     if _needs_first_run_setup(store_for_dialog):
         if not _run_first_run_wizard(store_for_dialog):
-            sys.exit(0)
+            return 0
 
     # --------- 4. Открыть главное окно ---------
+    from error_handler import install_exception_hook
+    install_exception_hook(store_for_dialog)
     win = MainWindow(initial_problems=dlg.problems, store=store_for_dialog)
     win.show()
+    threading.Thread(target=backup.auto_backup_if_needed, name="dotmark-backup", daemon=True).start()
 
     print(f"[Dotmark] Окно показано, visible:", win.isVisible())
-    sys.exit(app.exec())
+    return app.exec()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

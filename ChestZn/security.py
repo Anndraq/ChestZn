@@ -1,16 +1,10 @@
 """
 Безопасность окружения ChestZn.
 
-Настраивает права NTFS на папку %APPDATA%\\ChestZn:
-- доступ только текущему пользователю, SYSTEM и Administrators;
-- отключает наследование от родительских папок;
-- применяется рекурсивно.
-
-Запускается один раз — при старте приложения.
+Диагностика прав NTFS на локальную папку профиля. Проверка корня не заменяет аудит дочерних файлов.
 """
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 from logger import get_logger
@@ -68,20 +62,6 @@ def _get_current_user() -> str:
     return username or ""
 
 
-def _is_ntfs() -> bool:
-    """Проверить, что папка на NTFS (иначе права не имеют смысла)."""
-    try:
-        result = subprocess.run(
-            ["fsutil", "fsinfo", "drives"],
-            capture_output=True, text=True, timeout=5,
-            encoding="cp866", errors="replace",
-        )
-        # Пробуем иначе — просто проверить, что icacls работает
-        return True
-    except Exception:
-        return False
-
-
 def harden_folder_permissions() -> dict:
     """
     Настроить права NTFS на APP_DIR.
@@ -94,12 +74,14 @@ def harden_folder_permissions() -> dict:
         return {"ok": False, "info": "Не удалось определить текущего пользователя"}
 
     steps = []
+    commands_ok = True
 
     # 1. Отключить наследование
     ok, out, err = _run_icacls([str(APP_DIR), "/inheritance:r"])
     if ok:
         steps.append("Наследование отключено")
     else:
+        commands_ok = False
         log.warning("Не удалось отключить наследование: %s", err or out)
         steps.append(f"Наследование: ошибка — {(err or out).strip()[:100]}")
 
@@ -107,10 +89,15 @@ def harden_folder_permissions() -> dict:
     #    *S-1-1-0   = Everyone
     #    *S-1-5-32-545 = Users
     #    *S-1-5-11  = Authenticated Users
+    groups_ok = True
     for sid in ["*S-1-1-0", "*S-1-5-32-545", "*S-1-5-11"]:
-        _run_icacls([str(APP_DIR), "/remove:g", sid, "/T", "/C", "/Q"])
-        _run_icacls([str(APP_DIR), "/remove:d", sid, "/T", "/C", "/Q"])
-    steps.append("Удалены общие группы доступа")
+        for modifier in ("/remove:g", "/remove:d"):
+            ok, out, err = _run_icacls([str(APP_DIR), modifier, sid, "/T", "/C", "/Q"])
+            if not ok:
+                groups_ok = False
+                log.warning("Не удалось удалить правило доступа %s: %s", sid, err or out)
+    commands_ok = commands_ok and groups_ok
+    steps.append("Общие группы обработаны" if groups_ok else "Удаление общих правил выполнено не полностью")
 
     # 3. Полный доступ текущему пользователю
     ok, out, err = _run_icacls(
@@ -119,6 +106,7 @@ def harden_folder_permissions() -> dict:
     if ok:
         steps.append(f"Полный доступ: {user}")
     else:
+        commands_ok = False
         log.error("Не удалось выдать права пользователю: %s", err or out)
         steps.append(f"Права пользователя: ошибка — {(err or out).strip()[:100]}")
 
@@ -130,6 +118,7 @@ def harden_folder_permissions() -> dict:
     if ok:
         steps.append("Полный доступ: SYSTEM")
     else:
+        commands_ok = False
         log.warning("Не удалось выдать права SYSTEM: %s", err or out)
 
     # 5. Administrators — по SID
@@ -140,10 +129,15 @@ def harden_folder_permissions() -> dict:
     if ok:
         steps.append("Полный доступ: Administrators")
     else:
+        commands_ok = False
         log.warning("Не удалось выдать права Administrators: %s", err or out)
 
-    log.info("Права NTFS настроены: %s", ", ".join(steps))
-    return {"ok": True, "info": "Права NTFS настроены", "steps": steps}
+    restricted = is_permissions_configured()
+    ok = commands_ok and restricted
+    message = ("Проверены ограниченные права корня профиля. Дочерние права отдельно не проверялись."
+               if ok else "Не удалось подтвердить настройку прав профиля. Проверьте журнал и права NTFS.")
+    log.info("%s %s", message, ", ".join(steps))
+    return {"ok": ok, "info": message, "steps": steps}
 
 
 def check_folder_permissions() -> dict:
@@ -164,49 +158,47 @@ def check_folder_permissions() -> dict:
             return {"ok": False, "lines": [result.stderr or "Ошибка icacls"]}
 
         lines = [ln.strip() for ln in result.stdout.splitlines() if ln.strip()]
-        return {"ok": True, "lines": lines}
+        return {"ok": True, "lines": lines, "restricted_root": is_permissions_configured()}
     except Exception as e:
         return {"ok": False, "lines": [str(e)]}
 
 
 def is_permissions_configured() -> bool:
-    """Проверить, настроены ли уже права (по SID)."""
-    if not APP_DIR.exists():
+    """Inspect the root DACL via native Windows SIDs, not localized output."""
+    if not APP_DIR.is_dir():
         return False
-
     try:
-        result = subprocess.run(
-            ["icacls", str(APP_DIR)],
-            capture_output=True, text=True, timeout=10,
-            encoding="cp866", errors="replace",
-        )
-        if result.returncode != 0:
+        import ntsecuritycon
+        import win32api
+        import win32security as sec
+
+        token = sec.OpenProcessToken(win32api.GetCurrentProcess(), sec.TOKEN_QUERY)
+        try:
+            account = sec.GetTokenInformation(token, sec.TokenUser)[0]
+        finally:
+            token.Close()
+        wanted = {sec.ConvertSidToStringSid(account), "S-1-5-18", "S-1-5-32-544"}
+        descriptor = sec.GetNamedSecurityInfo(str(APP_DIR), sec.SE_FILE_OBJECT, sec.DACL_SECURITY_INFORMATION)
+        acl = descriptor.GetSecurityDescriptorDacl()
+        control, _ = descriptor.GetSecurityDescriptorControl()
+        if acl is None or not control & sec.SE_DACL_PROTECTED:
             return False
-
-        text = result.stdout
-
-        # Плохой признак — есть группы Everyone / Users / Authenticated Users
-        # Проверяем по SID-строкам, которые icacls показывает в скобках.
-        # На русской Windows они могут быть как *S-1-1-0, *S-1-5-32-545 и т.д.
-        bad_sids = [
-            "*S-1-1-0",       # Everyone
-            "*S-1-5-32-545",  # Users
-            "*S-1-5-11",      # Authenticated Users
-            "S-1-1-0)",
-            "S-1-5-32-545)",
-            "S-1-5-11)",
-        ]
-        for sid in bad_sids:
-            if sid in text:
+        found = set()
+        for index in range(acl.GetAceCount()):
+            entry = acl.GetAce(index)
+            if len(entry) != 3:
                 return False
-
-        # Хороший признак — есть хотя бы наш пользователь или админы
-        good_sids = ["*S-1-5-18", "*S-1-5-32-544",
-                     "S-1-5-18)", "S-1-5-32-544)"]
-        has_good = any(g in text for g in good_sids)
-
-        return has_good
-    except Exception:
+            ((kind, flags), mask, sid) = entry
+            identity = sec.ConvertSidToStringSid(sid)
+            if kind != sec.ACCESS_ALLOWED_ACE_TYPE or identity not in wanted:
+                return False
+            if flags & (sec.INHERIT_ONLY_ACE | sec.INHERITED_ACE):
+                return False
+            if (mask & ntsecuritycon.FILE_ALL_ACCESS) == ntsecuritycon.FILE_ALL_ACCESS or mask & ntsecuritycon.GENERIC_ALL:
+                found.add(identity)
+        return found == wanted
+    except Exception as exc:
+        log.debug("Не удалось подтвердить права корня профиля: %s", exc)
         return False
 
 

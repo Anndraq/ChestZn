@@ -4,6 +4,7 @@ r"""
 Одна база, один файл — %APPDATA%\ChestZn\chestzn.db
 """
 import os
+import sys
 from tempfile import TemporaryDirectory
 import sqlite3
 import threading
@@ -408,14 +409,20 @@ def _is_valid_plain_sqlite() -> bool:
 # ==========================================================
 # Открытие БД через SQLCipher
 # ==========================================================
-def connect_database(path):
+def connect_database(path, *, read_only=False):
     """Отдельное соединение для локальной БД или её копии. Закрывает вызывающий код."""
+    db_path = Path(path)
+    if read_only and not db_path.is_file():
+        raise FileNotFoundError(db_path)
     key = get_or_create_key()
     try:
         from sqlcipher3 import dbapi2 as driver
-    except ImportError:
+    except ImportError as exc:
+        if getattr(sys, "frozen", False):
+            raise RuntimeError("SQLCipher недоступен. Переустановите Dotmark; база не изменена.") from exc
         driver = sqlite3
-    conn = driver.connect(str(path), timeout=10, check_same_thread=False)
+    filename = db_path.resolve().as_uri() + "?mode=ro" if read_only else str(db_path)
+    conn = driver.connect(filename, timeout=10, check_same_thread=False, uri=read_only)
     conn.row_factory = driver.Row
     try:
         if driver is not sqlite3:
@@ -928,14 +935,14 @@ def _migrate_schema(conn):
     try:
         before = conn.execute(
             "SELECT COUNT(*) AS c FROM pool_codes "
-            "WHERE assigned_point IS NULL OR assigned_point = ''"
+            "WHERE (assigned_point IS NULL OR assigned_point = '') AND TRIM(COALESCE(point, '')) <> ''"
         ).fetchone()["c"]
 
         if before > 0:
             conn.execute(
                 "UPDATE pool_codes "
-                "SET assigned_point = COALESCE(point, 'T-01') "
-                "WHERE assigned_point IS NULL OR assigned_point = ''"
+                "SET assigned_point = TRIM(point) "
+                "WHERE (assigned_point IS NULL OR assigned_point = '') AND TRIM(COALESCE(point, '')) <> ''"
             )
             log.info("Заполнено assigned_point для %s старых кодов", before)
     except Exception as e:

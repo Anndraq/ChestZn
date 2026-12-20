@@ -34,7 +34,9 @@ def record_code_event(conn, job_id, event, status, detail=""):
     """История сохраняется в той же транзакции, что и состояние задания."""
     conn.execute(
         "INSERT INTO code_history(code,job_id,event,status,point,scanner,printer,operator,detail,is_copy,barcode) "
-        "SELECT cz_code,id,?,?,point_id,scanner_id,COALESCE(json_extract(print_config,'$.printer_name'),printer_id),operator,?,is_copy,barcode "
+        "SELECT cz_code,id,?,?,point_id,scanner_id,COALESCE("
+        "CASE WHEN json_valid(print_config) THEN json_extract(print_config,'$.printer_name') END,"
+        "printer_id),operator,?,is_copy,barcode "
         "FROM scan_events WHERE id=? AND cz_code IS NOT NULL AND cz_code<>'' AND id NOT LIKE 'pallet:%'",
         (event, status, detail, job_id),
     )
@@ -185,7 +187,7 @@ def take_next(printer_id):
         return dict(row)
 
 
-def finish(job_id, success, error="", *, confirmed=False):
+def finish(job_id, success, error="", *, confirmed=False, known_unsent=False):
     """Однократно завершить задание, обновив код и итог смены в одной транзакции."""
     previous = "uncertain" if confirmed else "printing"
     with db.get_conn() as conn:
@@ -199,8 +201,11 @@ def finish(job_id, success, error="", *, confirmed=False):
         status = "printed" if success else "failed"
         conn.execute(
             "UPDATE scan_events SET status = ?, error = ?, print_pid = NULL, attempt_errors=attempt_errors+?, "
-            "printed_at = CASE WHEN ? THEN datetime('now','localtime') ELSE NULL END WHERE id = ?",
-            (status, None if success else error, int(not success), int(success), job_id),
+            "printed_at = CASE WHEN ? THEN datetime('now','localtime') ELSE NULL END, "
+            "print_config = CASE WHEN ? AND json_valid(print_config) THEN "
+            "json_set(print_config,'$._known_unsent',1) ELSE print_config END "
+            "WHERE id = ?",
+            (status, None if success else error, int(not success), int(success), int(known_unsent and not success), job_id),
         )
         record_code_event(conn, job_id, "confirmed" if confirmed else status, status, error)
         if success and not row["is_copy"]:
@@ -233,13 +238,54 @@ def retry(job_id, *, confirmed_not_printed=False):
     previous = "uncertain" if confirmed_not_printed else "failed"
     with db.get_conn() as conn:
         updated = conn.execute(
-            "UPDATE scan_events SET status = 'queued', error = NULL, retry_count=retry_count+1 "
-            "WHERE id = ? AND status = ? AND print_config IS NOT NULL",
+            "UPDATE scan_events SET status = 'queued', error = NULL, retry_count=retry_count+1, "
+            "print_config=json_remove(print_config,'$._known_unsent') "
+            "WHERE id = ? AND status = ? AND json_valid(print_config)",
             (job_id, previous),
         ).rowcount == 1
         if updated:
             record_code_event(conn, job_id, "retry", "queued")
         return updated
+
+
+def is_known_unsent(job):
+    if job["status"] != "failed":
+        return False
+    try:
+        config = json.loads(job["print_config"])
+    except (TypeError, ValueError):
+        return False
+    return isinstance(config, dict) and config.get("_known_unsent") == 1
+
+
+def reroute_unsent(job_id, previous_printer, attempt, route):
+    """Keep the same code and audit record; move only a proven unsent attempt."""
+    target = printer_target(route)
+    if not target or target == previous_printer:
+        return False
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM scan_events WHERE id=? AND status='failed' AND printer_id=? AND retry_count=?",
+            (job_id, previous_printer, attempt),
+        ).fetchone()
+        if not row or not is_known_unsent(row):
+            return False
+        config = json.loads(row["print_config"])
+        config.pop("_known_unsent", None)
+        for field in ("printer_name", "name", "printer_ip", "ip", "printer_port", "port", "printer_lang", "lang"):
+            config.pop(field, None)
+            if field in route:
+                config[field] = route[field]
+        if config.get("group_label") and "dedicated" in route:
+            config["group_label"]["dedicated"] = bool(route["dedicated"])
+        conn.execute(
+            "UPDATE scan_events SET status='queued', printer_id=?, print_config=?, error=NULL, "
+            "retry_count=retry_count+1 WHERE id=?",
+            (target, json.dumps(config, ensure_ascii=False), job_id),
+        )
+        record_code_event(conn, job_id, "retry", "queued", f"Принтер изменён: {previous_printer} → {target}")
+        return True
 
 
 def _process_is_running(pid):
@@ -297,7 +343,8 @@ def recover_interrupted():
 def unfinished():
     with db.get_conn() as conn:
         return [dict(row) for row in conn.execute(
-            "SELECT id, scanner_id, printer_id, sn, barcode, batch_name, print_config, status, error "
+            "SELECT id, scanner_id, printer_id, point_id, sn, barcode, batch_name, "
+            "print_config, status, error, retry_count "
             "FROM scan_events WHERE print_config IS NOT NULL "
             "AND status IN ('queued', 'printing', 'failed', 'uncertain') ORDER BY rowid",
         )]

@@ -30,7 +30,6 @@
     <Compile Include="banner.py" />
     <Compile Include="barcode.py" />
     <Compile Include="change_password_window.py" />
-    <Compile Include="clean_demo_stubs.py" />
     <Compile Include="crypto.py" />
     <Compile Include="cz_import.py" />
     <Compile Include="db.py" />
@@ -68,12 +67,16 @@
     <Compile Include="hid_scanners.py" />
     <Compile Include="security_question_window.py" />
     <Compile Include="workstation_engine.py" />
+    <Compile Include="label_text_layout.py" />
+    <Compile Include="product_catalog.py" />
+    <Compile Include="release_build.py" />
   </ItemGroup>
   <ItemGroup>
     <Content Include="build.bat" />
     <Content Include="ChestZn.spec" />
-    <Content Include="Readme.MD" />
     <Content Include="requirements.txt" />
+    <Content Include="requirements-release.txt" />
+    <Content Include="docs\README.md" />
   </ItemGroup>
   <ItemGroup>
     <Interpreter Include="env\">

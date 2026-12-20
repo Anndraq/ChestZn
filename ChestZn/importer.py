@@ -3,6 +3,8 @@
 UTF-8 с BOM и разделителем ';' — но принимает и ',' и ';'.
 """
 import csv
+import io
+from itertools import islice
 from pathlib import Path
 
 from PySide6.QtWidgets import QFileDialog, QMessageBox
@@ -15,11 +17,25 @@ log = get_logger("importer")
 SUPPORTED_DELIMITERS = [";", ",", "\t"]
 
 
-def _detect_delimiter(sample: str) -> str:
-    """Определить разделитель по первой строке."""
-    counts = {d: sample.count(d) for d in SUPPORTED_DELIMITERS}
-    best = max(counts, key=counts.get)
-    return best if counts[best] > 0 else ";"
+def _detect_delimiter(sample: str, header: int = 1) -> str:
+    """Compare logical CSV rows starting at the selected header, not the title."""
+    start = max(0, header - 1)
+    best, best_score = ";", (-1, -1, -1)
+    for delimiter in SUPPORTED_DELIMITERS:
+        reader = csv.reader(io.StringIO(sample, newline=""), delimiter=delimiter)
+        try:
+            sample_rows = list(islice(reader, start, start + 25))
+        except csv.Error:
+            continue
+        if not sample_rows or len(sample_rows[0]) < 2:
+            continue
+        expected = len(sample_rows[0])
+        rows = [row for row in sample_rows[1:] if any(cell.strip() for cell in row)]
+        matches = sum(len(row) == expected for row in rows)
+        score = (matches / max(1, len(rows)), matches, expected)
+        if score > best_score:
+            best, best_score = delimiter, score
+    return best
 
 
 def _read_csv(path: str) -> list:
@@ -28,9 +44,9 @@ def _read_csv(path: str) -> list:
     Поддерживает UTF-8 (с BOM и без), разделители ';' ',' '\t'.
     """
     with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
-        first_line = f.readline()
+        sample = f.read(8192)
         f.seek(0)
-        delim = _detect_delimiter(first_line)
+        delim = _detect_delimiter(sample)
 
         reader = csv.DictReader(f, delimiter=delim)
         # Нормализуем заголовки: lower, strip, замена пробелов на _

@@ -388,6 +388,54 @@ def verify_retry(window, pair, operator, print_jobs, QDialog, QMessageBox, QPush
         window._open_print_jobs()
 
 
+    # Exercise the actual dialog, not just the database helper. Only a known
+    # unsent job may be transferred, after an admin and the new route are checked.
+    import admin_guard
+    prior = dict(job, status="failed", retry_count=4,
+                 point_id=window.store.current_point,
+                 print_config=json.dumps({"printer_name": "Device B", "_known_unsent": 1}))
+    transfer = Mock(return_value=True)
+    password = Mock(return_value=False)
+    replacement = {"printer_name": "Device C"}
+
+    def inspect_transfer(dialog):
+        grid = dialog.findChild(QTableWidget)
+        buttons = {b.text(): b for b in dialog.findChildren(QPushButton)}
+        move = buttons["Перенести на новый принтер"]
+        grid.selectRow(0)
+        assert move.isEnabled()
+        move.click()
+        password.assert_called_once()
+        transfer.assert_not_called()
+
+        password.return_value = True
+        def change_target(*_):
+            route_check.return_value = ({"printer_name": "Different queue"}, "")
+            return QMessageBox.Yes
+        with patch.object(QMessageBox, "question", side_effect=change_target), patch.object(
+            QMessageBox, "warning"
+        ) as warning:
+            move.click()
+            warning.assert_called_once()
+            transfer.assert_not_called()
+
+        route_check.return_value = (replacement, "")
+        grid.selectRow(0)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            move.click()
+            transfer.assert_called_once_with(prior["id"], prior["printer_id"], 4, replacement)
+        return QDialog.Rejected
+
+    with patch.object(QDialog, "exec", inspect_transfer), patch.object(
+        print_jobs, "unfinished", return_value=[prior]
+    ), patch.object(print_jobs, "recover_interrupted"), patch.object(
+        admin_guard, "require_admin", password
+    ), patch.object(print_jobs, "reroute_unsent", transfer), patch.object(window.engine, "pump_print_queue"), patch.object(
+        window.engine, "replacement_route_for_job", return_value=(replacement, "")
+    ) as route_check:
+        window._open_print_jobs()
+
+
 def verify_pallet(window, a, b, login_a, login_b, aggregation, QMessageBox):
     state = {"closed_at": "", "quantity": 1, "capacity": 2, "pending": 0, "pallet_code": "test-pallet",
              "printer_json": json.dumps({"printer_name": "Pallet printer", "dedicated": True})}

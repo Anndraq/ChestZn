@@ -12,7 +12,6 @@ r"""
 - Настраиваемое межстрочное расстояние (Line Spacing) для многострочных текстовых полей (1.0 - 2.5).
 - Автоматический перенос строк (Word Wrap) строго внутри заданной рамки и границ этикетки.
 """
-import re
 import os
 import json
 from pathlib import Path
@@ -22,7 +21,9 @@ from PySide6.QtWidgets import QWidget, QInputDialog, QMenu
 from PySide6.QtGui import QPainter, QColor, QFont, QPen, QFontMetrics, QPixmap
 from PySide6.QtCore import Qt, QRect, QPoint
 
-from label_text_layout import draw_text_frame, layout_text, text_bounds
+from label_text_layout import (
+    draw_text_frame, field_frame, format_field_text, label_field_values, label_size_dots, layout_text, text_bounds,
+)
 
 
 def _is_light_theme() -> bool:
@@ -420,8 +421,6 @@ class LabelPreviewWidget(QWidget):
         """Переключает пресет тестового товара для проверки переноса текста."""
         if 0 <= idx < len(SAMPLE_PRESETS):
             self.current_sample_idx = idx
-            SAMPLE_FIELD_VALUES["name"] = SAMPLE_PRESETS[idx]["name"]
-            SAMPLE_FIELD_VALUES["name_ru"] = SAMPLE_PRESETS[idx]["name"]
             self.update()
 
     def set_template(self, tpl: Optional[dict], demo_code: str = ""):
@@ -448,22 +447,11 @@ class LabelPreviewWidget(QWidget):
             self._demo_code = clean_dm
             self._cached_base_pixmap = None
 
-        m = re.match(r"^(?:01|\(01\))(\d{14})(?:21|\(21\))([^\x1d\(\r\r\n]{1,24})", clean_dm.lstrip("\x1d"))
-        if m:
-            self._current_gtin = gtin or m.group(1)
-            self._current_sn = sn or m.group(2).strip()
-        else:
-            self._current_gtin = gtin
-            self._current_sn = sn
-
-        if shk:
-            self._current_shk = shk
-        else:
-            self._current_shk = (
-                self._current_gtin[1:]
-                if len(self._current_gtin) == 14 and self._current_gtin.startswith("0")
-                else self._current_gtin
-            )
+        from cz_import import parse_cz_code
+        parsed = parse_cz_code(clean_dm.lstrip("\x1d")) if clean_dm else {}
+        self._current_gtin = str(gtin or parsed.get("gtin") or "")
+        self._current_sn = str(sn or parsed.get("sn") or "")
+        self._current_shk = str(shk or "")
 
 
     def set_product_for_preview(self, product):
@@ -506,13 +494,13 @@ class LabelPreviewWidget(QWidget):
                     )
                     placeholders = ",".join("?" for _ in candidates)
                     row = conn.execute(
-                        f"SELECT code, gtin, sn FROM pool_codes WHERE gtin IN ({placeholders}) "
+                        f"SELECT code, gtin, sn, label_fields FROM pool_codes WHERE gtin IN ({placeholders}) "
                         "ORDER BY used ASC, id ASC LIMIT 1",
                         tuple(candidates),
                     ).fetchone()
                 else:
                     row = conn.execute(
-                        "SELECT code, gtin, sn FROM pool_codes ORDER BY used ASC, id ASC LIMIT 1"
+                        "SELECT code, gtin, sn, label_fields FROM pool_codes ORDER BY used ASC, id ASC LIMIT 1"
                     ).fetchone()
         except Exception:
             from logging import getLogger
@@ -529,17 +517,22 @@ class LabelPreviewWidget(QWidget):
             self.update()
             return {"ok": False, "shk": raw_q}
 
-        fields = published.get("label_fields") if published and published["gtin"] == self._current_gtin else None
-        if isinstance(fields, dict):
-            self.product_fields.update({
-                normalize_field_key(key): str(value)
-                for key, value in fields.items() if value is not None and str(value).strip()
-            })
         try:
             self.product_fields.update(load_fields(self._current_gtin))
+            if row and row[0]:
+                fields = json.loads(row[3]) if row[3] else {}
+            else:
+                fields = published.get("label_fields", {})
+            if isinstance(fields, dict):
+                self.product_fields.update({
+                    normalize_field_key(key): str(value)
+                    for key, value in fields.items() if value is not None
+                })
         except Exception:
             from logging import getLogger
-            getLogger(__name__).exception("Ошибка чтения полей товара для предпросмотра")
+            getLogger(__name__).exception(
+                "\u041e\u0448\u0438\u0431\u043a\u0430 \u0447\u0442\u0435\u043d\u0438\u044f \u043f\u043e\u043b\u0435\u0439 \u0442\u043e\u0432\u0430\u0440\u0430 \u0434\u043b\u044f \u043f\u0440\u0435\u0434\u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440\u0430"
+            )
         self.update()
         return {"ok": True, "code": self._demo_code, "gtin": self._current_gtin,
                 "sn": self._current_sn, "shk": self._current_shk}
@@ -635,8 +628,7 @@ class LabelPreviewWidget(QWidget):
 
     def _label_size_dots(self) -> Tuple[int, int, int]:
         _, w_mm, h_mm, dpi, _ = self._get_active_tab_context()
-        w_dots = max(40, int(round(w_mm / 25.4 * dpi)))
-        h_dots = max(40, int(round(h_mm / 25.4 * dpi)))
+        w_dots, h_dots = label_size_dots(w_mm, h_mm, dpi)
         return w_dots, h_dots, dpi
 
     def _get_safe_padding_dots(self, dpi: int) -> int:
@@ -982,38 +974,40 @@ class LabelPreviewWidget(QWidget):
             )
             self._add_resize_handles(rect, tab_key, row_idx, "dataMatrix", painter)
 
-    def _preview_field_text(self, f):
-        fname = str(f.get("name") or "").strip()
-        fname_l = fname.lower()
-        flabel = str(f.get("label") or fname or "Поле").strip()
-        if fname_l == "gtin" and not f.get("static_text"):
-            flabel = str(f.get("label") or "").strip()  # same optional prefix as print
+    def _preview_field_values(self):
+        if self._current_gtin or self._explicit_preview_lookup:
+            return label_field_values(gtin=self._current_gtin, sn=self._current_sn,
+                                      shk=self._current_shk, product_fields=self.product_fields)
+        sample = dict(SAMPLE_FIELD_VALUES)
+        sample["name"] = sample["name_ru"] = SAMPLE_PRESETS[self.current_sample_idx]["name"]
+        return sample
 
-        if f.get("static_text"):
-            sample_val = ""
-        elif fname_l == "gtin" and self._current_gtin:
-            sample_val = self._current_gtin
-        elif fname_l in ("sn", "serial") and self._current_sn:
-            sample_val = self._current_sn
-        elif fname_l == "shk" and self._current_shk:
-            sample_val = self._current_shk
-        else:
-            sample_val = self.product_fields.get(fname_l, "")
-            if fname_l == "name" and not sample_val:
-                sample_val = self.product_fields.get("name_ru", "")
-            if not self._current_gtin and not self._explicit_preview_lookup:
-                sample_val = SAMPLE_FIELD_VALUES.get(fname_l, "")
+    def _preview_field_text(self, field):
+        return format_field_text(field, self._preview_field_values())
 
-        if flabel and sample_val and fname_l not in ("name", "name_ru"):
-            return f"{flabel}: {sample_val}"
-        return sample_val or flabel
+    def first_text_overflow(self, section):
+        """Reject overflow for fields whose real text (or GTIN size) is known."""
+        dpi = int(section.get("dpi") or 203)
+        w, h = label_size_dots(float(section.get("w") or 58), float(section.get("h") or 40), dpi)
+        bounds = text_bounds(w, h, dpi)
+        values = self._preview_field_values()
+        values["gtin"] = values.get("gtin") or SAMPLE_FIELD_VALUES["gtin"]
+        for field in section.get("fields") or []:
+            name = str(field.get("name") or "").strip().lower()
+            if name == "datamatrix":
+                continue
+            if not (self._current_gtin or field.get("static_text") or name in {"gtin", "date", "qty"}):
+                continue
+            text = format_field_text(field, values)
+            if text and not field_frame(text, field, bounds, dpi).fits:
+                return str(field.get("label") or field.get("name") or "?")
+        return None
 
     def _fit_gtin_resize(self, field, start, target, bounds, dpi):
-        # A data-empty preview may only say "GTIN"; still reserve space for the full value.
-        label = str(field.get("label") or "").strip()
+        # Reserve room for the full 14 digits even without an active product.
         sample = SAMPLE_FIELD_VALUES["gtin"]
         values = {self._current_gtin or sample, sample}
-        texts = tuple(f"{label}: {value}" if label else value for value in values)
+        texts = tuple(format_field_text(field, {"gtin": value}) for value in values)
 
         def fits(rect):
             x, y, w, h = rect

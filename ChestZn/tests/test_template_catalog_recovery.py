@@ -51,7 +51,7 @@ def _check(profile):
             guards.enter_context(patch.object(printer, name, forbid))
         guards.enter_context(patch.object(workstation_engine, "_resolve_config_path",
                                          lambda name="devices_config.json": profile / name))
-        for method in ("_refresh_dashboard", "_run_auto_backup_on_startup"):
+        for method in ("_refresh_dashboard",):
             guards.enter_context(patch.object(AdminWindow, method, lambda self: None))
         guards.enter_context(patch.object(AdminWindow, "_get_live_connected_devices", staticmethod(lambda: [])))
 
@@ -80,7 +80,7 @@ def _check(profile):
         sample = {"print_mode": "combined", "legacy_tab": {"unchanged": [1, 2]},
                   "combined": {"w": 58, "h": 40, "dpi": 203, "layout_flag": True, "fields": [
                       {"name": "static_text", "static_text": True, "label": "Страна: Китай",
-                       "width": 107, "height": 58, "x": 11.5, "y": 5, "extra_attr": "keep"},
+                       "width": 200, "height": 58, "x": 11.5, "y": 5, "extra_attr": "keep"},
                       *({"name": key, "label": title, "x": 10, "y": pos * 12}
                         for pos, (key, title) in enumerate(
                             (("color", "Цвет"), ("size", "Размер"), ("article", "Артикул"), ("sn", "Серийный номер")), 1))]}}
@@ -146,7 +146,7 @@ def _check(profile):
             assert saved["legacy_tab"] == sample["legacy_tab"] and saved["combined"]["layout_flag"]
             field0, *rest = saved["combined"]["fields"]
             assert field0["extra_attr"] == "keep" and field0["x"] == 11.5
-            assert (field0["label"], field0["width"], field0["height"]) == ("Страна: Китай", 107, 58)
+            assert (field0["label"], field0["width"], field0["height"]) == ("Страна: Китай", 200, 58)
             assert [f["name"] for f in rest] == ["color", "size", "article", "sn", "static_text"]
             assert rest[-1]["label"].endswith("Строка 2") and not any(x in str(saved) for x in ("COAT-TEST", "DEMO-SERIAL"))
             snapshot = disk_snapshot()

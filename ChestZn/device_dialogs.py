@@ -6,6 +6,8 @@ device_dialogs.py — Диалоговые окна создания и реда
 - EditScannerDialog: настройка сканера штрихкодов и его привязки к принтеру.
 """
 
+import re
+from ipaddress import IPv4Address
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt
@@ -323,6 +325,7 @@ class EditScannerDialog(QDialog):
         self.type_combo.addItem("TCP/IP (сетевой сканер)", "tcp")
 
         cur_type = str(self.scanner.get("connect_type") or "usb").lower()
+        cur_type = {"usb-hid": "usb", "com": "usb-com"}.get(cur_type, cur_type)
         t_idx = self.type_combo.findData(cur_type)
         if t_idx >= 0:
             self.type_combo.setCurrentIndex(t_idx)
@@ -330,9 +333,16 @@ class EditScannerDialog(QDialog):
         self.com_label = QLabel("COM-порт:")
         self.com_edit = QLineEdit(str(self.scanner.get("com_port") or ""))
         self.com_edit.setPlaceholderText("Например: COM3")
+        self.host_label = QLabel("Адрес сканера:")
+        self.host_edit = QLineEdit(str(self.scanner.get("ip") or ""))
+        self.host_edit.setPlaceholderText("IPv4 или имя сетевого сканера")
+        self.tcp_port_label = QLabel("TCP-порт:")
+        self.tcp_port = QSpinBox()
+        self.tcp_port.setRange(1, 65535)
+        self.tcp_port.setValue(int(self.scanner.get("port") or 9100))
 
         self.printer_combo = QComboBox()
-        self.printer_combo.addItem("— Автоматически (основной принтер точки) —", None)
+        self.printer_combo.addItem("— Принтер не назначен —", None)
         cur_pr_id = self.scanner.get("printer_id")
         for pr in self.printers:
             self.printer_combo.addItem(f"🖨 {pr.get('name', 'Принтер')}", pr.get("id"))
@@ -342,6 +352,8 @@ class EditScannerDialog(QDialog):
         form.addRow("Название сканера:", self.name_edit)
         form.addRow("Тип подключения:", self.type_combo)
         form.addRow(self.com_label, self.com_edit)
+        form.addRow(self.host_label, self.host_edit)
+        form.addRow(self.tcp_port_label, self.tcp_port)
         form.addRow("Привязанный принтер:", self.printer_combo)
 
         def _toggle_com_visibility():
@@ -349,6 +361,8 @@ class EditScannerDialog(QDialog):
             show_com = ctype in ("usb-com", "bt-spp")
             self.com_label.setVisible(show_com)
             self.com_edit.setVisible(show_com)
+            for widget in (self.host_label, self.host_edit, self.tcp_port_label, self.tcp_port):
+                widget.setVisible(ctype == "tcp")
 
         self.type_combo.currentIndexChanged.connect(_toggle_com_visibility)
         _toggle_com_visibility()
@@ -380,21 +394,42 @@ class EditScannerDialog(QDialog):
             self.result_data = {"action": "delete"}
             self.accept()
 
+    @staticmethod
+    def _valid_tcp_host(value):
+        if not value or len(value) > 253:
+            return False
+        if re.fullmatch(r"[.0-9]+", value):
+            try:
+                IPv4Address(value)
+                return True
+            except ValueError:
+                return False
+        return all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                   for label in value.rstrip(".").split("."))
+
     def _on_save(self):
         name = self.name_edit.text().strip()
         if not name:
             QMessageBox.warning(self, "Внимание", "Введите название сканера.")
             return
         ctype = str(self.type_combo.currentData() or "usb")
+        com_port = self.com_edit.text().strip().upper().rstrip(":") if ctype in ("usb-com", "bt-spp") else ""
+        if ctype in ("usb-com", "bt-spp") and not re.fullmatch(r"COM[1-9][0-9]*", com_port):
+            QMessageBox.warning(self, "Сканер", "Введите COM-порт, например COM3.")
+            return
+        host = self.host_edit.text().strip() if ctype == "tcp" else ""
+        if ctype == "tcp" and not self._valid_tcp_host(host):
+            QMessageBox.warning(self, "Сетевой сканер", "Введите IPv4 или имя сканера. Порт задаётся отдельно.")
+            return
         self.result_data = {
             "name": name,
             "operator": str(self.scanner.get("operator") or ""),
             "connect_type": ctype,
-            "com_port": self.com_edit.text().strip().upper() if ctype in ("usb-com", "bt-spp") else "",
-            "bt_address": str(self.scanner.get("bt_address") or ""),
-            "ip": str(self.scanner.get("ip") or ""),
-            "port": int(self.scanner.get("port") or 9100),
+            "com_port": com_port,
+            "bt_address": str(self.scanner.get("bt_address") or "") if ctype == "bt-spp" else "",
+            "ip": host,
+            "port": self.tcp_port.value() if ctype == "tcp" else 9100,
             "printer_id": self.printer_combo.currentData(),
-            "enabled": True,
+            "enabled": bool(self.scanner.get("enabled", True)),
         }
         self.accept()

@@ -1,9 +1,61 @@
 """Layout of label text in printer dots, shared by the canvas and raster output."""
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Optional
 
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPen, QTextLayout, QTextOption
+
+
+# Identity comes from the label's code and stock context, never from Excel columns.
+IDENTITY_FIELDS = frozenset({"gtin", "shk", "sn", "serial", "name", "name_ru"})
+
+
+def label_field_values(*, gtin="", sn="", shk="", product_fields=None, defaults=None, now=None):
+    defaults = {str(key).lower(): str(value) for key, value in (defaults or {}).items()
+                if isinstance(value, (str, int, float))}
+    product = {str(key).lower(): str(value) for key, value in (product_fields or {}).items()
+               if isinstance(value, (str, int, float))}
+    name = next((value.strip() for value in (
+        product.get("name_ru", ""), product.get("name", ""), defaults.get("product_name", ""),
+        defaults.get("title", ""), defaults.get("name_ru", ""),
+    ) if value.strip()), "")
+    values = {
+        "gtin": gtin, "shk": shk, "sn": sn, "serial": sn, "name": name, "name_ru": name,
+        "date": (now or datetime.now()).strftime("%d.%m.%Y"), "qty": "1 " + "\u0448\u0442.",
+    }
+    for key, value in defaults.items():
+        values.setdefault(key, value)
+    values.update({key: value for key, value in product.items() if key not in IDENTITY_FIELDS})
+    return values
+
+
+def format_field_text(field, values):
+    """Format the same text for preview, raster and native printer commands."""
+    name = str(field.get("name") or "").strip().lower()
+    caption = str(field.get("label") or "").strip()
+    if field.get("static_text"):
+        return caption
+    value = str(values.get(name) or "").strip()
+    if name in ("name", "name_ru"):
+        return value or caption
+    if value:
+        return f"{caption}: {value}" if caption else value
+    if "{" in caption and "}" in caption:
+        try:
+            return caption.format_map(values)
+        except (KeyError, IndexError, AttributeError, ValueError, TypeError):
+            pass
+    return caption
+
+
+def label_size_dots(width_mm, height_mm, dpi):
+    return tuple(max(60, round(mm / 25.4 * dpi)) for mm in (width_mm, height_mm))
+
+
+def field_frame(text, field, bounds, dpi):
+    return layout_text(text, field, int(field.get("x", 16)), int(field.get("y", 16)),
+                       bounds, dpi, field.get("width"), field.get("height"))
 
 
 def text_bounds(width: int, height: int, dpi: int) -> QRect:

@@ -33,10 +33,9 @@ from printer import (list_printers, detect_language, load_config,
 from logger import log_file_path, log_dir_path, get_logger
 log = get_logger("admin")
 from backup import (
-    purge_old_db_records,create_backup, list_backups, restore_backup,
-                    BACKUP_DIR, MAX_BACKUPS, AUTO_BACKUP_INTERVAL_DAYS,
-                    BACKUP_RETENTION_DAYS, cleanup_old_backups,
-                    auto_backup_if_needed)
+    purge_old_db_records, create_backup, list_backups,
+    BACKUP_DIR, MAX_BACKUPS, AUTO_BACKUP_INTERVAL_DAYS,
+    BACKUP_RETENTION_DAYS, cleanup_old_backups)
 from export import export_pool, export_queue
 import sync as sync_mod
 from mssql_ui import SQLServerAdminPage
@@ -187,6 +186,7 @@ class AdminWindow(QWidget):
     template_catalog_ready = Signal(int, str, object, str)
     template_binding_ready = Signal(str, object, str)
     dashboard_metrics_ready = Signal(object)
+    journal_export_ready = Signal(int, str)
 
     def __init__(self, store: Store, parent=None):
         super().__init__(parent)
@@ -206,6 +206,7 @@ class AdminWindow(QWidget):
         self._tpl_preview_timer.setInterval(30)
         self._tpl_preview_timer.timeout.connect(self._tpl_refresh_preview_now)
         self.dashboard_metrics_ready.connect(self._on_dashboard_metrics_ready, Qt.QueuedConnection)
+        self.journal_export_ready.connect(self._on_journal_export_ready, Qt.QueuedConnection)
         self._dashboard_metrics_timer = QTimer(self)
         self._dashboard_metrics_timer.setInterval(3000)
         self._dashboard_metrics_timer.timeout.connect(self._refresh_dashboard_metrics)
@@ -318,7 +319,6 @@ class AdminWindow(QWidget):
         self._ensure_page_built(0)
         self._apply_pc_role_ui()
         self.apply_theme(refresh_data=False)
-        QTimer.singleShot(2000, self._run_auto_backup_on_startup)
         self.switch("dashboard")
 
     def _build_sql_page(self) -> QWidget:
@@ -407,19 +407,6 @@ class AdminWindow(QWidget):
         if hasattr(self, "lbl_sidebar_role"):
             role_text = "Мастер-ПК" if is_master else "Обычный ПК"
             self.lbl_sidebar_role.setText(f"{role_text}  ·  {pc_name}")
-
-    def _run_auto_backup_on_startup(self):
-        """Фоновая проверка автобэкапа в отдельном потоке-демоне без блокировки UI."""
-        import threading
-        def _bg():
-            try:
-                res = auto_backup_if_needed()
-                if res and res.get("ok"):
-                    from PySide6.QtCore import QTimer
-                    QTimer.singleShot(0, lambda: self.toast.show_message(res.get("info", "Создан плановый автобэкап БД"), "ok"))
-            except Exception as e:
-                log.error("auto_backup_if_needed: %s", e)
-        threading.Thread(target=_bg, daemon=True).start()
 
     def _page_dashboard(self) -> QWidget:
 
@@ -1553,14 +1540,12 @@ class AdminWindow(QWidget):
             live_scanners = []
 
         live_pr_names = {p["name"].strip().lower() for p in live_printers if p.get("online")}
-        live_sc_names = {str(s.get("device") or s.get("name") or "").strip().lower() for s in live_scanners}
-        has_live_hid = any(s.get("connect_type") == "USB-HID" for s in live_scanners)
-        active_coms = set()
-        try:
-            import serial.tools.list_ports
-            active_coms = {cp.device.upper().rstrip(":") for cp in serial.tools.list_ports.comports()}
-        except Exception:
-            pass
+        live_sc_ports = {str(s.get("device") or "").strip().upper() for s in live_scanners}
+        live_hid_names = {str(s.get("name") or "").strip().casefold() for s in live_scanners
+                          if s.get("connect_type") == "USB-HID" and s.get("name")}
+        engine = getattr(getattr(self.window(), "operator", None), "engine", None)
+        active_readers = {str(pair.scanner_port).casefold(): getattr(pair, "scanner_online", None)
+                          for pair in engine.pairs.values()} if engine else {}
 
         # 2. Роль и параметры запущенного ПК (с кэшированием IP)
         try:
@@ -1695,9 +1680,7 @@ class AdminWindow(QWidget):
                                 age_sec = time.time() - mtime
                                 if age_sec < 86400:
                                     t_str = datetime.fromtimestamp(mtime).strftime("%H:%M")
-                                    recent_sync_str = f"обмен: {t_str}"
-                                    if not c_online and age_sec < 90:
-                                        c_online = True
+                                    recent_sync_str = f"обмен по точке: {t_str}"
                             except Exception:
                                 pass
 
@@ -1735,41 +1718,16 @@ class AdminWindow(QWidget):
                     p_status_color = QColor("#ef4444")
 
                     if is_local:
-                        if p_ip and p_ip != "—":
-                            remote_ips_to_probe.append(p_ip)
-                            p_cached = self._remote_pc_cache.get(p_ip)
-                            p_online = bool(p_cached[0]) if p_cached else False
-                            p_status_text = "🟢  онлайн" if p_online else "🔴  офлайн"
-                            p_status_color = QColor("#22c55e") if p_online else QColor("#ef4444")
-                        else:
-                            p_low = p_name.lower()
-                            p_online = (p_low in live_pr_names or any(lp in p_low or p_low in lp for lp in live_pr_names))
-                            p_status_text = "🟢  онлайн" if p_online else "🔴  офлайн"
-                            p_status_color = QColor("#22c55e") if p_online else QColor("#ef4444")
-                    else:
-                        if not c_online:
-                            p_status_text = "🔴  офлайн"
-                            p_status_color = QColor("#ef4444")
-                        elif p_ip and p_ip != "—":
-                            remote_ips_to_probe.append(p_ip)
-                            p_cached = self._remote_pc_cache.get(p_ip)
-                            p_online = bool(p_cached[0]) if p_cached else False
-                            p_status_text = "🟢  онлайн" if p_online else "🔴  офлайн"
-                            p_status_color = QColor("#22c55e") if p_online else QColor("#ef4444")
-                        else:
-                            hb_pr_names = [str(x).lower() for x in (hb_match.get("printer_names") or [])] if hb_match else []
-                            if hb_match and (
-                                p_name.lower() in hb_pr_names
-                                or any(p_name.lower() in hpn or hpn in p_name.lower() for hpn in hb_pr_names)
-                                or (not hb_pr_names and int(hb_match.get("printers_online") or 0) > 0)
-                            ):
-                                p_online = True
-                                p_status_text = "🟢  онлайн"
-                                p_status_color = QColor("#22c55e")
-                            else:
-                                p_online = False
-                                p_status_text = "🔴  офлайн"
-                                p_status_color = QColor("#ef4444")
+                        p_online = p_name.lower() in live_pr_names
+                    elif hb_match:
+                        p_online = p_name.lower() in {str(name).strip().lower()
+                                                       for name in hb_match.get("printer_names") or []}
+                    if p_online:
+                        p_status_text = "🟢  онлайн"
+                        p_status_color = QColor("#22c55e")
+                    elif is_local or c_online:
+                        p_status_text = "Не подтверждён"
+                        p_status_color = QColor("#a66414")
 
                     p_item.setText(0, f"        🖨  {p_name}")
                     p_item.setText(1, f"язык: {pr.get('lang', 'auto')}")
@@ -1830,41 +1788,29 @@ class AdminWindow(QWidget):
                     s_status_text = "🔴  отключён"
                     s_status_color = QColor("#ef4444")
 
-                    if not sc_enabled:
-                        s_status_text = "🔴  отключён"
-                        s_status_color = QColor("#ef4444")
-                    elif is_local:
-                        if sc_type in ("usb-com", "bt-spp"):
-                            if com_port and com_port in active_coms:
-                                s_status_text = f"🟢  активен ({com_port})"
-                                s_status_color = QColor("#22c55e")
+                    if sc_enabled:
+                        confirmed = False
+                        if is_local:
+                            if sc_type in ("usb-com", "bt-spp"):
+                                confirmed = (com_port in live_sc_ports
+                                             or active_readers.get(com_port.casefold()) is True)
+                            elif sc_type == "tcp":
+                                endpoint = f"{sc_ip}:{sc_port or 9100}".casefold()
+                                confirmed = bool(sc_ip) and active_readers.get(endpoint) is True
                             else:
-                                s_status_text = "🔴  отключён"
-                                s_status_color = QColor("#ef4444")
-                        elif sc_type == "tcp":
-                            remote_ips_to_probe.append(sc_ip)
-                            s_cached = self._remote_pc_cache.get(sc_ip)
-                            if sc_ip and s_cached and s_cached[0]:
-                                s_status_text = "🟢  активен"
-                                s_status_color = QColor("#22c55e")
-                            else:
-                                s_status_text = "🔴  отключён"
-                                s_status_color = QColor("#ef4444")
-                        else:
-                            sc_dev_id = str(sc.get("device") or sc_name).lower()
-                            if has_live_hid or any(k in sc_dev_id for k in live_sc_names):
-                                s_status_text = "🟢  активен"
-                                s_status_color = QColor("#22c55e")
-                            else:
-                                s_status_text = "🔴  отключён"
-                                s_status_color = QColor("#ef4444")
-                    else:
-                        if not c_online:
-                            s_status_text = "🔴  отключён"
-                            s_status_color = QColor("#ef4444")
-                        else:
+                                confirmed = sc_name.casefold() in live_hid_names
+                        elif hb_match:
+                            reported = {str(name).strip().casefold() for name in hb_match.get("scanner_names") or []}
+                            confirmed = sc_name.casefold() in reported
+                            if com_port:
+                                confirmed = confirmed or any(value.endswith(f"({com_port.casefold()})")
+                                                             for value in reported)
+                        if confirmed:
                             s_status_text = "🟢  активен"
                             s_status_color = QColor("#22c55e")
+                        elif is_local or c_online:
+                            s_status_text = "Не подтверждён"
+                            s_status_color = QColor("#a66414")
 
                     s_item.setText(0, f"        📡  {sc_name}")
                     s_item.setText(1, f"Тип подключения: {sc.get('connect_type', 'USB-HID')}")
@@ -1874,7 +1820,7 @@ class AdminWindow(QWidget):
                     if sc_type in ("usb-com", "bt-spp") and com_port:
                         target = com_port
                     elif sc_type == "tcp" and sc_ip:
-                        target = f"{sc_ip}:{sc_port or 9001}"
+                        target = f"{sc_ip}:{sc_port or 9100}"
                     else:
                         target = "USB-HID (клавиатура)"
                     s_item.setText(3, target)
@@ -1893,8 +1839,6 @@ class AdminWindow(QWidget):
 
                 if not is_local and hb_match:
                     hb_sc_list = list(hb_match.get("scanner_names") or [])
-                    if not hb_sc_list and int(hb_match.get("scanners_online") or 0) > 0:
-                        hb_sc_list = [f"Сканер штрихкодов #{i+1}" for i in range(int(hb_match.get("scanners_online") or 0))]
                     for hsn in hb_sc_list:
                         hsn_s = str(hsn).strip()
                         scanner_label = hsn_s.lower()
@@ -2022,7 +1966,7 @@ class AdminWindow(QWidget):
             else:
                 r = self.store.update_scanner(obj_id, **dlg.result_data)
             if r["ok"]:
-                self.toast.show_message(r["info"], "ok")
+                self.toast.show_message(r["info"] + " · На этом ПК изменения вступят в силу после перезапуска.", "ok")
                 self._refresh_devices()
             else:
                 self.toast.show_message(f"Ошибка: {r['info']}", "err")
@@ -2283,7 +2227,7 @@ class AdminWindow(QWidget):
             enabled=dlg.result_data.get("enabled", True),
         )
         if r["ok"]:
-            self.toast.show_message(r["info"], "ok")
+            self.toast.show_message(r["info"] + " · На этом ПК изменения вступят в силу после перезапуска.", "ok")
             self._refresh_devices()
         else:
             self.toast.show_message(f"Ошибка: {r['info']}", "err")
@@ -3066,6 +3010,9 @@ class AdminWindow(QWidget):
             self.toast.show_message("Добавьте хотя бы один элемент на этикетку", "warn")
             return
 
+        if not self._tpl_text_fits(config["combined"]):
+            return False
+
         result = self.store.update_template(
             code=tpl["code"], name=name, config=config,
         )
@@ -3079,6 +3026,16 @@ class AdminWindow(QWidget):
         self.tpl_list.item(self.tpl_list.currentRow(), 0).setText(name)
         self._filter_templates()
         self.toast.show_message(result["info"], "ok")
+        return True
+
+    def _tpl_text_fits(self, section):
+        name = self.label_preview.first_text_overflow(section)
+        if name:
+            self.toast.show_message(
+                f"Текст поля «{name}» не помещается. "
+                "Увеличьте рамку в шаблоне.", "warn"
+            )
+            return False
         return True
 
     def _tpl_bind_gtin(self):
@@ -3529,6 +3486,8 @@ class AdminWindow(QWidget):
         config = self._collect_all_config() if has_draft else source["config"]
         if has_draft and not config["combined"]["fields"]:
             self.toast.show_message("Добавьте хотя бы один элемент на этикетку", "warn")
+            return
+        if has_draft and not self._tpl_text_fits(config["combined"]):
             return
         source_name = (self.tpl_name_edit.text().strip() if has_draft else "") or source["name"]
         default_name = f"{source_name} (копия)"
@@ -4489,7 +4448,7 @@ class AdminWindow(QWidget):
         btn_save_master_ip = QPushButton("Сохранить адрес")
         btn_save_master_ip.clicked.connect(self._sync_save_master_ip)
         net_row.addWidget(btn_save_master_ip)
-        self.btn_test_master = QPushButton("Проверить связь с Мастер-ПК")
+        self.btn_test_master = QPushButton("Проверить доступ к Мастер-ПК")
         self.btn_test_master.setProperty("primary", True)
         self.btn_test_master.clicked.connect(self._sync_test_master_connection)
         net_row.addWidget(self.btn_test_master)
@@ -4497,7 +4456,11 @@ class AdminWindow(QWidget):
         net_layout.addLayout(net_row)
         self.lbl_http_status = label("", "integrationStatus")
         net_layout.addWidget(self.lbl_http_status)
-        net_layout.addWidget(label("Проверка не меняет настройки. Если Мастер-ПК не отвечает, убедитесь, что Dotmark там запущен и ПК находятся в одной рабочей сети."))
+        self.lbl_sync_worker_id = label("")
+        self.lbl_sync_worker_id.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_sync_worker_id.hide()
+        net_layout.addWidget(self.lbl_sync_worker_id)
+        net_layout.addWidget(label("Проверка не меняет настройки. Она проверяет доступ этого ПК с сохранённой целевой точкой по указанному адресу."))
         fc_v.addWidget(self.worker_net_widget)
 
         self.master_net_widget = QWidget()
@@ -4519,6 +4482,15 @@ class AdminWindow(QWidget):
         master_layout.addWidget(self.lbl_master_last_report)
         master_layout.addWidget(label("Отметка на Мастер-ПК не подтверждает запись в SQL Server. Не открывайте порт синхронизации для Интернета."))
         fc_v.addWidget(self.master_net_widget)
+        self.lbl_sync_transport_status = label("", "integrationStatus")
+        fc_v.addWidget(self.lbl_sync_transport_status)
+        from docs_helper import open_doc
+        transport_help = QPushButton("Настройка защищённой связи")
+        def open_transport_guide():
+            if not open_doc("network-upgrade.md"):
+                self.toast.show_message("Не удалось открыть руководство по защищённой связи.", "warn")
+        transport_help.clicked.connect(open_transport_guide)
+        fc_v.addWidget(transport_help, alignment=Qt.AlignLeft)
         v.addStretch()
         return w
 
@@ -4602,22 +4574,28 @@ class AdminWindow(QWidget):
         label.style().unpolish(label)
         label.style().polish(label)
 
+    def _sync_probe_target(self, host, port):
+        location = getattr(self.store, "local_point", None)
+        if location is None:
+            location = sync_mod.resolve_local_point(self.store)
+        return host.casefold(), port, location.point_id, sync_mod.get_pc_role(self.store)
+
     def _sync_update_probe_label(self):
         host = self.sync_master_ip_edit.text().strip()
         _, port = sync_mod.get_master_address(self.store)
-        target = (host.casefold(), port)
+        target = self._sync_probe_target(host, port)
         pending = getattr(self, "_sync_probe_pending", None)
         last = getattr(self, "_sync_probe_last", None)
         if pending == target:
-            state, message = "neutral", "Проверяем доступность Мастер-ПК…"
+            state, message = "neutral", "Проверяем доступ для сохранённой точки…"
         elif last and last[0] == target:
-            _, ok, checked_at, latency = last
+            _, ok, checked_at, latency, detail = last
             if ok:
-                state, message = "ok", f"Мастер-ПК ответил · {latency} мс · {checked_at}"
+                state, message = "ok", f"Доступ этого ПК к точке подтверждён · {latency} мс · {checked_at}"
             else:
-                state, message = "error", f"Связь не подтверждена · {checked_at}. Проверьте адрес, сеть и порт."
+                state, message = "error", f"Доступ не подтверждён · {checked_at}. {detail}"
         else:
-            state, message = "neutral", "Текущий адрес ещё не проверялся." if host else "Введите адрес Мастер-ПК."
+            state, message = "neutral", "Для этого адреса и точки доступ ещё не проверялся." if host else "Введите адрес Мастер-ПК."
         self._sync_set_status(self.lbl_http_status, state, message)
 
     def _sync_test_master_connection(self):
@@ -4630,7 +4608,7 @@ class AdminWindow(QWidget):
             self.toast.show_message("Введите IPv4 или имя Мастер-ПК без порта и http://", "warn")
             return
         _, port = sync_mod.get_master_address(self.store)
-        target = (host.casefold(), port)
+        target = self._sync_probe_target(host, port)
         self._sync_probe_pending = target
         self.btn_test_master.setEnabled(False)
         self._sync_update_probe_label()
@@ -4638,29 +4616,30 @@ class AdminWindow(QWidget):
 
         def probe():
             try:
-                data = sync_mod.test_master_connection(host, port, timeout=2.5)
+                data = sync_mod.test_master_connection(host, port, timeout=2.5, store=self.store)
                 ok = bool(data.get("ok"))
                 elapsed = max(0, round(float(data.get("latency_ms") or 0), 1)) if ok else 0
+                detail = str(data.get("info") or "").strip()
             except Exception:
-                ok, elapsed = False, 0
-            replies.put((ok, elapsed))
+                ok, elapsed, detail = False, 0, ""
+            replies.put((ok, elapsed, detail or "Проверьте настройки защищённой связи."))
 
         timer = QTimer(self)
         timer.setInterval(75)
 
         def collect():
             try:
-                ok, elapsed = replies.get_nowait()
+                ok, elapsed, detail = replies.get_nowait()
             except Empty:
                 return
             timer.stop()
             timer.deleteLater()
             checked_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
             self._sync_probe_pending = None
-            self._sync_probe_last = (target, ok, checked_at, elapsed)
+            self._sync_probe_last = (target, ok, checked_at, elapsed, detail)
             self.btn_test_master.setEnabled(True)
             self._sync_update_probe_label()
-            self._sync_log_write("Проверка связи: ответ получен" if ok else "Проверка связи: нет ответа")
+            self._sync_log_write("Проверка связи: доступ подтверждён" if ok else "Проверка связи: доступ не подтверждён")
 
         Thread(target=probe, daemon=True).start()
         timer.timeout.connect(collect)
@@ -4766,18 +4745,35 @@ class AdminWindow(QWidget):
         is_master = role == "master"
         self.master_net_widget.setVisible(is_master)
         self.worker_net_widget.setVisible(not is_master)
+        transport_status = getattr(sync_mod, "sync_transport_status", None)
+        status = {}
+        if transport_status is not None:
+            status = transport_status(self.store, master=is_master)
+            self._sync_set_status(self.lbl_sync_transport_status,
+                                  "ok" if status.get("ok") else "warning", status.get("info", ""))
+        else:
+            self.lbl_sync_transport_status.hide()
+        worker_id = str(status.get("worker_id") or "")
+        self.lbl_sync_worker_id.setText(f"Идентификатор для регистрации на Мастер-ПК: {worker_id}")
+        self.lbl_sync_worker_id.setVisible(not is_master and bool(worker_id))
         points = getattr(self.store, "points", []) or []
 
         if is_master:
-            addresses = self._sync_local_ipv4_addresses()
-            previous_ip = getattr(self, "_cached_real_ip", "")
-            self._sync_master_display_ip = previous_ip if previous_ip in addresses else next(iter(addresses), "")
-            addresses_display = [f"{ip}:{sync_mod.DEFAULT_SYNC_PORT}" for ip in addresses]
-            if self._sync_master_display_ip:
-                chosen = f"{self._sync_master_display_ip}:{sync_mod.DEFAULT_SYNC_PORT}"
-                addresses_display.remove(chosen)
-                addresses_display.insert(0, chosen)
-            self.lbl_master_bind_addr.setText(" · ".join(addresses_display) or "Локальный IPv4 не найден")
+            bind_host = str(status.get("bind_host") or "").strip()
+            port = status.get("port") or sync_mod.DEFAULT_SYNC_PORT
+            if bind_host in ("127.0.0.1", "::1", "localhost"):
+                address_info = f"{bind_host}:{port} · только этот ПК"
+                self._sync_master_display_ip = ""
+            elif bind_host in ("0.0.0.0", "::"):
+                address_info = f"Порт {port}, все интерфейсы. Для подключения используйте имя из сертификата."
+                self._sync_master_display_ip = ""
+            elif bind_host:
+                address_info = f"{bind_host}:{port}"
+                self._sync_master_display_ip = bind_host
+            else:
+                address_info = "Защищённый адрес сервиса не определён"
+                self._sync_master_display_ip = ""
+            self.lbl_master_bind_addr.setText(address_info)
             self.btn_copy_master_ip.setEnabled(bool(self._sync_master_display_ip))
             running = sync_mod.is_master_http_running()
             self._sync_set_status(
@@ -5820,22 +5816,20 @@ class AdminWindow(QWidget):
         reply = QMessageBox.warning(
             self, "Подтвердите восстановление",
             f"Восстановить БД из:\n{name}\n\n"
-            "Остановите сканирование и печать на этом ПК. Восстановление заменит локальную базу; "
-            "изменения после даты копии не попадут в восстановленную базу.\n\n"
-            "Текущая база будет сохранена отдельно. После восстановления перезапустите Dotmark.",
+            "Приложение дождётся остановки сканеров и текущих отправок, затем закроется. "
+            "Восстановление произойдёт после того, как вы снова запустите Dotmark, до начала печати.\n\n"
+            "Текущая база будет сохранена отдельно. Изменения после даты копии не попадут в восстановленную базу.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
             return
 
-        result = restore_backup(path)
+        from backup import stage_restore
+        result = stage_restore(path)
         if result["ok"]:
-            self.toast.show_message(result["info"], "ok")
-            QMessageBox.information(
-                self, "Готово",
-                result["info"] + "\n\nЗакройте и запустите приложение заново.",
-            )
+            self.toast.show_message("Восстановление подготовлено. Запустите Dotmark после закрытия.", "ok")
+            self.window().close()
         else:
             self.toast.show_message(f"Ошибка: {result['info']}", "err")
 
@@ -5948,6 +5942,8 @@ class AdminWindow(QWidget):
         header.setSectionResizeMode(3, QHeaderView.Stretch)
         header.setSortIndicator(0, Qt.DescendingOrder)
         self.logs_table.setWordWrap(False)
+        self.logs_table.setToolTip("Дважды нажмите строку, чтобы прочитать полное сообщение.")
+        self.logs_table.cellDoubleClicked.connect(self._show_log_details)
         v.addWidget(self.logs_table, stretch=1)
 
         self.log_status = QLabel()
@@ -5986,7 +5982,9 @@ class AdminWindow(QWidget):
                 table_widget.setItem(row, 0, cell(time_text, mono=True))
                 table_widget.setItem(row, 1, cell(level, level_colors.get(level)))
                 table_widget.setItem(row, 2, cell(module, mono=True))
-                table_widget.setItem(row, 3, cell(message))
+                summary = cell(message.split("\n", 1)[0])
+                summary.setData(Qt.UserRole, message)
+                table_widget.setItem(row, 3, summary)
         finally:
             table_widget.setSortingEnabled(True)
             table_widget.setUpdatesEnabled(True)
@@ -5997,6 +5995,23 @@ class AdminWindow(QWidget):
             status += f" Достигнут лимит {limit} строк."
         self.log_status.setText(status)
 
+
+    def _show_log_details(self, row, _column):
+        item = self.logs_table.item(row, 3)
+        if item is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Подробности записи журнала")
+        dialog.resize(680, 380)
+        layout = QVBoxLayout(dialog)
+        content = QPlainTextEdit(dialog)
+        content.setReadOnly(True)
+        content.setPlainText(str(item.data(Qt.UserRole) or item.text()))
+        layout.addWidget(content)
+        close = QPushButton("Закрыть", dialog)
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, alignment=Qt.AlignRight)
+        dialog.exec()
 
     def _open_logs_folder(self):
         import os
@@ -6032,7 +6047,7 @@ class AdminWindow(QWidget):
                         t.item(r, 0).text() if t.item(r, 0) else "",
                         t.item(r, 1).text() if t.item(r, 1) else "",
                         t.item(r, 2).text() if t.item(r, 2) else "",
-                        t.item(r, 3).text() if t.item(r, 3) else "",
+                        (t.item(r, 3).data(Qt.UserRole) or t.item(r, 3).text()) if t.item(r, 3) else "",
                     ]
                     # Содержимое лога в Excel должно оставаться текстом.
                     writer.writerow(
@@ -6062,9 +6077,9 @@ class AdminWindow(QWidget):
         head.addStretch(1)
         head.setSpacing(8)
 
-        btn_export = QPushButton("Экспорт CSV")
-        btn_export.clicked.connect(self._export_journal)
-        head.addWidget(btn_export)
+        self.journal_export_btn = QPushButton("Экспорт CSV")
+        self.journal_export_btn.clicked.connect(self._export_journal)
+        head.addWidget(self.journal_export_btn)
 
         btn_refresh = QPushButton("Обновить")
         btn_refresh.clicked.connect(self._refresh_journal)
@@ -6405,48 +6420,75 @@ class AdminWindow(QWidget):
         self.j_btn_prev.setEnabled(self._journal_page > 0)
         self.j_btn_next.setEnabled(self._journal_page < pages - 1)
 
+    @staticmethod
+    def _write_journal_csv(path, rows):
+        import csv
+        from contextlib import closing
+        from tempfile import NamedTemporaryFile
+        from scan_reporting import _excel_text
+
+        target = Path(path)
+        scratch = None
+        count = 0
+        try:
+            with closing(rows), NamedTemporaryFile(
+                "w", dir=target.parent, prefix=".dotmark-journal-", suffix=".tmp",
+                encoding="utf-8-sig", newline="", delete=False,
+            ) as output:
+                scratch = Path(output.name)
+                writer = csv.writer(output, delimiter=";")
+                writer.writerow(("Время", "Действие", "Точка", "Оператор", "GTIN", "Серия", "Результат", "Создано"))
+                for row in rows:
+                    writer.writerow(_excel_text(row.get(key) or "") for key in
+                                    ("time", "action", "point", "operator", "gtin", "sn", "result", "created_at"))
+                    count += 1
+            scratch.replace(target)
+            return count
+        finally:
+            if scratch is not None:
+                scratch.unlink(missing_ok=True)
+
     def _export_journal(self):
         from PySide6.QtWidgets import QFileDialog
-        import csv
         from datetime import datetime
 
+        if not self.journal_export_btn.isEnabled():
+            return
         filters = self._journal_get_filters()
-
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
-        default_name = f"dotmark_journal_{stamp}.csv"
-
         path, _ = QFileDialog.getSaveFileName(
-            self, "Экспорт журнала", default_name,
-            "CSV (*.csv);;Все файлы (*)"
+            self, "Экспорт журнала", f"dotmark_journal_{stamp}.csv", "CSV (*.csv);;Все файлы (*)"
         )
         if not path:
             return
+        self.journal_export_btn.setEnabled(False)
+        self.journal_export_btn.setText("Экспорт журнала…")
+        store = self.store
+        sink = self.journal_export_ready
+        write = self._write_journal_csv
 
-        try:
-            rows, total = self.store.query_audit(filters, limit=1_000_000, offset=0)
+        def export():
+            count, message = 0, ""
+            try:
+                count = write(path, store.iter_audit_for_export(filters))
+                log.info("Экспорт журнала (с фильтрами): %s строк → %s", count, path)
+            except Exception:
+                log.exception("Ошибка экспорта журнала")
+                message = "Журнал не сохранён. Проверьте доступ к папке и не открыт ли файл в Excel."
+            try:
+                sink.emit(count, message)
+            except RuntimeError:
+                pass  # Пользователь закрыл админку; готовый CSV уже сохранён.
 
-            with open(path, "w", encoding="utf-8-sig", newline="") as f:
-                writer = csv.writer(f, delimiter=";")
-                writer.writerow(["Время", "Действие", "Точка", "Оператор",
-                                 "GTIN", "Серия", "Результат", "Создано"])
-                for r in rows:
-                    writer.writerow([
-                        r.get("time", ""),
-                        r.get("action", ""),
-                        r.get("point") or "",
-                        r.get("operator") or "",
-                        r.get("gtin") or "",
-                        r.get("sn") or "",
-                        r.get("result") or "",
-                        r.get("created_at", ""),
-                    ])
+        Thread(target=export, name="dotmark-journal-export", daemon=True).start()
 
-            log.info("Экспорт журнала (с фильтрами): %s строк → %s", total, path)
-            self.toast.show_message(f"Экспортировано {total} строк", "ok")
-
-        except Exception as e:
-            log.error("Ошибка экспорта журнала: %s", e)
-            self.toast.show_message(f"Ошибка: {e}", "err")
+    def _on_journal_export_ready(self, count, message):
+        self.journal_export_btn.setText("Экспорт CSV")
+        self.journal_export_btn.setEnabled(True)
+        if message:
+            self.toast.show_message(message, "err")
+        else:
+            self.toast.show_message(f"Экспортировано {count} строк", "ok")
 
     def _verify_audit_chain(self):
         result = self.store.verify_audit_chain()

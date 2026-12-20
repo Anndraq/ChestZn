@@ -1,5 +1,6 @@
 """Данные товаров из Excel, связанные с кодами ЧЗ по нормализованному GTIN."""
 import json
+import re
 from datetime import date, datetime
 
 ALIASES = {
@@ -12,10 +13,38 @@ ALIASES = {
 
 def normalize_field_key(value):
     """Одинаково приводит заголовок Excel и имя поля в редакторе шаблона."""
-    import re
     text = str(value or '').strip().lower()
     text = re.sub(r'[^\w]+', '_', text, flags=re.UNICODE).strip('_')
     return text
+
+def excel_cell_value(cell):
+    """Keep only leading zeros explicitly declared by a simple numeric mask."""
+    value = cell.value
+    if (type(value) is int or type(value) is float and value.is_integer()) and value >= 0:
+        mask = cell.number_format or ""
+        if re.fullmatch(r"0{2,}", mask):
+            return str(int(value)).zfill(len(mask))
+    return value
+
+
+def unique_field_keys(keys):
+    """Give repeated headers unused keys without stealing explicit suffixes."""
+    reserved = set(keys)
+    used = set()
+    for key in keys:
+        if not key:
+            yield ""
+            continue
+        candidate, index = key, 2
+        while candidate in used:
+            candidate = f"{key}_{index}"
+            index += 1
+            while candidate in reserved:
+                candidate = f"{key}_{index}"
+                index += 1
+        used.add(candidate)
+        yield candidate
+
 
 def normalize_gtin(value):
     if isinstance(value, float) and value.is_integer(): value = int(value)
@@ -48,20 +77,12 @@ def parse_catalog(path):
     try:
         for ws in wb:
             columns = None
-            for index,row in enumerate(ws.iter_rows(values_only=True),1):
+            for index,cells in enumerate(ws.iter_rows(),1):
+                row = [excel_cell_value(cell) for cell in cells]
                 if columns is None:
                     headers = [str(c or '').strip().lower() for c in row]
                     base_keys = [ALIASES.get(h, normalize_field_key(h)) for h in headers]
-                    # Не теряем одноимённые колонки: например, два Color становятся
-                    # color и color_2 и оба доступны в шаблоне.
-                    seen = {}
-                    keys = []
-                    for key in base_keys:
-                        if not key:
-                            keys.append('')
-                            continue
-                        seen[key] = seen.get(key, 0) + 1
-                        keys.append(key if seen[key] == 1 else f'{key}_{seen[key]}')
+                    keys = list(unique_field_keys(base_keys))
                     if index <= 30 and 'gtin' in keys:
                         columns = keys
                     continue

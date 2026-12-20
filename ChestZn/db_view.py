@@ -1,20 +1,16 @@
 """Просмотр содержимого БД ChestZn."""
 import sys
-import sqlite3
+from itertools import islice
 import db
 
 
 def open_db():
-    conn = sqlite3.connect(str(db.DB_FILE))
-    conn.row_factory = sqlite3.Row
-    return conn
+    return db.connect_database(db.DB_FILE, read_only=True)
 
 
 def show(title: str, rows, limit=None):
     print(f"\n=== {title} ===")
-    rows = list(rows)
-    if limit:
-        rows = rows[:limit]
+    rows = list(islice(rows, limit) if limit is not None else rows)
     if not rows:
         print("(пусто)")
         return
@@ -24,8 +20,19 @@ def show(title: str, rows, limit=None):
 
 def main():
     table = sys.argv[1] if len(sys.argv) > 1 else "all"
-    conn = open_db()
+    try:
+        conn = open_db()
+    except (OSError, RuntimeError) as exc:
+        print(f"Не удалось открыть существующую локальную базу: {exc}", file=sys.stderr)
+        return 1
+    try:
+        _show_tables(conn, table)
+    finally:
+        conn.close()
+    return 0
 
+
+def _show_tables(conn, table):
     if table in ("all", "tables"):
         rows = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
@@ -53,8 +60,6 @@ def main():
     if table in ("all", "gtin"):
         show("GTIN_MAP", conn.execute("SELECT * FROM gtin_map"))
 
-    conn.close()
-
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -167,9 +167,7 @@ def _exercise(profile):
                 assert sync.download_master_points(address) == remote
                 assert request.call_args.args == (*address, "/api/points")
                 import time
-                with patch.object(main.AdminWindow, "_run_auto_backup_on_startup", lambda self: None), patch.object(
-                    sync, "set_pc_role"
-                ):
+                with patch.object(sync, "set_pc_role"):
                     win._ensure_admin_tab()
                     win.admin.switch("sync")
                     combo = win.admin.sync_target_point_combo

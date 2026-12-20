@@ -69,6 +69,10 @@ def _real_mssql_config(config: Dict[str, Any]) -> Dict[str, Any]:
     if driver == "ODBC Driver 17 for SQL Server (Эмуляция — pyodbc не установлен)":
         driver = ""
     result["driver"] = driver
+    mode = result.get("encryption")
+    if mode not in ("no", "optional") or result.get("allow_legacy_encryption") is not True:
+        result["encryption"] = "strict"
+        result["allow_legacy_encryption"] = False
     return result
 
 
@@ -105,7 +109,7 @@ def load_mssql_config(store: Any = None) -> Dict[str, Any]:
         "auth_type": "windows",
         "user": "sa",
         "password_encrypted": "",
-        "encryption": "no",
+        "encryption": "strict",
         "timeout": 10,
         "mapping": {
             "import": {
@@ -128,25 +132,27 @@ def load_mssql_config(store: Any = None) -> Dict[str, Any]:
 
 
 def save_mssql_config(store: Any, cfg: Dict[str, Any]) -> None:
-    """Сохраняет конфигурацию MS SQL Server и в таблицу settings (SQLite), и в mssql_config.json."""
+    """Не сохраняет пароль без защиты Windows; явно сообщает об ошибке записи."""
     if not isinstance(cfg, dict):
-        return
+        raise ValueError("Неверные настройки SQL Server.")
     cfg = _real_mssql_config(cfg)
+    password = str(cfg.get("password_encrypted") or "")
+    if cfg.get("auth_type", "windows") == "windows":
+        cfg["password_encrypted"] = ""
+    elif password and not password.startswith("dpapi:"):
+        cfg["password_encrypted"] = MSSQLManager._encrypt_password(password)
     raw_json = json.dumps(cfg, ensure_ascii=False, indent=2)
-
-    if store is not None:
-        try:
-            if hasattr(store, "save_mssql_config"):
-                store.save_mssql_config(cfg)
-            if hasattr(store, "set_setting"):
-                store.set_setting("mssql_config", raw_json)
-        except Exception as e:
-            logger.debug("Ошибка сохранения mssql_config в Store: %s", e)
-
+    path = _config_file_path()
+    temp = path.with_suffix(".tmp")
+    temp.write_text(raw_json, encoding="utf-8")
     try:
-        _config_file_path().write_text(raw_json, encoding="utf-8")
-    except Exception as e:
-        logger.debug("Ошибка сохранения mssql_config.json: %s", e)
+        if store is not None and hasattr(store, "set_setting"):
+            store.set_setting("mssql_config", raw_json)
+        elif store is not None and hasattr(store, "save_mssql_config"):
+            store.save_mssql_config(cfg)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 class MSSQLManager:
@@ -191,7 +197,7 @@ class MSSQLManager:
         server = self.config.get("server", "").strip()
         database = self.config.get("database", "").strip()
         auth_type = self.config.get("auth_type", "windows")
-        encryption_mode = self.config.get("encryption", "no")
+        encryption_mode = self.config.get("encryption", "strict")
 
         parts = [
             f"DRIVER={{{driver}}}",
@@ -203,13 +209,18 @@ class MSSQLManager:
             parts.append("Trusted_Connection=yes")
         else:
             user = self.config.get("user", "")
-            password = self._decrypt_password(self.config.get("password_encrypted", ""))
-            parts.append(f"UID={user}")
-            parts.append(f"PWD={password}")
+            protected = self.config.get("password_encrypted", "")
+            if protected and not protected.startswith("dpapi:"):
+                raise ValueError("Введите пароль SQL Server заново: старый пароль сохранён без защиты Windows.")
+            password = self._decrypt_password(protected)
+            if protected and not password:
+                raise ValueError("Не удалось открыть пароль SQL Server. Введите его заново под текущей учётной записью Windows.")
+            parts.append("UID={" + user.replace("}", "}}") + "}")
+            parts.append("PWD={" + password.replace("}", "}}") + "}")
 
         if encryption_mode == "no":
             parts.append("Encrypt=no")
-            parts.append("TrustServerCertificate=yes")
+            parts.append("TrustServerCertificate=no")
         elif encryption_mode == "optional":
             parts.append("Encrypt=yes")
             parts.append("TrustServerCertificate=yes")
@@ -578,7 +589,7 @@ class MSSQLManager:
         finally:
             conn.close()
 
-    def export_supplier_statuses(self, records):
+    def export_supplier_statuses(self, records, *, worker_id=None):
         """Обрабатывает отчёты для кодов Dotmark. Возвращает записи внешнего источника."""
         from hashlib import sha256
 
@@ -597,11 +608,14 @@ class MSSQLManager:
                 ).fetchone()
                 if row is None:
                     external.append(item)
-                elif row[0] is None and item.get("printed", item.get("is_printed", True)):
+                elif (worker_id and row[0] is None and item.get("printed", item.get("is_printed", False))
+                      and item.get("printed_at") and cursor.execute(
+                          "SELECT OBJECT_ID(N'dbo.DotmarkCodeAllocations', N'U')"
+                      ).fetchone()[0]):
                     cursor.execute(
-                        "UPDATE dbo.DotmarkImportCodes SET printed_at=COALESCE(?,SYSDATETIME()) "
-                        "WHERE digest=? AND printed_at IS NULL",
-                        item.get("printed_at") or item.get("used_at"), digest,
+                        "UPDATE dbo.DotmarkImportCodes SET printed_at=? WHERE digest=? AND printed_at IS NULL "
+                        "AND EXISTS (SELECT 1 FROM dbo.DotmarkCodeAllocations a WHERE a.digest=? AND a.node_id=?)",
+                        item["printed_at"], digest, digest, worker_id,
                     )
                     updated += max(cursor.rowcount, 0)
             conn.commit()
@@ -633,12 +647,14 @@ class MSSQLManager:
         finally:
             conn.close()
 
-    def assign_supplier_batch(self, batch_id, node_id, quantity, pc_name='', *, template=None):
+    def assign_supplier_batch(self, batch_id, node_id, quantity, pc_name='', *, template=None, point_id):
         """Резервирует непересекающуюся часть партии и делает её текущей на ПК."""
         from uuid import uuid4
 
         if not isinstance(quantity, int) or quantity < 0:
             raise ValueError("Количество должно быть неотрицательным.")
+        if not isinstance(point_id, str) or not point_id.strip() or len(point_id) > 120:
+            raise ValueError("Укажите подтверждённую точку рабочего ПК.")
         conn = self.connect()
         try:
             cursor = conn.cursor()
@@ -654,10 +670,13 @@ class MSSQLManager:
                     CREATE TABLE dbo.DotmarkPostOrders (
                         node_id char(32) PRIMARY KEY, revision char(32) NOT NULL,
                         batch_id bigint NOT NULL REFERENCES dbo.DotmarkImportBatches(id),
-                        template_json nvarchar(max) NULL
+                        template_json nvarchar(max) NULL,
+                        point_id nvarchar(120) NULL
                     );
                 IF COL_LENGTH('dbo.DotmarkPostOrders','template_json') IS NULL
                     ALTER TABLE dbo.DotmarkPostOrders ADD template_json nvarchar(max) NULL;
+                IF COL_LENGTH('dbo.DotmarkPostOrders','point_id') IS NULL
+                    ALTER TABLE dbo.DotmarkPostOrders ADD point_id nvarchar(120) NULL;
                 IF OBJECT_ID(N'dbo.DotmarkCodeAllocations', N'U') IS NULL
                     CREATE TABLE dbo.DotmarkCodeAllocations (
                         digest binary(32) PRIMARY KEY REFERENCES dbo.DotmarkImportCodes(digest),
@@ -707,9 +726,9 @@ class MSSQLManager:
             revision = uuid4().hex
             template_json = json.dumps(template, ensure_ascii=False) if template else None
             cursor.execute(
-                "UPDATE dbo.DotmarkPostOrders SET revision=?,batch_id=?,template_json=? WHERE node_id=?; "
-                "IF @@ROWCOUNT=0 INSERT dbo.DotmarkPostOrders(node_id,revision,batch_id,template_json) VALUES (?,?,?,?);",
-                revision, batch_id, template_json, node_id, node_id, revision, batch_id, template_json,
+                "UPDATE dbo.DotmarkPostOrders SET revision=?,batch_id=?,template_json=?,point_id=? WHERE node_id=?; "
+                "IF @@ROWCOUNT=0 INSERT dbo.DotmarkPostOrders(node_id,revision,batch_id,template_json,point_id) VALUES (?,?,?,?,?);",
+                revision, batch_id, template_json, point_id, node_id, node_id, revision, batch_id, template_json, point_id,
             )
             conn.commit()
             return already + quantity
@@ -719,13 +738,17 @@ class MSSQLManager:
         finally:
             conn.close()
 
-    def supplier_order_for_post(self, node_id, known_revision):
+    def supplier_order_for_post(self, node_id, known_revision, *, point_id):
         """Возвращает новую активную партию, с кодами только этого рабочего ПК."""
         conn = self.connect()
         try:
             cursor = conn.cursor()
             if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkPostOrders', N'U')").fetchone()[0]:
                 return None
+            has_point = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkPostOrders','point_id')").fetchone()[0]
+            if not has_point:
+                entry = cursor.execute("SELECT 1 FROM dbo.DotmarkPostOrders WHERE node_id=?", node_id).fetchone()
+                return {"point_changed": True} if entry else None
             has_template = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkPostOrders','template_json')").fetchone()[0]
             # Снимок макета нужен только в первой строке. Не передаём его на каждый код партии.
             template_column = (
@@ -737,15 +760,19 @@ class MSSQLManager:
             field, join = self._supplier_catalog_join(cursor)
             # Выбор назначения и набора кодов идёт в одном SQL-операторе.
             rows = cursor.execute(
-                f"SELECT o.revision,b.id,b.title,c.code,c.gtin,c.sn,c.shk,c.label_fields,{template_column} AS template_json,{binding_column} AS bound_template_code,{field} AS catalog_fields "
+                f"SELECT o.revision,o.point_id,b.id,b.title,c.code,c.gtin,c.sn,c.shk,c.label_fields,{template_column} AS template_json,{binding_column} AS bound_template_code,{field} AS catalog_fields "
                 "FROM dbo.DotmarkPostOrders o JOIN dbo.DotmarkImportBatches b ON b.id=o.batch_id "
                 "LEFT JOIN (dbo.DotmarkImportCodes c JOIN dbo.DotmarkCodeAllocations a ON a.digest=c.digest) "
-                "ON c.batch_id=b.id AND a.node_id=o.node_id AND c.printed_at IS NULL "
-                + join + "WHERE o.node_id=? AND o.revision<>? ORDER BY c.digest", node_id, known_revision,
+                "ON c.batch_id=b.id AND a.node_id=o.node_id AND c.printed_at IS NULL AND o.revision<>? AND o.point_id=? "
+                + join + "WHERE o.node_id=? ORDER BY c.digest", known_revision, point_id, node_id,
             ).fetchall()
             if not rows:
                 return None
             first = rows[0]
+            if first.point_id != point_id:
+                return {"point_changed": True}
+            if first.revision == known_revision:
+                return {"unchanged": True}
             return {
                 "revision": first.revision, "batch_id": int(first.id),
                 "template": json.loads(first.template_json) if first.template_json else None,
@@ -799,44 +826,55 @@ class MSSQLManager:
         try:
             cursor = conn.cursor()
             if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkCodeAllocations', N'U')").fetchone()[0]:
-                return
+                return []
             accepted = [entry for entry in events if entry["event"] != "rejected"]
             rejected = [entry for entry in events if entry["event"] == "rejected"]
             if rejected:
                 self._save_rejected_scans(cursor, node_id, pc_name, rejected)
-            if not accepted:
-                conn.commit()
-                return
-            self._ensure_code_history(cursor)
-            cursor.executemany("""
-                INSERT dbo.DotmarkCodeHistory
-                    (node_id,seq,digest,ts,event,status,point,pc_name,scanner,printer,operator_name,detail,is_copy,barcode)
-                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?
-                WHERE EXISTS (SELECT 1 FROM dbo.DotmarkCodeAllocations WHERE digest=? AND node_id=?)
-                  AND NOT EXISTS (SELECT 1 FROM dbo.DotmarkCodeHistory WITH (UPDLOCK,HOLDLOCK)
-                                  WHERE node_id=? AND seq=?)
-            """, [
-                (
-                    node_id, event["seq"], digest, event["ts"], event["event"], event["status"],
-                    str(event.get("point") or "")[:64], pc_name[:128], str(event.get("scanner") or "")[:256],
-                    str(event.get("printer") or "")[:256], str(event.get("operator") or "")[:256],
-                    str(event.get("detail") or ""), bool(event["is_copy"]), event.get("barcode"),
-                    digest, node_id, node_id, event["seq"],
-                )
-                for event in accepted
-                for digest in (sha256(event["code"].encode("utf-8")).digest(),)
-            ])
-            cursor.execute("""
-                UPDATE c SET printed_at=h.ts FROM dbo.DotmarkImportCodes c
-                CROSS APPLY (
-                    SELECT TOP (1) ts FROM dbo.DotmarkCodeHistory h
-                    WHERE h.digest=c.digest AND h.node_id=? AND h.is_copy=0 AND h.status='printed'
-                    ORDER BY h.seq
-                ) h WHERE c.printed_at IS NULL
-            """, node_id)
+            if accepted:
+                self._ensure_code_history(cursor)
+                cursor.executemany("""
+                    INSERT dbo.DotmarkCodeHistory
+                        (node_id,seq,digest,ts,event,status,point,pc_name,scanner,printer,operator_name,detail,is_copy,barcode)
+                    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                    WHERE EXISTS (SELECT 1 FROM dbo.DotmarkCodeAllocations WHERE digest=? AND node_id=?)
+                      AND NOT EXISTS (SELECT 1 FROM dbo.DotmarkCodeHistory WITH (UPDLOCK,HOLDLOCK)
+                                      WHERE node_id=? AND seq=?)
+                """, [
+                    (
+                        node_id, event["seq"], digest, event["ts"], event["event"], event["status"],
+                        str(event.get("point") or "")[:64], pc_name[:128], str(event.get("scanner") or "")[:256],
+                        str(event.get("printer") or "")[:256], str(event.get("operator") or "")[:256],
+                        str(event.get("detail") or ""), bool(event["is_copy"]), event.get("barcode"),
+                        digest, node_id, node_id, event["seq"],
+                    )
+                    for event in accepted
+                    for digest in (sha256(event["code"].encode("utf-8")).digest(),)
+                ])
+                cursor.execute("""
+                    UPDATE c SET printed_at=h.ts FROM dbo.DotmarkImportCodes c
+                    CROSS APPLY (
+                        SELECT TOP (1) ts FROM dbo.DotmarkCodeHistory h
+                        WHERE h.digest=c.digest AND h.node_id=? AND h.is_copy=0 AND h.status='printed'
+                        ORDER BY h.seq
+                    ) h WHERE c.printed_at IS NULL
+                """, node_id)
+            ack = self._history_ack(cursor, "DotmarkCodeHistory", node_id, accepted)
+            ack += self._history_ack(cursor, "DotmarkRejectedScans", node_id, rejected)
             conn.commit()
+            return ack
         finally:
             conn.close()
+
+    @staticmethod
+    def _history_ack(cursor, table, node_id, events):
+        if not events:
+            return []
+        values = [e["seq"] for e in events]
+        placeholders = ",".join("?" for _ in values)
+        return [int(row[0]) for row in cursor.execute(
+            f"SELECT seq FROM dbo.{table} WHERE node_id=? AND seq IN ({placeholders})", node_id, *values
+        ).fetchall()]
 
     def _save_rejected_scans(self, cursor, node_id, pc_name, events):
         cursor.execute("""
@@ -1089,7 +1127,8 @@ class MSSQLManager:
         if mapping.get("is_printed_col"):
             set_clauses.append(f"{quote_identifier(mapping['is_printed_col'])} = ?")
         if mapping.get("printed_at_col"):
-            set_clauses.append(f"{quote_identifier(mapping['printed_at_col'])} = ?")
+            printed_at = quote_identifier(mapping["printed_at_col"])
+            set_clauses.append(f"{printed_at} = COALESCE({printed_at}, ?)")
         if mapping.get("status_col"):
             set_clauses.append(f"{quote_identifier(mapping['status_col'])} = ?")
 
@@ -1186,8 +1225,6 @@ class MSSQLManager:
 
         updated_count = 0
         not_found_count = 0
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
         for item in codes_data:
             params = []
             if mapping.get("is_printed_col"):
@@ -1196,8 +1233,7 @@ class MSSQLManager:
                     is_pr = False
                 params.append(1 if is_pr else 0)
             if mapping.get("printed_at_col"):
-                dt_val = item.get("printed_at") or item.get("used_at") or now_str
-                params.append(dt_val)
+                params.append(item.get("printed_at"))
             if mapping.get("status_col"):
                 params.append(item.get("status", "printed"))
 
@@ -1302,8 +1338,8 @@ class MSSQLManager:
                 enc = win32crypt.CryptProtectData(plain_password.encode("utf-8"), None, None, None, None, 0)
                 return "dpapi:" + base64.b64encode(enc).decode("ascii")
             except Exception as e:
-                logger.warning("Не удалось зашифровать пароль через DPAPI: %s", e)
-        return plain_password
+                raise RuntimeError("Windows не защитила пароль SQL Server. Пароль не сохранён.") from e
+        raise RuntimeError("Защита пароля SQL Server доступна только через DPAPI Windows.")
 
     @staticmethod
     def _decrypt_password(enc_password: str) -> str:

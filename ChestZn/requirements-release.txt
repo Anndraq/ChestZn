@@ -1,0 +1,27 @@
+# Windows x64 release environment only. Use CPython 3.13 x64; 3.9.13 x64 is a legacy profile.
+# These versions were observed in the 1.0 release environment. Requalify before edits.
+--only-binary=:all:
+altgraph==0.17.5
+cffi==2.0.0
+cryptography==51.0.1
+et_xmlfile==2.0.0
+importlib-metadata==8.7.1; python_version < "3.10"
+openpyxl==3.1.5
+packaging==26.3
+pefile==2024.8.26
+pycparser==2.23
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.7
+pyodbc==5.3.0
+pyserial==3.5
+PySide6==6.10.3
+PySide6_Addons==6.10.3
+PySide6_Essentials==6.10.3
+pywin32==312
+pywin32-ctypes==0.2.3
+setuptools==58.1.0; python_version < "3.10"
+setuptools==80.9.0; python_version >= "3.10"
+shiboken6==6.10.3
+sqlcipher3==0.6.4
+typing_extensions==4.16.0; python_version < "3.10"
+zipp==3.23.1; python_version < "3.10"

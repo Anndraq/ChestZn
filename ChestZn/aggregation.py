@@ -34,6 +34,26 @@ def save_label_profile(point, config):
         )
 
 
+_PALLET_HIGHWATER_PREFIX = "pallet_highwater:"
+
+
+def _reserve_pallet_number(conn, key, prefix):
+    """Allocate above existing and restored high-water marks, in the print transaction."""
+    meta_key = _PALLET_HIGHWATER_PREFIX + prefix
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (meta_key,)).fetchone()
+    restored = int(row[0]) if row else 0
+    in_history = conn.execute(
+        "SELECT COALESCE(MAX(number),0) FROM pallets WHERE batch_key=?", (key,),
+    ).fetchone()[0]
+    number = max(restored, in_history) + 1
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES (?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (meta_key, str(number)),
+    )
+    return number
+
+
 def configure(key, name, capacity, config):
     from print_jobs import printer_target
 
@@ -53,6 +73,9 @@ def configure(key, name, capacity, config):
         else:
             while True:
                 prefix = f"{randbelow(10**12):012d}"
+                # A restored snapshot may not contain the order that previously used this prefix.
+                if conn.execute("SELECT 1 FROM meta WHERE key=?", (_PALLET_HIGHWATER_PREFIX + prefix,)).fetchone():
+                    continue
                 cursor = conn.execute(
                     "INSERT OR IGNORE INTO pallet_batches(batch_key, name, prefix, capacity, printer_json) "
                     "VALUES (?,?,?,?,?)", (key, name, prefix, capacity, json.dumps(config)),
@@ -97,9 +120,7 @@ def add_printed_product(conn, job):
         return
     group = current_pallet(conn, key)
     if group is None:
-        sequence = conn.execute(
-            "SELECT COALESCE(MAX(number),0)+1 FROM pallets WHERE batch_key=?", (key,),
-        ).fetchone()[0]
+        sequence = _reserve_pallet_number(conn, key, batch["prefix"])
         code = f"90{batch['prefix']}{sequence:06d}"
         conn.execute(
             "INSERT INTO pallets(code,batch_key,number,capacity) VALUES (?,?,?,?)",

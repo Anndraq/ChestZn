@@ -46,21 +46,9 @@ def verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(dk, expected)
 
 
-# ---------- Утилита: создать хэши для дефолтных паролей ----------
-def print_default_hashes():
-    """Запусти файл напрямую, чтобы получить хэши для store.py."""
-    defaults = [
-        ("i.ivanov",     "ivanov123"),
-        ("a.petrova",    "petrova123"),
-        ("v.sidorov",    "sidorov123"),
-        ("d.kuznetsov",  "kuznetsov123"),
-        ("e.morozova",   "morozova123"),
-    ]
-    print("# Скопируй это в store.py")
-    for login, pwd in defaults:
-        h = hash_password(pwd)
-        print(f'    "{login}": "{h}",')
+MIN_ADMIN_PASSWORD_LENGTH = 10
+NEW_ADMIN_PASSWORD_HINT = f"Пароль должен содержать не менее {MIN_ADMIN_PASSWORD_LENGTH} символов."
 
 
-if __name__ == "__main__":
-    print_default_hashes()
+def validate_new_admin_password(password: str) -> bool:
+    return isinstance(password, str) and len(password) >= MIN_ADMIN_PASSWORD_LENGTH and bool(password.strip())

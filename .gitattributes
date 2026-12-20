@@ -61,3 +61,7 @@
 #*.PDF   diff=astextplain
 #*.rtf   diff=astextplain
 #*.RTF   diff=astextplain
+
+# Windows build entry points.
+*.bat text eol=crlf
+*.iss text eol=crlf

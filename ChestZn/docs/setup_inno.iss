@@ -1,18 +1,19 @@
-﻿; Dotmark SETUP. Build with make_setup.ps1 and an explicit released Dotmark.exe.
-#ifndef PayloadDir
-  #define PayloadDir "..\dist"
-#endif
-#ifndef DistDir
-  #define DistDir "..\dist_installer"
-#endif
-#ifndef AppVersion
-  #define AppVersion "1.0"
+﻿; Build with make_setup.ps1 and a verified release manifest.
+#ifndef ReleaseManifestChecked
+  #error "Build Setup through make_setup.ps1 with a matching Dotmark.build.json."
 #endif
 
 [Setup]
 AppId={{9C52E523-2892-4217-B5E3-72C411082AA1}
 AppName=Dotmark
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
+VersionInfoProductVersion={#AppVersion}
+VersionInfoProductTextVersion={#AppVersion}
+#ifdef ReleaseSignTool
+SignTool={#ReleaseSignTool}
+SignedUninstaller=yes
+#endif
 AppPublisher=Dotmark
 AppPublisherURL=https://github.com/Anndraq/ChestZn
 AppSupportURL=https://github.com/Anndraq/ChestZn/issues
@@ -47,6 +48,7 @@ Source: "operator.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "printer.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "problems.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "database.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "network-upgrade.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "backup.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\support\check-printing.ps1"; DestDir: "{app}\support"; Flags: ignoreversion
 

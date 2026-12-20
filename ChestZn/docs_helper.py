@@ -102,10 +102,8 @@ def open_doc(name: str) -> bool:
 
 def open_docs_folder() -> bool:
     """Открыть папку с документацией в проводнике."""
-    if not DOCS_DIR.exists():
-        DOCS_DIR.mkdir(parents=True, exist_ok=True)
-
     try:
+        DOCS_DIR.mkdir(parents=True, exist_ok=True)
         os.startfile(str(DOCS_DIR))
         return True
     except Exception as e:
@@ -116,8 +114,7 @@ def open_docs_folder() -> bool:
 def open_url(url: str) -> bool:
     """Открыть URL в браузере по умолчанию."""
     try:
-        webbrowser.open(url)
-        return True
+        return bool(webbrowser.open(url))
     except Exception as e:
         print(f"[docs] не удалось открыть URL: {e}")
         return False
@@ -125,10 +122,8 @@ def open_url(url: str) -> bool:
 
 def open_app_folder() -> bool:
     """Открыть папку %APPDATA%\\ChestZn\\ в проводнике."""
-    if not APP_DIR.exists():
-        APP_DIR.mkdir(parents=True, exist_ok=True)
-
     try:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
         os.startfile(str(APP_DIR))
         return True
     except Exception as e:

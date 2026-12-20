@@ -160,7 +160,9 @@ class SecurityQuestionWindow(QDialog):
             return
 
         # 3. Сохраняем
-        self.store.set_security_question(self.login, question, answer)
+        if not self.store.set_security_question(self.login, question, answer):
+            self.error_label.setText("Не удалось сохранить контрольный вопрос.")
+            return
         self.store.log("Настроен секретный вопрос",
                        operator=self.login, result="успех")
 

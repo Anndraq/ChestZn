@@ -9,6 +9,8 @@ import base64
 import hmac as hmac_mod
 import hashlib
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from contextlib import closing
 from typing import Optional
 
 from logger import get_logger
@@ -25,6 +27,10 @@ _CACHED_KEY_MTIME: float = 0.0
 _CACHED_HMAC_KEY: Optional[bytes] = None
 
 
+class DPAPIUnavailableError(RuntimeError):
+    """Windows cannot protect this profile key; no raw-key fallback is permitted."""
+
+
 class KeyLostError(RuntimeError):
     """Ключ шифрования потерян, но БД существует."""
     pass
@@ -38,27 +44,22 @@ class KeyCorruptedError(RuntimeError):
 # ==========================================================
 # DPAPI обёртки
 # ==========================================================
-def _dpapi_protect(data: bytes) -> bytes:
-    """Зашифровать данные через DPAPI (привязка к Windows-пользователю)."""
+def _get_dpapi():
     try:
         import win32crypt
-        return win32crypt.CryptProtectData(
-            data, KEY_DPAPI_DESC, None, None, None, 0
-        )
-    except ImportError:
-        return data
+    except ImportError as exc:
+        raise DPAPIUnavailableError(
+            "Защита ключа Windows (DPAPI) недоступна. Переустановите Dotmark; ключ и база не изменены."
+        ) from exc
+    return win32crypt
+
+
+def _dpapi_protect(data: bytes) -> bytes:
+    return _get_dpapi().CryptProtectData(data, KEY_DPAPI_DESC, None, None, None, 0)
 
 
 def _dpapi_unprotect(blob: bytes) -> bytes:
-    """Расшифровать данные через DPAPI."""
-    try:
-        import win32crypt
-        _desc, data = win32crypt.CryptUnprotectData(
-            blob, None, None, None, 0
-        )
-        return data
-    except ImportError:
-        return blob
+    return _get_dpapi().CryptUnprotectData(blob, None, None, None, 0)[1]
 
 
 # ==========================================================
@@ -75,7 +76,17 @@ def save_key(key: str):
     APP_DIR.mkdir(parents=True, exist_ok=True)
     raw = key.encode("utf-8")
     encrypted = _dpapi_protect(raw)
-    KEY_FILE.write_bytes(encrypted)
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=APP_DIR, prefix=".key-", delete=False) as output:
+            temporary = Path(output.name)
+            output.write(encrypted)
+            output.flush()
+            os.fsync(output.fileno())
+        temporary.replace(KEY_FILE)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     _CACHED_KEY = key
     _CACHED_HMAC_KEY = None
     try:
@@ -118,6 +129,8 @@ def load_key() -> Optional[str]:
         _CACHED_KEY_MTIME = mtime
         _CACHED_HMAC_KEY = None
         return key
+    except DPAPIUnavailableError:
+        raise
     except Exception as e:
         log.error("Не удалось расшифровать .keyfile: %s", e)
         raise KeyCorruptedError(
@@ -176,8 +189,8 @@ def key_matches_db(key: str) -> bool:
         except ImportError:
             import sqlite3
             conn = sqlite3.connect(str(DB_FILE))
-        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
-        conn.close()
+        with closing(conn):
+            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
         return True
     except Exception as e:
         log.error("Ключ не подходит к БД: %s", e)

@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QShortcut, QKeySequence
 
+from auth import MIN_ADMIN_PASSWORD_LENGTH, NEW_ADMIN_PASSWORD_HINT, validate_new_admin_password
+
 
 class RecoveryWindow(QDialog):
     """
@@ -75,7 +77,7 @@ class RecoveryWindow(QDialog):
         self.password_input = QLineEdit()
         self.password_input.setObjectName("recoveryInput")
         self.password_input.setEchoMode(QLineEdit.Password)
-        self.password_input.setPlaceholderText("Минимум 3 символа")
+        self.password_input.setPlaceholderText(f"Минимум {MIN_ADMIN_PASSWORD_LENGTH} символов")
         self.password_input.setMinimumHeight(38)
         root.addWidget(self.password_input)
 
@@ -150,17 +152,8 @@ class RecoveryWindow(QDialog):
             self.answer_input.setFocus()
             return
 
-        if not self.store.check_security_answer(self.login, answer):
-            self.error_label.setText("Неверный ответ")
-            self.answer_input.clear()
-            self.answer_input.setFocus()
-            self.store.log("Неудачная попытка восстановления",
-                           operator=self.login, result="отказ")
-            return
-
-        # 2. Проверка нового пароля
-        if len(new_password) < 3:
-            self.error_label.setText("Пароль должен быть не короче 3 символов")
+        if not validate_new_admin_password(new_password):
+            self.error_label.setText(NEW_ADMIN_PASSWORD_HINT)
             self.password_input.setFocus()
             return
 
@@ -171,7 +164,13 @@ class RecoveryWindow(QDialog):
             return
 
         # 3. Сбрасываем пароль
-        self.store.reset_password(self.login, new_password)
+        ok, message = self.store.recover_password(self.login, answer, new_password)
+        if not ok:
+            self.error_label.setText(message)
+            self.answer_input.clear()
+            self.answer_input.setFocus()
+            self.store.log("Неудачная попытка восстановления", operator=self.login, result="отказ")
+            return
         self.store.log("Восстановление пароля",
                        operator=self.login, result="успех")
 

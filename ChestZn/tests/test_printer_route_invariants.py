@@ -114,7 +114,7 @@ def _exercise(profile):
             ) as finish:
                 routing._PrintJobTask(row, finished, reason).run()
                 send.assert_not_called()
-                finish.assert_called_once_with("old", False, reason)
+                finish.assert_called_once_with("old", False, reason, known_unsent=True)
             current_config = engine.printer_route("USB-HID")
             assert not engine._print_dispatch_error(dict(stale_job, printer_id=print_jobs.printer_target(current_config),
                                                           print_config=json.dumps(current_config)))

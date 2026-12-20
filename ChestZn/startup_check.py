@@ -8,7 +8,7 @@
 """
 import os
 import shutil
-import subprocess
+from contextlib import closing
 from pathlib import Path
 from typing import Optional, Dict, Any
 
@@ -59,6 +59,16 @@ def check_encryption_key(force: bool = False) -> dict:
 
     try:
         key = crypto.load_key()
+    except getattr(crypto, "DPAPIUnavailableError", ()):
+        return {
+            "name": "Ключ шифрования",
+            "status": "error",
+            "severity": CRITICAL,
+            "message": "Защита Windows для ключа недоступна",
+            "hint": "Запустите Dotmark в исходном профиле Windows. Не удаляйте базу и .keyfile; "
+                    "если ошибка повторяется, передайте журнал администратору.",
+            "doc": "database.md",
+        }
     except crypto.KeyCorruptedError as e:
         return {
             "name": "Ключ шифрования",
@@ -121,7 +131,7 @@ def check_database(force: bool = False) -> dict:
             _CACHED_DB_CHECK = res
             return res
 
-        with db.get_conn() as conn:
+        with closing(db.connect_database(db_path)) as conn:
             conn.execute("SELECT 1").fetchone()
 
         res = {
@@ -186,7 +196,7 @@ def check_printer(force_refresh: bool = False) -> dict:
             "name": "Принтер",
             "status": "warning",
             "severity": WARNING,
-            "message": "Не подключён (все принтеры выключены)",
+            "message": "Подключённые принтеры не обнаружены",
             "hint": hint_text,
             "doc": "printer.md",
         }
@@ -220,7 +230,7 @@ def check_scanner(force_refresh: bool = False) -> dict:
             "status": "warning",
             "severity": WARNING,
             "message": "Не подключён (сканер не обнаружен)",
-            "hint": "Подключите USB-сканер штрихкодов или активируйте Bluetooth SPP / COM-порт.",
+            "hint": "Убедитесь, что сканер подключён и настроен. Нераспознанный COM-порт сам по себе не считается сканером.",
             "doc": "problems.md",
         }
     except Exception as e:
@@ -234,25 +244,65 @@ def check_scanner(force_refresh: bool = False) -> dict:
         }
 
 
+def find_ghostscript_console() -> Optional[str]:
+    """Match installer checks: Ghostscript registry entries, standard folders, PATH."""
+    if os.name != "nt":
+        return shutil.which("gs")
+
+    def console_in(folder):
+        for name in ("gswin64c.exe", "gswin32c.exe"):
+            candidate = folder / name
+            if candidate.is_file():
+                return str(candidate)
+        return None
+
+    import winreg
+
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            for key_path in (r"Software\GPL Ghostscript", r"Software\Artifex Ghostscript"):
+                access = winreg.KEY_READ | view
+                try:
+                    with winreg.OpenKey(hive, key_path, 0, access) as root:
+                        for index in range(winreg.QueryInfoKey(root)[0]):
+                            version = winreg.EnumKey(root, index)
+                            try:
+                                with winreg.OpenKey(root, version, 0, access) as key:
+                                    dll, _ = winreg.QueryValueEx(key, "GS_DLL")
+                                gs = console_in(Path(str(dll).strip().strip('"')).parent)
+                                if gs:
+                                    return gs
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+
+    dirs = [os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles"),
+            os.environ.get("ProgramFiles(x86)")]
+    for base in dict.fromkeys(value for value in dirs if value):
+        try:
+            for version in sorted((Path(base) / "gs").glob("gs*"), reverse=True):
+                gs = console_in(version / "bin")
+                if gs:
+                    return gs
+        except OSError:
+            continue
+    for value in os.environ.get("PATH", "").split(os.pathsep):
+        value = value.strip().strip('"')
+        if value and Path(value).is_absolute():
+            gs = console_in(Path(value))
+            if gs:
+                return gs
+    return None
+
+
 def check_ghostscript(force: bool = False) -> dict:
     """Проверка наличия Ghostscript (результат кэшируется в памяти, чтобы не вызывать subprocess повторно)."""
     global _CACHED_GS_CHECK
     if _CACHED_GS_CHECK is not None and not force:
         return _CACHED_GS_CHECK
 
-    gs = shutil.which("gswin64c") or shutil.which("gswin32c") or shutil.which("gs")
-
-    if not gs and os.name == "nt":
-        for base in [r"C:\Program Files\gs", r"C:\Program Files (x86)\gs"]:
-            if os.path.isdir(base):
-                for sub in sorted(os.listdir(base), reverse=True):
-                    for exe in ("gswin64c.exe", "gswin32c.exe"):
-                        candidate = os.path.join(base, sub, "bin", exe)
-                        if os.path.isfile(candidate):
-                            gs = candidate
-                            break
-                    if gs:
-                        break
+    gs = find_ghostscript_console()
 
     if gs:
         _CACHED_GS_CHECK = {
@@ -268,7 +318,7 @@ def check_ghostscript(force: bool = False) -> dict:
             "status": "warning",
             "severity": WARNING,
             "message": "Не найден",
-            "hint": "Ghostscript используется для разбора EPS-файлов с DataMatrix.",
+            "hint": "Необязательный компонент для PostScript/EPS. Штатные этикетки и GS1 DataMatrix работают без него.",
             "doc": "install-gs.md",
             "url": "https://www.ghostscript.com/releases/gsdnld.html",
             "url_label": "Скачать Ghostscript",
@@ -278,11 +328,14 @@ def check_ghostscript(force: bool = False) -> dict:
 
 def check_all(force_refresh: bool = False) -> list:
     """Вернуть список результатов всех проверок (< 0.1 мс из кэша в штатном режиме)."""
+    if force_refresh:
+        from device_discovery import _refresh_all_caches_sync
+        _refresh_all_caches_sync()
     return [
         check_encryption_key(force=force_refresh),
         check_database(force=force_refresh),
-        check_printer(force_refresh=force_refresh),
-        check_scanner(force_refresh=force_refresh),
+        check_printer(),
+        check_scanner(),
         check_ghostscript(force=force_refresh),
     ]
 

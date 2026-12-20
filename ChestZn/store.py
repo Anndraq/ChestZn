@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 import db
+from auth import NEW_ADMIN_PASSWORD_HINT, validate_new_admin_password
 
 
 class Store:
@@ -1397,7 +1398,8 @@ class Store:
         if len(self.audit) > 200:
             self.audit = self.audit[:200]
 
-    def query_audit(self, filters: dict = None, limit: int = 100, offset: int = 0):
+    @staticmethod
+    def _audit_filter(filters):
         filters = filters or {}
         where = []
         params = []
@@ -1425,8 +1427,22 @@ class Store:
             where.append("(gtin LIKE ? OR sn LIKE ?)")
             params.extend([s, s])
 
-        where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        return ("WHERE " + " AND ".join(where) if where else ""), params
 
+    def iter_audit_for_export(self, filters=None):
+        from contextlib import closing
+
+        where_sql, params = self._audit_filter(filters)
+        with closing(db.connect_database(db.DB_FILE)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            for row in conn.execute(
+                f"SELECT time, action, point, operator, gtin, sn, result, created_at "
+                f"FROM audit {where_sql} ORDER BY id DESC", params
+            ):
+                yield dict(row)
+
+    def query_audit(self, filters: dict = None, limit: int = 100, offset: int = 0):
+        where_sql, params = self._audit_filter(filters)
         with db.get_conn() as conn:
             total = conn.execute(
                 f"SELECT COUNT(*) AS c FROM audit {where_sql}", params
@@ -1589,8 +1605,8 @@ class Store:
 
     def create_initial_admin(self, password: str) -> dict:
         """Provision the first local administrator only, with an operator-chosen password."""
-        if not isinstance(password, str) or len(password) < 10 or not password.strip():
-            return {"ok": False, "info": "Пароль должен содержать не менее 10 символов."}
+        if not validate_new_admin_password(password):
+            return {"ok": False, "info": NEW_ADMIN_PASSWORD_HINT}
         pwd_hash, pwd_salt = self._hash_password(password)
         with db.get_conn() as conn:
             created = conn.execute(
@@ -1661,7 +1677,7 @@ class Store:
         return row["question"] if row else None
 
     def set_security_question(self, login: str, question: str, answer: str) -> bool:
-        if not login or not question or not answer:
+        if not login or not question or not question.strip() or not answer or len(answer.strip()) < 2:
             return False
 
         answer_norm = answer.strip().lower()
@@ -1711,8 +1727,8 @@ class Store:
     def change_password(self, login, old_password, new_password):
         if not login or not old_password or not new_password:
             return False, "Заполните все поля"
-        if len(new_password) < 6:
-            return False, "Новый пароль должен быть не короче 6 символов"
+        if not validate_new_admin_password(new_password):
+            return False, NEW_ADMIN_PASSWORD_HINT
 
         user = self.check_login(login, old_password)
         if not user:
@@ -1726,6 +1742,28 @@ class Store:
                 (h, s, login)
             )
         return True, "Пароль изменён"
+
+    def recover_password(self, login: str, answer: str, new_password: str):
+        if not validate_new_admin_password(new_password):
+            return False, NEW_ADMIN_PASSWORD_HINT
+        with db.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT q.answer_hash, q.answer_salt FROM security_questions q "
+                "JOIN users u ON u.login=q.login WHERE q.login=? AND u.active=1",
+                (login,),
+            ).fetchone()
+            if not row or not str(answer or "").strip():
+                return False, "Неверный ответ или восстановление не настроено"
+            actual, _ = self._hash_password(answer.strip().lower(), bytes.fromhex(row["answer_salt"]))
+            if actual != row["answer_hash"]:
+                return False, "Неверный ответ или восстановление не настроено"
+            value, salt = self._hash_password(new_password)
+            count = conn.execute(
+                "UPDATE users SET password_hash=?, password_salt=? WHERE login=? AND active=1",
+                (value, salt, login),
+            ).rowcount
+        return (True, "Пароль изменён") if count == 1 else (False, "Не удалось сохранить пароль")
 
     def list_users(self) -> list:
         with db.get_conn() as conn:

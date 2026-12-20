@@ -23,33 +23,24 @@ def _sheets(path):
         book.close()
 
 
-def _rows(path, sheet):
+def _rows(path, sheet, header=1):
     if Path(path).suffix.lower() == ".csv":
         data = Path(path).read_bytes()
         try:
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError:
             text = data.decode("cp1251")
-        try:
-            dialect = csv.Sniffer().sniff(text[:8192], delimiters=";,\t")
-        except csv.Error:
-            from importer import _detect_delimiter
-            yield from csv.reader(io.StringIO(text, newline=""), delimiter=_detect_delimiter(text.partition("\n")[0]))
-        else:
-            yield from csv.reader(io.StringIO(text, newline=""), dialect)
+        from importer import _detect_delimiter
+        # Pass the full text: the selected header can be beyond the first 8 KiB.
+        delimiter = _detect_delimiter(text, header)
+        yield from csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
         return
     from openpyxl import load_workbook
+    from product_catalog import excel_cell_value
     book = load_workbook(path, read_only=True, data_only=True)
     try:
         for row in book[sheet].iter_rows():
-            values = []
-            for cell in row:
-                value = cell.value
-                number_format = cell.number_format or ""
-                if type(value) is int and value >= 0 and re.fullmatch(r"0{2,}", number_format):
-                    value = str(value).zfill(len(number_format))
-                values.append(value)
-            yield tuple(values)
+            yield tuple(excel_cell_value(cell) for cell in row)
     finally:
         book.close()
 
@@ -65,7 +56,7 @@ def _text(value):
 def marking_code(value):
     if not isinstance(value, str):
         return "", {}
-    raw = re.sub(r"_x001d_", "\x1d", value.strip("\r\n"), flags=re.IGNORECASE)
+    raw = re.sub(r"_x001d_", "\x1d", value.strip(" \t\r\n"), flags=re.IGNORECASE)
     raw = raw.removeprefix("]d2")
     if not re.match(r"^01[0-9]{14}21[^\x1d\r\n]+", raw):
         return "", {}
@@ -92,8 +83,8 @@ def workbook_has_marking_codes(path):
 def mapped_rows(path, sheet, header, code_column, key_column, fields, *, preserve_columns=False):
     """Вернуть только строки с валидным выбранным кодом/ключом, сохраняя GS."""
     records, rejected = [], 0
-    tail = islice(_rows(path, sheet), header - 1, None)
-    headings = next(tail, ())
+    tail = islice(_rows(path, sheet, header), max(0, header - 1), None)
+    headings = next(tail, ()) if header else ()
     for row in tail:
         if not any(_text(value) for value in row):
             continue
@@ -176,10 +167,11 @@ class MappingDialog(QDialog):
         self._refresh()
 
     def _refresh(self):
-        from product_catalog import ALIASES, normalize_field_key
+        from product_catalog import ALIASES, normalize_field_key, unique_field_keys
         from PySide6.QtCore import Qt
         header = self.header.value()
-        items = list(islice(_rows(self.path, self.sheet.currentData()), max(0, header - 1), max(0, header - 1) + 25))
+        start = max(0, header - 1)
+        items = list(islice(_rows(self.path, self.sheet.currentData(), header), start, start + 25))
         labels = items.pop(0) if header and items else ()
         width = max((len(row) for row in [labels, *items]), default=0)
         self.preview.setRowCount(1 + min(7, len(items)))
@@ -190,23 +182,17 @@ class MappingDialog(QDialog):
         self.code.addItem("Выберите столбец", None)
         self.key.addItem("Выберите столбец" if self.catalog else "Нет", None)
         found_key = None
-        names = []
         aliases = dict(ALIASES, состав="composition", заказ="order", партия="order")
-        for index in range(width):
-            name = _text(labels[index]) if index < len(labels) else ""
+        names = [_text(labels[index]) if index < len(labels) else "" for index in range(width)]
+        keys = [aliases.get(name.lower(), normalize_field_key(name)) for name in names]
+        reserved = {"gtin", "code", "shk", "sn", "serial", "\u043a\u043e\u0434_\u043c\u0430\u0440\u043a\u0438\u0440\u043e\u0432\u043a\u0438"}
+        keys = unique_field_keys([key if key not in reserved else "" for key in keys])
+        for index, (name, key) in enumerate(zip(names, keys)):
             caption = f"{index + 1} · {name}" if name else f"Столбец {index + 1}"
             self.code.addItem(caption, index)
             self.key.addItem(caption, index)
             if aliases.get(name.lower()) == "gtin" and found_key is None:
                 found_key = index
-            key = aliases.get(name.lower(), normalize_field_key(name))
-            if key in ("gtin", "код_маркировки", "code", "shk", "sn", "serial"):
-                key = ""
-            original, number = key, 2
-            while key and key in names:
-                key = f"{original}_{number}"
-                number += 1
-            names.append(key)
             self.preview.setItem(0, index, QTableWidgetItem(key))
             for row_index, row in enumerate(items[:7], 1):
                 item = QTableWidgetItem(_text(row[index]) if index < len(row) else "")

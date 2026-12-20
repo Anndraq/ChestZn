@@ -87,7 +87,6 @@ def _exercise_screens(profile):
             original_result(target, result)
 
         for name, stub in (
-            ("_run_auto_backup_on_startup", lambda self: None),
             ("_get_live_connected_devices", staticmethod(lambda: [])),
             ("_on_dashboard_metrics_ready", tracked_result),
         ):

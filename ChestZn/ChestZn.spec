@@ -10,6 +10,11 @@ import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all
 
+sys.path.insert(0, SPECPATH)
+from release_build import check_environment, check_sqlcipher, version_resource
+
+check_environment()
+check_sqlcipher()
 block_cipher = None
 
 # Сбор всех необходимых модулей и плагинов PySide6 (стили, платформы, qwindows.dll)
@@ -38,12 +43,7 @@ hidden_imports = [
     'concurrent.futures',
 ] + pyside6_hidden
 
-for opt_mod in ('sqlcipher3', 'cryptography'):
-    try:
-        __import__(opt_mod)
-        hidden_imports.append(opt_mod)
-    except ImportError:
-        pass
+hidden_imports += ['sqlcipher3', 'sqlcipher3.dbapi2', 'cryptography']
 
 asset_files = [('ui_icons', 'ui_icons')]
 for asset in ('app.ico', 'logo.png', 'brand_header.png', 'installer_banner.png'):
@@ -51,7 +51,7 @@ for asset in ('app.ico', 'logo.png', 'brand_header.png', 'installer_banner.png')
         asset_files.append((asset, '.'))
 
 # Embed only operator-facing manuals, never developer audits or local data.
-guide_names = ('README.md', 'requirements.md', 'install-gs.md', 'admin.md', 'operator.md', 'printer.md', 'problems.md', 'database.md', 'backup.md')
+guide_names = ('README.md', 'requirements.md', 'install-gs.md', 'admin.md', 'operator.md', 'printer.md', 'problems.md', 'database.md', 'backup.md', 'network-upgrade.md')
 for name in guide_names:
     guide = Path('docs') / name
     if guide.is_file():
@@ -98,5 +98,6 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     uac_admin=False,
+    version=version_resource(),
     icon='app.ico',
 )

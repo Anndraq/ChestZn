@@ -4,7 +4,7 @@
 """
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QCheckBox, QFormLayout
+    QPushButton, QMessageBox, QFormLayout
 )
 from PySide6.QtCore import Qt
 
@@ -27,7 +27,8 @@ class EditPointDialog(QDialog):
         v.setSpacing(12)
 
         title = QLabel(title_text)
-        title.setStyleSheet("font-size:16px; font-weight:700; color:#f8fafc;")
+        title.setTextFormat(Qt.PlainText)
+        title.setStyleSheet("font-size:16px; font-weight:700;")
         v.addWidget(title)
 
         form = QFormLayout()
@@ -70,6 +71,7 @@ class EditPointDialog(QDialog):
         p_id = self.id_edit.text().strip().upper()
         name = self.name_edit.text().strip()
         if not p_id or not name:
+            QMessageBox.warning(self, "Точка", "Укажите код точки и название.")
             return
 
         self.result_data = {
@@ -95,7 +97,8 @@ class EditComputerDialog(QDialog):
         v.setSpacing(12)
 
         title = QLabel(f"Компьютер поста: {point_name}")
-        title.setStyleSheet("font-size:15px; font-weight:700; color:#f8fafc;")
+        title.setTextFormat(Qt.PlainText)
+        title.setStyleSheet("font-size:15px; font-weight:700;")
         v.addWidget(title)
 
         form = QFormLayout()

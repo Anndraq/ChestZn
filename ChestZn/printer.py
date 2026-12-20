@@ -391,15 +391,13 @@ def resolve_label_field_values(
     code: str, cfg: Optional[Dict[str, Any]] = None, *, identity: Optional[Tuple[str, str]] = None,
 ) -> Dict[str, str]:
     """Collect fields for this code and queued job only, independent of the screen's active order."""
-    from datetime import datetime
     import db
+    from label_text_layout import label_field_values
     from product_catalog import load_fields
 
     cfg = cfg or {}
     gtin, sn = identity if identity is not None else _marking_identity(code)
     shk = str(cfg.get("barcode") or cfg.get("shk") or "").strip()
-    prod_name = str(cfg.get("product_name") or cfg.get("title") or cfg.get("name_ru") or "").strip()
-
     with db.get_conn() as conn:
         record = conn.execute("SELECT label_fields FROM pool_codes WHERE code=?", (code,)).fetchone()
         if not shk:
@@ -410,47 +408,15 @@ def resolve_label_field_values(
             if mapping:
                 shk = str(mapping[0] or "").strip()
 
-    fields = json.loads(record[0]) if record and record[0] is not None else load_fields(gtin)
-    prod_name = str(fields.get("name_ru") or fields.get("name") or prod_name).strip()
-    values: Dict[str, str] = {
-        "gtin": gtin,
-        "shk": shk,
-        "sn": sn,
-        "serial": sn,
-        "name": prod_name,
-        "name_ru": prod_name,
-        "date": datetime.now().strftime("%d.%m.%Y"),
-        "qty": "1 шт.",
-    }
-    for k, v in cfg.items():
-        if isinstance(v, (str, int, float)) and k.lower() not in values:
-            values[k.lower()] = str(v)
-    # Excel template columns may share these names, but cannot replace label identity.
-    values.update({k: v for k, v in fields.items() if k not in {"gtin", "shk", "sn", "serial", "name", "name_ru"}})
-    return values
+    fields = load_fields(gtin)
+    if record and record[0]:
+        fields.update(json.loads(record[0]))
+    return label_field_values(gtin=gtin, sn=sn, shk=shk, product_fields=fields, defaults=cfg)
 
 
 def _format_field_text(f: Dict[str, Any], field_values: Dict[str, str]) -> str:
-    """Формирует итоговую строку текстового поля шаблона точно так же, как в LabelPreviewWidget."""
-    fname = str(f.get("name") or "").strip()
-    fname_l = fname.lower()
-    flabel = str(f.get("label") or "").strip()
-    if f.get("static_text"):
-        return flabel
-    val = str(field_values.get(fname_l) or "").strip()
-
-    if fname_l in ("name", "name_ru"):
-        return val or flabel
-    if flabel and val:
-        return f"{flabel}: {val}"
-    if val:
-        return val
-    if "{" in flabel and "}" in flabel:
-        try:
-            return flabel.format_map({k: str(v) for k, v in field_values.items()})
-        except Exception:
-            pass
-    return flabel
+    from label_text_layout import format_field_text
+    return format_field_text(f, field_values)
 
 
 # ==============================================================================
@@ -705,7 +671,7 @@ def render_template_section_to_qimage(
     """
     from PySide6.QtCore import Qt, QRect
     from PySide6.QtGui import QImage, QPainter, QColor
-    from label_text_layout import draw_text_frame, layout_text, text_bounds
+    from label_text_layout import draw_text_frame, field_frame, label_size_dots, text_bounds
     from barcode import render_datamatrix
 
     if section.get("group_label"):
@@ -717,8 +683,7 @@ def render_template_section_to_qimage(
     dpi = int(section.get("dpi") or 203)
     fields = section.get("fields") or []
 
-    w_dots = max(60, int(round(w_mm / 25.4 * dpi)))
-    h_dots = max(60, int(round(h_mm / 25.4 * dpi)))
+    w_dots, h_dots = label_size_dots(w_mm, h_mm, dpi)
     sm_dots = max(2, int(round(1.0 / 25.4 * dpi)))
 
     img = QImage(w_dots, h_dots, QImage.Format_RGB32)
@@ -760,12 +725,7 @@ def render_template_section_to_qimage(
         if not text_str:
             continue
 
-        x_dots = int(f.get("x", 16))
-        y_dots = int(f.get("y", 16))
-        saved_w_dots = int(f["width"]) if ("width" in f and f["width"] is not None) else None
-        saved_h_dots = int(f["height"]) if ("height" in f and f["height"] is not None) else None
-
-        frame = layout_text(text_str, f, x_dots, y_dots, bounds, dpi, saved_w_dots, saved_h_dots)
+        frame = field_frame(text_str, f, bounds, dpi)
         if not frame.fits:
             painter.end()
             raise ValueError(f"Текст поля «{f.get('label') or f.get('name')}» не помещается в рамку даже при 6 pt. Увеличьте рамку в шаблоне.")
@@ -982,15 +942,27 @@ def _send_raw_bytes_to_printer(pr_name: str, pr_ip: str, pr_port: int, raw_paylo
         win32print.ClosePrinter(h)
 
 
+def _configured_language(cfg, name, ip):
+    lang = str(cfg.get("printer_lang") or cfg.get("lang") or "auto").strip().lower()
+    if lang == "auto":
+        return detect_language(name) if name else ("tspl" if ip else "windows")
+    return "windows" if lang == "gdi" else lang
+
+
+def _windows_raw_conflict():
+    return {"ok": False, "error_code": "INVALID_PRINTER_ROUTE",
+            "info": "\u0414\u043b\u044f \u0440\u0435\u0436\u0438\u043c\u0430 Windows \u0432\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u043e\u0447\u0435\u0440\u0435\u0434\u044c \u043f\u0440\u0438\u043d\u0442\u0435\u0440\u0430 \u0438 \u0443\u0431\u0435\u0440\u0438\u0442\u0435 IP-\u0430\u0434\u0440\u0435\u0441 \u043f\u0440\u044f\u043c\u043e\u0439 \u043f\u0435\u0447\u0430\u0442\u0438."}
+
+
 def print_pallet_label(code, cfg):
     """Отправить общую этикетку через ту же очередь и транспорт принтера."""
     name = str(cfg.get("printer_name") or "").strip()
     ip = str(cfg.get("printer_ip") or "").strip()
     section = {"w": float(cfg.get("label_width_mm") or 58), "h": float(cfg.get("label_height_mm") or 40),
                "dpi": int(cfg.get("dpi") or 203), "group_label": cfg["group_label"]}
-    lang = str(cfg.get("printer_lang") or "auto").lower()
-    if lang == "auto":
-        lang = detect_language(name) if name else "tspl"
+    lang = _configured_language(cfg, name, ip)
+    if lang == "windows" and ip:
+        return _windows_raw_conflict()
     if lang in ("windows", "ezpl") and name and not ip:
         return _print_sections_via_windows_gdi(name, code, [section], {})
     if lang not in ("zpl", "tspl"):
@@ -1019,6 +991,8 @@ def print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs)
 
     pr_name = (cfg.get("printer_name") or cfg.get("name") or "").strip()
     pr_ip = (cfg.get("printer_ip") or cfg.get("ip") or "").strip()
+    if pr_ip and _configured_language(cfg, pr_name, pr_ip) == "windows":
+        return _windows_raw_conflict()
     pr_port = int(cfg.get("printer_port") or cfg.get("port") or 9100)
     is_conn = cfg.get("connected", True) and cfg.get("online", True)
 
@@ -1064,13 +1038,11 @@ def print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs)
         }
         sections = [primary_section]
         copies = max(1, int(cfg.get("copies") or 1))
-        lang = str(cfg.get("printer_lang") or cfg.get("lang") or "auto").lower().strip()
-        if lang == "auto":
-            lang = detect_language(pr_name) if pr_name else ("tspl" if pr_ip else "windows")
+        lang = _configured_language(cfg, pr_name, pr_ip)
 
         # 3. Если выбран режим Windows-драйвера (или auto определил GDI-принтер) и печать локальная:
         #    рендерим макет 1-в-1 как в LabelPreviewWidget и отправляем через QPrinter
-        if lang == "windows" and not pr_ip:
+        if lang == "windows":
             res_gdi = _print_sections_via_windows_gdi(
                 printer_name=pr_name,
                 code=code,

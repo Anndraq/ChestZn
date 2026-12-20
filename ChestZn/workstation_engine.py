@@ -1579,6 +1579,8 @@ def install_global_print_router(config_path: str = "devices_config.json"):
         fixed_printer = bool(cfg_copy.pop("_fixed_printer", False))
         engine = _ENGINE_INSTANCE
         if engine is not None:
+            if engine._shutdown_started is not None and not already_verified_cz:
+                return {"ok": False, "error_code": "SHUTTING_DOWN", "info": "Dotmark завершает работу."}
             hint = str(cfg_copy.get("_scanner_key") or cfg_copy.get("com_port") or "").strip().upper()
             _, route, error = (engine.print_readiness(hint) if hint not in ("", "РУЧНОЙ ВВОД")
                                 else engine._print_readiness_for_target(cfg_copy))
@@ -1750,12 +1752,23 @@ class DevicePairConfig:
         self.errors_count = 0
         self.last_barcode = ""
         self.last_status = "Ожидание сканирования"
+        self.scanner_online = None
         self.last_active_time = 0.0
 
 
 # ---------------------------------------------------------------------------
 # 6. ПОТОК ЧТЕНИЯ СКАНЕРА (_ScannerWorkerThread)
 # ---------------------------------------------------------------------------
+
+def _tcp_scanner_endpoint(host, port=9100):
+    host = str(host or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", host or ""):
+        raise ValueError("Укажите IPv4-адрес или имя TCP-сканера.")
+    port = int(port)
+    if not 1 <= port <= 65535:
+        raise ValueError("Порт TCP-сканера должен быть от 1 до 65535.")
+    return host, port
+
 
 class _ScannerWorkerThread(QThread):
     """
@@ -1772,11 +1785,9 @@ class _ScannerWorkerThread(QThread):
         self._running = True
         self._stop_requested = threading.Event()
 
-    def stop(self):
+    def request_stop(self):
         self._running = False
         self._stop_requested.set()
-        if hasattr(self, "wait"):
-            self.wait(1000)
 
     def run(self):
         stype = self.pair_cfg.scanner_type.lower()
@@ -1837,7 +1848,7 @@ class _ScannerWorkerThread(QThread):
                         if code_str:
                             self._dispatch_barcode(code_str)
 
-                    time.sleep(0.01)
+                    self._stop_requested.wait(0.01)
 
             except Exception as e:
                 if self._running:
@@ -1857,12 +1868,13 @@ class _ScannerWorkerThread(QThread):
             self._stop_requested.wait(2.0)
 
     def _run_tcp_loop(self):
-        host = self.pair_cfg.scanner_port
-        port = 9100
-        if ":" in host:
-            parts = host.split(":")
-            host = parts[0]
-            port = int(parts[1])
+        endpoint = self.pair_cfg.scanner_port.strip()
+        host, sep, port = endpoint.rpartition(":")
+        try:
+            host, port = _tcp_scanner_endpoint(host if sep else endpoint, port if sep else 9100)
+        except (TypeError, ValueError) as exc:
+            self.status_changed.emit(self.pair_id, f"Ошибка настройки TCP: {exc}", False)
+            return
 
         while self._running:
             sock = None
@@ -1886,6 +1898,8 @@ class _ScannerWorkerThread(QThread):
                     if not data:
                         if buf.strip():
                             self._dispatch_barcode(buf.decode("utf-8", errors="replace").strip())
+                        self.status_changed.emit(self.pair_id, f"Соединение с {host}:{port} закрыто", False)
+                        self._stop_requested.wait(0.5)
                         break
                     *frames, buf = re.split(br"[\r\n]+", buf + data)
                     for frame in frames:
@@ -1894,29 +1908,32 @@ class _ScannerWorkerThread(QThread):
             except Exception as e:
                 if self._running:
                     self.status_changed.emit(self.pair_id, f"Ошибка TCP {host}: {e}", False)
-                    time.sleep(3.0)
+                    self._stop_requested.wait(3.0)
             finally:
                 if sock:
                     sock.close()
 
     def _dispatch_barcode(self, raw_code: str):
         # Один завершённый кадр — одно событие. Одинаковый ШК бывает на разных товарах.
-        self.barcode_received.emit(self.pair_id, raw_code, uuid4().hex)
+        if not self._stop_requested.is_set():
+            self.barcode_received.emit(self.pair_id, raw_code, uuid4().hex)
 
 
 class _PrintJobTask(QRunnable):
-    def __init__(self, job, finished, route_error="", check_route=None):
+    def __init__(self, job, finished, route_error="", check_route=None, *, completion=None, defer_completion=None):
         super().__init__()
         self.job = job
         self.finished = finished
         self.route_error = route_error
         self.check_route = check_route
+        self.completion = completion
+        self.defer_completion = defer_completion
 
-    def run(self):
+    def _send(self):
         from printer import print_code
 
         job = self.job
-        uncertain = False
+        send_started = False
         try:
             config = json.loads(job["print_config"])
             config.update(
@@ -1925,29 +1942,43 @@ class _PrintJobTask(QRunnable):
             )
             route_error = self.route_error or (self.check_route(job) if self.check_route else "")
             if route_error:
-                result = {"ok": False, "info": route_error}
-            elif config.get("group_label"):
+                return False, route_error, False, True
+            if config.get("group_label"):
                 from printer import print_pallet_label
                 device = find_windows_printer(config["printer_name"]) if config.get("printer_name") else None
                 if not config.get("printer_ip") and not (device and device.get("online")):
-                    result = {"ok": False, "info": "Принтер палет недоступен."}
-                else:
-                    result = print_pallet_label(job["cz_code"], config)
+                    return False, "Принтер палет недоступен.", False, True
+                send_started = True
+                result = print_pallet_label(job["cz_code"], config)
             else:
+                send_started = True
                 result = print_code(job["cz_code"], config)
-            success = bool(result.get("ok"))
-            message = str(result.get("info") or "")
             uncertain = bool(result.get("uncertain"))
+            # Only explicit pre-transport failures prove it is safe to move the same code.
+            known_unsent = not uncertain and result.get("error_code") in (
+                "PRINTER_OFFLINE", "PRINTER_ROUTE", "NET_ERROR",
+            )
+            return bool(result.get("ok")), str(result.get("info") or ""), uncertain, known_unsent
         except Exception as exc:
             logger.exception("Ошибка отправки задания печати %s", job["id"])
-            success, message = False, str(exc)
+            return False, str(exc), send_started, not send_started
+
+    def run(self):
+        # A retry of the database write starts here with the captured result.
+        # The transport is only called on the first attempt.
+        outcome = self.completion if self.completion is not None else self._send()
+        success, message, uncertain, known_unsent = outcome
         try:
             if uncertain:
-                updated = print_jobs.mark_uncertain(job["id"], message)
+                updated = print_jobs.mark_uncertain(self.job["id"], message)
+            elif known_unsent:
+                updated = print_jobs.finish(self.job["id"], success, message, known_unsent=True)
             else:
-                updated = print_jobs.finish(job["id"], success, message)
+                updated = print_jobs.finish(self.job["id"], success, message)
         except Exception:
-            logger.exception("Не удалось сохранить результат печати %s", job["id"])
+            logger.exception("Не удалось сохранить результат печати %s", self.job["id"])
+            if self.defer_completion:
+                self.defer_completion(self.job, outcome)
             return
         if updated:
             self.finished.emit(updated)
@@ -1974,6 +2005,10 @@ class WorkstationEngine(QObject):
         self.store = store_instance
         self.pairs: Dict[int, DevicePairConfig] = {}
         self.threads: Dict[int, _ScannerWorkerThread] = {}
+        self._shutdown_started = None
+        self._shutdown_warning = ""
+        self._completion_lock = threading.Lock()
+        self._pending_completions = {}
         self.thread_pool = QThreadPool(self)
         self.thread_pool.setMaxThreadCount(max(10, self.thread_pool.maxThreadCount()))
 
@@ -2164,7 +2199,7 @@ class WorkstationEngine(QObject):
             except Exception as e:
                 logger.error("Ошибка загрузки пар из %s: %s", p, e)
 
-        # Дополнительно подгружаем активные COM-сканеры из базы Store, если они были настроены в дереве Устройств
+        # Подгружаем активные COM/TCP-сканеры этого ПК, настроенные в дереве устройств.
         if self.store is not None and hasattr(self.store, "list_computers"):
             try:
                 existing_ports = {pair.scanner_port.upper() for pair in self.pairs.values() if pair.scanner_port}
@@ -2178,22 +2213,32 @@ class WorkstationEngine(QObject):
                 for comp in computers:
                     printers = {pr["id"]: pr for pr in self.store.list_printers_for_computer(comp["id"])}
                     for sc in self.store.list_scanners_for_computer(comp["id"]):
-                        com_p = (sc.get("com_port") or "").strip()
+                        if not sc.get("enabled", True):
+                            continue
+                        scanner_type = str(sc.get("connect_type") or "usb-com").strip().lower()
+                        endpoint = str(sc.get("com_port") or "").strip()
+                        if scanner_type == "tcp":
+                            try:
+                                host, port = _tcp_scanner_endpoint(sc.get("ip"), sc.get("port") or 9100)
+                            except (TypeError, ValueError):
+                                logger.warning("Некорректно настроен TCP-сканер %s", sc.get("name") or "")
+                                continue
+                            endpoint = f"{host}:{port}"
                         route = printers.get(sc.get("printer_id"), {})
-                        if sc.get("enabled", True) and com_p and com_p.upper() not in existing_ports:
-                            pid = len(self.pairs) + 1
+                        if endpoint and endpoint.upper() not in existing_ports:
+                            pid = max(self.pairs, default=0) + 1
                             self.register_pair(DevicePairConfig(
                                 pair_id=pid,
                                 name=sc.get("name", f"Пост #{pid}"),
-                                scanner_type=sc.get("connect_type", "usb-com"),
-                                scanner_port=com_p,
+                                scanner_type=scanner_type,
+                                scanner_port=endpoint,
                                 printer_name=route.get("name") or "",
                                 printer_ip=route.get("ip") or "",
                                 printer_port=route.get("port") or 9100,
                                 printer_lang=route.get("lang") or "auto",
                                 enabled=True
                             ))
-                            existing_ports.add(com_p.upper())
+                            existing_ports.add(endpoint.upper())
             except Exception as e:
                 logger.debug("Ошибка чтения сканеров из Store: %s", e)
 
@@ -2302,6 +2347,9 @@ class WorkstationEngine(QObject):
         return self._print_dispatch_error(job)
 
     def _print_dispatch_error(self, job):
+        point = job.get("point_id")
+        if point and point != getattr(self.store, "current_point", None):
+            return "Задание относится к другой точке. Проверьте назначение этого ПК."
         try:
             config = json.loads(job["print_config"])
         except (ValueError, TypeError):
@@ -2378,9 +2426,10 @@ class WorkstationEngine(QObject):
         """
         Запуск изолированных потоков для всех активных сканеров.
         """
-        self.load_pairs_from_config("devices_config.json")
+        if self._shutdown_started is not None:
+            return
         self.stop_all()
-
+        self.load_pairs_from_config("devices_config.json")
         for cfg in self.pairs.values():
             if cfg.enabled and cfg.scanner_type != "usb-hid":
                 self._start_scanner_thread(cfg)
@@ -2389,16 +2438,66 @@ class WorkstationEngine(QObject):
         except Exception:
             pass
 
-    def stop_all(self):
-        """Корректная остановка всех потоков оборудования"""
-        for pair_id, th in self.threads.items():
-            th.stop()
+    def _request_scanner_stop(self):
+        for thread in self.threads.values():
+            thread.request_stop()
+
+    def _release_scanner_threads(self):
+        for thread in self.threads.values():
+            thread.deleteLater()
         self.threads.clear()
-        logger.info("Все потоки оборудования остановлены")
+
+    def stop_all(self):
+        """При замене конфигурации дождаться освобождения устройства старым потоком."""
+        self._request_scanner_stop()
+        for thread in self.threads.values():
+            thread.wait()
+        self._release_scanner_threads()
+
+    def begin_shutdown(self):
+        """Остановить приём новых заданий, не блокируя поток интерфейса."""
+        if self._shutdown_started is not None:
+            return
+        self._shutdown_started = time.monotonic()
+        for name in ("_print_queue_timer", "_printer_watcher_timer"):
+            timer = getattr(self, name, None)
+            if timer is not None:
+                timer.stop()
+        self._request_scanner_stop()
+
+    def shutdown_ready(self):
+        """Qt may close the window only after scanner and print workers have exited."""
+        global _ENGINE_INSTANCE
+        if self._shutdown_started is None:
+            return False
+        retry_allowed = time.monotonic() - self._shutdown_started < 8
+        if retry_allowed:
+            self._retry_print_completions()
+        if any(not thread.isFinished() for thread in self.threads.values()) or self.thread_pool.activeThreadCount():
+            return False
+        with self._completion_lock:
+            unsaved = len(self._pending_completions)
+        if unsaved and retry_allowed:
+            return False
+        if unsaved:
+            self._shutdown_warning = (
+                f"Не удалось сохранить результат {unsaved} заданий печати. При следующем запуске "
+                "проверьте физические этикетки и очередь в «Заданиях печати». Повтора без проверки не будет."
+            )
+            logger.error("%s", self._shutdown_warning)
+        self._release_scanner_threads()
+        if _ENGINE_INSTANCE is self:
+            _ENGINE_INSTANCE = None
+        return True
+
+    def shutdown_warning(self):
+        return self._shutdown_warning
 
     @Slot(int, str, str)
     def handle_incoming_scan(self, pair_id: int, scanned_barcode: str, event_id=None):
         """Поставить скан отдельного COM/TCP-поста в очередь без общего поля ввода."""
+        if self._shutdown_started is not None:
+            return
         pair = self.pairs.get(pair_id)
         if not pair:
             return
@@ -2461,6 +2560,8 @@ class WorkstationEngine(QObject):
             return {"ok": True, "pallet": True, "pallet_code": code,
                     "info": f"Палета №{pallet['number']} · {pallet['name']}"}
         if isinstance(self, WorkstationEngine):
+            if self._shutdown_started is not None:
+                return {"ok": False, "error_code": "SHUTTING_DOWN", "info": "Dotmark завершает работу."}
             identity = getattr(self.store, "local_point", None)
             if identity is not None and not identity.point_id:
                 return {"ok": False, "error_code": "NO_POINT",
@@ -2550,6 +2651,8 @@ class WorkstationEngine(QObject):
     def enqueue_reprints(self, items, config, *, scanner_key=None):
         import db
 
+        if self._shutdown_started is not None:
+            return 0
         key, route, error = (self.print_readiness(scanner_key) if scanner_key
                              else self._print_readiness_for_target(config))
         if error or print_jobs.printer_target(config) != print_jobs.printer_target(route):
@@ -2572,15 +2675,61 @@ class WorkstationEngine(QObject):
         self.pump_print_queue()
         return len(items)
 
+    def replacement_route_for_job(self, job):
+        if self._shutdown_started is not None or not print_jobs.is_known_unsent(job):
+            return {}, ""
+        point = job["point_id"]
+        if not point or point != getattr(self.store, "current_point", None):
+            return {}, "Задание относится к другой точке. Проверьте назначение этого ПК."
+        config = json.loads(job["print_config"])
+        if config.get("group_label"):
+            from aggregation import label_profile
+            try:
+                route = label_profile(point)
+            except (TypeError, ValueError):
+                return {}, "Не удалось загрузить настройку принтера палет."
+            error = self.pallet_readiness(route) if route else "Назначьте новый принтер палет."
+        else:
+            _, route, error = self.print_readiness(job["scanner_id"])
+        if error:
+            return {}, error
+        target = print_jobs.printer_target(route)
+        if not target or target == job["printer_id"]:
+            return {}, ""
+        return route, ""
+
+    def _defer_print_completion(self, job, outcome):
+        # Owned by this live engine, not inferred from a PID. Keep the outcome even
+        # if SQLite briefly cannot record it. Do not put the job back in the send queue.
+        with self._completion_lock:
+            self._pending_completions[job["id"]] = (job, outcome, time.monotonic() + 1)
+
+    def _retry_print_completions(self):
+        now = time.monotonic()
+        with self._completion_lock:
+            due = [key for key, entry in self._pending_completions.items() if entry[2] <= now]
+            entries = [self._pending_completions.pop(key) for key in due]
+        for job, outcome, _ in entries:
+            self.thread_pool.start(_PrintJobTask(job, self.print_job_finished, completion=outcome,
+                                                 defer_completion=self._defer_print_completion))
+
+    def is_saving_print_result(self, job_id):
+        with self._completion_lock:
+            return job_id in self._pending_completions
+
     @Slot()
     def pump_print_queue(self):
+        if self._shutdown_started is not None:
+            return
         try:
+            self._retry_print_completions()
             for printer_id in print_jobs.ready_printers():
                 job = print_jobs.take_next(printer_id)
                 if job:
                     # A task waiting for a free thread may outlive a change of operator or binding.
                     self.thread_pool.start(_PrintJobTask(job, self.print_job_finished,
-                                                         check_route=self.job_print_error))
+                                                         check_route=self.job_print_error,
+                                                         defer_completion=self._defer_print_completion))
         except Exception:
             logger.exception("Не удалось запустить очередь печати")
 
@@ -2617,8 +2766,11 @@ class WorkstationEngine(QObject):
         self.pump_print_queue()
 
     def _on_scanner_status_changed(self, pair_id: int, text: str, is_alive: bool):
+        if self._shutdown_started is not None:
+            return
         pair = self.pairs.get(pair_id)
         if pair:
+            pair.scanner_online = bool(is_alive)
             pair.last_status = text
             self._notify_pair_update(pair_id)
 

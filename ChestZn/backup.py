@@ -4,6 +4,8 @@
 - Автоматическое удаление старых бэкапов: раз в полгода (удаляются бэкапы старше 6 месяцев = 180 дней).
 """
 import os
+import threading
+from uuid import UUID, uuid4
 from contextlib import closing
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -34,6 +36,9 @@ MAX_BACKUPS = 50
 AUTO_BACKUP_INTERVAL_DAYS = 14
 AUTO_BACKUP_INTERVAL_HOURS = AUTO_BACKUP_INTERVAL_DAYS * 24  # 336 часов (2 недели)
 BACKUP_RETENTION_DAYS = 180  # 6 месяцев (полгода)
+
+_RESTORE_REQUEST_KEY = "staged_restore_request"
+_RESTORE_RECEIPT_KEY = "last_applied_restore_request"
 
 
 def ensure_backup_dir() -> Path:
@@ -66,12 +71,18 @@ def _copy_database(source, target):
     source.backup(target, progress=check_lock)
 
 
-def _save_snapshot(source, target):
+def _save_snapshot(source, target, *, restore_request=None):
     """SQLite включает подтверждённые записи WAL в снимок даже при активных читателях."""
     with TemporaryDirectory(dir=target.parent) as folder:
         snapshot = Path(folder) / "snapshot.db"
         with closing(db.connect_database(snapshot)) as dest:
             _copy_database(source, dest)
+            if restore_request is not None:
+                dest.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
+                    (_RESTORE_REQUEST_KEY, restore_request),
+                )
+                dest.commit()
         with closing(db.connect_database(snapshot)) as check:
             _check_snapshot(check)
         snapshot.rename(target)
@@ -278,34 +289,320 @@ def auto_backup_if_needed(
     return result
 
 
-def restore_backup(backup_path: str) -> Dict[str, Any]:
-    """
-    Восстановить БД из выбранного бэкапа.
-    Текущая БД предварительно сохраняется как chestzn_before_restore_*.db.
-    """
-    src_path = Path(backup_path)
-    if not src_path.is_file():
-        log.error("Восстановление: файл не найден (%s)", backup_path)
-        return {"ok": False, "info": "Файл бэкапа не найден"}
+# The lock is shared by all Dotmark processes for this profile for their full
+# lifetime. The lock file is never deleted: Windows releases the OS lock on exit.
+_PROFILE_LOCK = None
+_PROFILE_LOCK_GUARD = threading.Lock()
 
-    target_db = get_db_path()
+
+def acquire_profile_lock() -> bool:
+    global _PROFILE_LOCK
+    with _PROFILE_LOCK_GUARD:
+        if _PROFILE_LOCK is not None:
+            return True
+        handle = None
+        try:
+            APP_DIR.mkdir(parents=True, exist_ok=True)
+            handle = (APP_DIR / ".dotmark-instance.lock").open("a+b")
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _PROFILE_LOCK = handle
+            return True
+        except OSError as exc:
+            if handle is not None:
+                handle.close()
+            log.warning("Не удалось заблокировать профиль для этого экземпляра: %s", exc)
+            return False
+
+
+def _pending_restore() -> Path:
+    return APP_DIR / ".pending-restore.db"
+
+
+def stage_restore(backup_path: str) -> Dict[str, Any]:
+    """Validate a separate snapshot. Do not modify the working database."""
     try:
-        if not target_db.is_file() or src_path.samefile(target_db):
-            raise ValueError("Выберите отдельную копию для восстановления текущей базы.")
-        with closing(db.connect_database(src_path)) as source:
+        if _PROFILE_LOCK is None:
+            raise RuntimeError("Профиль не заблокирован для этого экземпляра Dotmark.")
+        source_path = Path(backup_path)
+        live = get_db_path()
+        pending = _pending_restore()
+        if pending.exists():
+            raise ValueError("Восстановление уже подготовлено. Закройте Dotmark и запустите заново.")
+        if not source_path.is_file() or not live.is_file() or source_path.samefile(live):
+            raise ValueError("Выберите отдельную резервную копию действующей базы.")
+        with closing(db.connect_database(source_path)) as source:
             _check_snapshot(source)
-            with closing(db.connect_database(target_db)) as live:
+            _save_snapshot(source, pending, restore_request=uuid4().hex)
+        return {"ok": True, "info": "Копия проверена. Изменения вступят в силу при следующем запуске Dotmark."}
+    except Exception as exc:
+        log.error("Ошибка подготовки восстановления: %s", exc)
+        return {"ok": False, "info": str(exc)}
+
+
+# Compatibility for the previous UI entry point. The live DB is never replaced here.
+restore_backup = stage_restore
+
+
+def cancel_staged_restore() -> Dict[str, Any]:
+    try:
+        if _PROFILE_LOCK is None:
+            raise RuntimeError("Профиль не заблокирован для этого экземпляра Dotmark.")
+        pending = _pending_restore()
+        if not pending.exists():
+            return {"ok": True, "info": "Подготовленной заявки на восстановление нет."}
+        committed = None
+        try:
+            with closing(db.connect_database(pending, read_only=True)) as staged:
+                request = _restore_request(staged)
+            with closing(db.connect_database(get_db_path(), read_only=True)) as live:
+                committed = _meta_value(live, _RESTORE_RECEIPT_KEY) == request
+        except Exception as exc:
+            log.warning("Не удалось проверить квитанцию отменяемой заявки: %s", exc)
+        if committed:
+            return _clean_committed_restore(
+                pending, "База уже восстановлена. Удаление заявки не возвращает прежнее состояние базы."
+            )
+        pending.unlink(missing_ok=True)
+        message = ("Подготовленное восстановление отменено. Текущая база не изменена."
+                   if committed is False else
+                   "Заявка удалена. Эта операция не меняет текущую базу и не отменяет ранее выполненное восстановление.")
+        return {"ok": True, "info": message}
+    except Exception as exc:
+        return {"ok": False, "info": str(exc)}
+
+
+def _meta_value(conn, key):
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row[0] if row else ""
+
+
+def _restore_request(conn):
+    value = _meta_value(conn, _RESTORE_REQUEST_KEY)
+    if not isinstance(value, str) or not value:
+        raise ValueError("У подготовленной копии нет идентификатора заявки. Подготовьте её заново.")
+    if UUID(value).hex != value:
+        raise ValueError("Идентификатор заявки повреждён. Подготовьте копию заново.")
+    return value
+
+
+def _clean_committed_restore(pending, message):
+    try:
+        pending.unlink(missing_ok=True)
+    except OSError as exc:
+        log.warning("База восстановлена, но не удалось убрать файл заявки: %s", exc)
+        message += " Файл заявки остался, но база повторно не восстановится. Очистка будет повторена при запуске."
+    return {"ok": True, "info": message}
+
+
+def _revision(conn):
+    try:
+        return max(0, int(_meta_value(conn, "scan_summary_revision") or 0))
+    except ValueError:
+        return 0
+
+
+def _review_restored_queue(conn):
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(scan_events)")}
+    if not {"status", "print_config", "print_pid", "error"} <= columns:
+        return 0
+    return conn.execute(
+        "UPDATE scan_events SET status='uncertain', print_pid=NULL, error=? "
+        "WHERE status IN ('queued','printing') AND print_config IS NOT NULL",
+        ("Восстановлено из копии. Сверьте этикетку и очередь принтера перед подтверждением или повтором.",),
+    ).rowcount
+
+
+def _keep_claimed_codes(restored, live):
+    """Quarantine used codes, including jobs newer than the backup and later imports."""
+    restored.execute("CREATE TABLE IF NOT EXISTS restore_code_holds (code TEXT PRIMARY KEY)")
+    source = live
+    restored.executemany(
+        "INSERT OR IGNORE INTO restore_code_holds(code) VALUES (?)",
+        source.execute("SELECT code FROM pool_codes WHERE used=1 OR printed=1"),
+    )
+    if source.execute("PRAGMA table_info(restore_code_holds)").fetchone():
+        restored.executemany(
+            "INSERT OR IGNORE INTO restore_code_holds(code) VALUES (?)",
+            source.execute("SELECT code FROM restore_code_holds"),
+        )
+    cols = {row[1] for row in source.execute("PRAGMA table_info(scan_events)")}
+    if {"cz_code", "is_copy", "status", "print_config"} <= cols:
+        restored.executemany(
+            "INSERT OR IGNORE INTO restore_code_holds(code) VALUES (?)",
+            source.execute(
+                "SELECT DISTINCT cz_code FROM scan_events WHERE is_copy=0 AND cz_code IS NOT NULL "
+                "AND cz_code <> '' AND print_config IS NOT NULL "
+                "AND status IN ('queued','printing','printed','failed','uncertain')"
+            ),
+        )
+    restored.execute("UPDATE pool_codes SET used=1 WHERE used=0 AND code IN (SELECT code FROM restore_code_holds)")
+    # Codes absent in an older backup can arrive again on a subsequent import.
+    for name, operation in (("insert", "INSERT"), ("update", "UPDATE OF used,code")):
+        restored.execute(
+            f"CREATE TRIGGER IF NOT EXISTS restore_hold_{name} AFTER {operation} ON pool_codes "
+            "WHEN NEW.used=0 AND EXISTS(SELECT 1 FROM restore_code_holds WHERE code=NEW.code) "
+            "BEGIN UPDATE pool_codes SET used=1 WHERE id=NEW.id; END"
+        )
+
+
+def _has_table(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def _require_no_sync_delivery_loss(restored, live, *, worker):
+    """Refuse rather than discard current unacknowledged durable writes."""
+    if _has_table(live, "sync_report_outbox"):
+        has_restored_outbox = _has_table(restored, "sync_report_outbox")
+        for delivery in live.execute("SELECT route,batch,payload,pending_ids FROM sync_report_outbox"):
+            old = restored.execute(
+                "SELECT route,batch,payload,pending_ids FROM sync_report_outbox WHERE route=?",
+                (delivery[0],),
+            ).fetchone() if has_restored_outbox else None
+            if old is None or tuple(old) != tuple(delivery):
+                raise ValueError(
+                    "На рабочем ПК есть ещё не подтверждённый Мастер-ПК отчёт, которого нет в выбранной копии. "
+                    "Текущая база не изменена. Дождитесь синхронизации или выберите свежую копию."
+                )
+    if _has_table(live, "code_history"):
+        has_restored_history = _has_table(restored, "code_history")
+        for event in live.execute(
+            "SELECT seq,code,job_id,event,status FROM code_history "
+            "WHERE sent=0 AND (? OR batch_id IS NOT NULL)", (int(worker),),
+        ):
+            old = restored.execute(
+                "SELECT seq,code,job_id,event,status FROM code_history WHERE seq=? AND sent=0", (event[0],),
+            ).fetchone() if has_restored_history else None
+            if old is None or tuple(old) != tuple(event):
+                raise ValueError(
+                    "В выбранной копии нет текущих неподтверждённых событий по кодам. "
+                    "Текущая база не изменена. Дождитесь отправки истории или выберите свежую копию."
+                )
+
+
+def _preserve_pallet_identity(restored, live):
+    """A rollback must not reopen a sealed pallet or reuse its barcode prefix/number."""
+    if _has_table(live, "pallets"):
+        if _has_table(restored, "pallets"):
+            restored.execute("CREATE TEMP TABLE live_sealed_pallets(code TEXT PRIMARY KEY, job TEXT NOT NULL)")
+            restored.executemany(
+                "INSERT INTO live_sealed_pallets(code,job) VALUES (?,?)",
+                live.execute("SELECT code,label_job_id FROM pallets WHERE label_job_id IS NOT NULL"),
+            )
+            mismatch = restored.execute(
+                "SELECT sealed.code FROM live_sealed_pallets sealed LEFT JOIN pallets p ON p.code=sealed.code "
+                "WHERE p.label_job_id IS NULL OR p.label_job_id <> sealed.job LIMIT 1"
+            ).fetchone()
+        else:
+            mismatch = live.execute("SELECT code FROM pallets WHERE label_job_id IS NOT NULL LIMIT 1").fetchone()
+        if mismatch:
+            raise ValueError(
+                f"В копии отсутствует закрытие палета {mismatch[0]}. Чтобы не создать палет повторно, "
+                "восстановление не выполнено. Текущая база не изменена. Выберите более свежую копию."
+            )
+
+    maxima = {}
+    prefix_key = "pallet_highwater:"
+
+    def remember(prefix, value):
+        if not isinstance(prefix, str) or len(prefix) != 12 or not prefix.isascii() or not prefix.isdigit():
+            return
+        try:
+            number = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if number > 0:
+            maxima[prefix] = max(number, maxima.get(prefix, 0))
+
+    for conn in (live, restored):
+        for key, number in conn.execute("SELECT key,value FROM meta WHERE key GLOB 'pallet_highwater:*'"):
+            remember(key[len(prefix_key):], number)
+        if _has_table(conn, "pallets") and _has_table(conn, "pallet_batches"):
+            for prefix, number in conn.execute(
+                "SELECT b.prefix, MAX(p.number) FROM pallet_batches b JOIN pallets p ON p.batch_key=b.batch_key "
+                "GROUP BY b.prefix"
+            ):
+                remember(prefix, number)
+    restored.executemany(
+        "INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
+        ((prefix_key + prefix, number) for prefix, number in maxima.items()),
+    )
+
+
+def apply_staged_restore() -> Optional[Dict[str, Any]]:
+    """Apply the snapshot only during a cold startup, before Store and workers exist."""
+    pending = _pending_restore()
+    applied_message = None
+    try:
+        if not pending.exists():
+            return None
+        if _PROFILE_LOCK is None or db._DB_INITIALIZED:
+            raise RuntimeError("Восстановление допускается только при запуске до начала работы с базой.")
+        current_path = get_db_path()
+        if not current_path.is_file():
+            raise ValueError("Текущая база не найдена. Не отменяйте восстановление, обратитесь в поддержку.")
+        # Open and close both before removing the staged file on Windows.
+        with closing(db.connect_database(pending, read_only=True)) as staged:
+            request = _restore_request(staged)
+        with closing(db.connect_database(current_path, read_only=True)) as live:
+            already_applied = _meta_value(live, _RESTORE_RECEIPT_KEY) == request
+        if already_applied:
+            return _clean_committed_restore(pending, "Резервная копия уже была восстановлена. Повторного отката нет.")
+        with TemporaryDirectory(dir=APP_DIR) as directory:
+            reviewed = Path(directory) / "restore-reviewed.db"
+            with closing(db.connect_database(pending, read_only=True)) as staged:
+                _check_snapshot(staged)
+                if _restore_request(staged) != request:
+                    raise ValueError("Заявка на восстановление изменилась. Попробуйте заново.")
+                _save_snapshot(staged, reviewed)
+            with closing(db.connect_database(current_path)) as live, closing(db.connect_database(reviewed)) as restored:
+                live_node = _meta_value(live, "node_id")
+                if live_node and live_node != _meta_value(restored, "node_id"):
+                    raise ValueError("Копия не принадлежит этому рабочему профилю Dotmark.")
+                from types import SimpleNamespace
+                import sync
+                role = sync.get_pc_role(SimpleNamespace(get_setting=lambda key: _meta_value(live, key)))
+                _require_no_sync_delivery_loss(restored, live, worker=role == "worker")
+                with restored:
+                    _preserve_pallet_identity(restored, live)
+                    _keep_claimed_codes(restored, live)
+                    review = _review_restored_queue(restored)
+                    # Persist the receipt in the reviewed DB, then commit it in the same SQLite backup as the data.
+                    restored.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
+                                     (_RESTORE_RECEIPT_KEY, request))
+                    # Available in the synchronization changeset; safe monotonic fallback.
+                    previous = _revision(live)
+                    sequences = dict(live.execute(
+                        "SELECT name,seq FROM sqlite_sequence WHERE name IN ('code_history','scanner_stats')"
+                    ))
+                    refresh_sync = getattr(sync, "refresh_restored_sync_identity", None)
+                    if refresh_sync is None:
+                        restored.executemany(
+                            "INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
+                            (("scan_summary_revision", max(previous, _revision(restored))),
+                             ("assigned_order_revision", "")),
+                        )
+                    else:
+                        refresh_sync(restored, previous_summary_revision=previous,
+                                     previous_code_history_seq=int(sequences.get("code_history") or 0),
+                                     previous_scanner_stats_seq=int(sequences.get("scanner_stats") or 0))
+                _check_snapshot(restored)
                 safety = make_backup_path("chestzn_before_restore")
                 _save_snapshot(live, safety)
-                log.info("Текущая БД сохранена перед восстановлением: %s", safety.name)
-                # SQLite выполняет замену транзакционно, без удаления открытых WAL/SHM.
-                _copy_database(source, live)
-        size_kb = max(1, target_db.stat().st_size // 1024)
-        log.info("БД восстановлена из %s (%s КБ)", src_path.name, size_kb)
-        return {
-            "ok": True,
-            "info": f"Восстановлено из {src_path.name} ({size_kb} КБ). Перезапустите приложение.",
-        }
-    except Exception as e:
-        log.error("Ошибка восстановления: %s", e)
-        return {"ok": False, "info": str(e)}
+                _copy_database(restored, live)
+                applied_message = (
+                    f"База восстановлена. Предыдущее состояние сохранено в {safety.name}. "
+                    f"Заданий для ручной проверки: {review}. Ранее занятые коды не выдаются повторно."
+                )
+        return _clean_committed_restore(pending, applied_message)
+    except Exception as exc:
+        if applied_message is not None:
+            log.warning("После восстановления не удалось завершить очистку: %s", exc)
+            return _clean_committed_restore(pending, applied_message)
+        log.error("Не удалось применить восстановление: %s", exc)
+        return {"ok": False, "info": str(exc)}

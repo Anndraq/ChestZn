@@ -42,11 +42,17 @@ def read_log_tail(path, *, limit=500, level="", search=""):
     needle = search.strip().casefold()
     result = []
     limit = max(1, min(5000, int(limit)))
+    continuation = []
     for line in reversed(tail.decode("utf-8-sig", errors="replace").split("\n")):
-        match = _LOG_ENTRY.match(line.rstrip("\r"))
+        line = line.rstrip("\r")
+        match = _LOG_ENTRY.match(line)
         if not match:
+            continuation.append(line)
             continue
         ts, severity, module, message = match.groups()
+        if continuation and any(row.startswith("Traceback (most recent call last):") for row in continuation):
+            message = (message + "\n" + "\n".join(reversed(continuation))).rstrip()
+        continuation.clear()
         if level and severity != level:
             continue
         if needle and needle not in message.casefold() and needle not in module.casefold():

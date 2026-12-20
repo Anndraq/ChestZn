@@ -20,10 +20,17 @@ def require_admin(store: Store, parent=None, reason: str = "") -> bool:
     parent — родительское окно (для модальности).
     reason — причина запроса (для логов).
     """
+    if store is None:
+        return False
+    previous_user = getattr(store, "current_user", None)
     login_window = LoginWindow(store, parent)
-    result = login_window.exec()
+    try:
+        result = login_window.exec()
+    finally:
+        store.current_user = previous_user
 
-    if result == LoginWindow.Accepted and login_window.user:
+    if (result == LoginWindow.Accepted and login_window.user
+            and login_window.user.get("role") == "Администратор"):
         if reason:
             store.log(f"Доступ админа: {reason}",
                       operator=login_window.user.get("fio"),

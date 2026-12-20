@@ -18,10 +18,14 @@
      (и оставляет транзитную копию в `sync/master/inbox/`).
 """
 import os
+from contextlib import closing, nullcontext
 import re
 import json
 import threading
 import socket
+import ssl
+import sqlite3
+from ipaddress import IPv4Address
 from uuid import uuid4
 from datetime import datetime
 from dataclasses import dataclass
@@ -302,7 +306,7 @@ def inbox_path(folder: Path, point_id: str) -> Path:
     return folder / "master" / "inbox" / f"from_{point_id}.json"
 
 
-def _write_json(path: Path, data: dict, *, enrich=True) -> None:
+def _write_json(path: Path, data: dict, *, enrich=True, durable=False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if enrich and isinstance(data, dict) and isinstance(data.get("codes"), list):
         from product_catalog import enrich_codes
@@ -310,6 +314,9 @@ def _write_json(path: Path, data: dict, *, enrich=True) -> None:
     tmp = path.with_suffix(".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+        if durable:
+            f.flush()
+            os.fsync(f.fileno())
     tmp.replace(path)
 
 
@@ -646,6 +653,10 @@ def assign_supplier_batch(store, batch_id, node_id, quantity, pc_name='', *, tem
     from mssql import MSSQLManager, load_mssql_config
     if not re.fullmatch(r"[0-9a-f]{32}", node_id):
         raise ValueError("Рабочий ПК ещё не зарегистрирован.")
+    _, workers = _master_tls_options(_sync_tls_settings())
+    point_id = workers.get(node_id)
+    if not point_id:
+        raise ValueError("Рабочий ПК не зарегистрирован для защищённой синхронизации.")
     templates = {item["code"]: item for item in store.list_templates()}
     template = templates.get(template_code)
     if not template or not template.get("config", {}).get("combined", {}).get("fields"):
@@ -661,7 +672,9 @@ def assign_supplier_batch(store, batch_id, node_id, quantity, pc_name='', *, tem
     with _SUPPLIER_PUBLISH_LOCK:
         if (_read_json(marker) or {}).get("claimed_by"):
             raise ValueError("Партия уже была выдана вручную. Для назначения через мастер загрузите новую партию.")
-        return MSSQLManager(load_mssql_config(store)).assign_supplier_batch(batch_id, node_id, quantity, pc_name, template=template)
+        return MSSQLManager(load_mssql_config(store)).assign_supplier_batch(
+            batch_id, node_id, quantity, pc_name, template=template, point_id=point_id,
+        )
 
 
 def current_template_for_order(store, order):
@@ -713,6 +726,10 @@ def assigned_gtin_templates(raw):
     return variants
 
 
+class _ObsoleteAssignment(Exception):
+    pass
+
+
 def receive_assigned_order(store):
     """Читает новое назначение на фоне и атомарно переключает настройки сканирования."""
     import db
@@ -749,51 +766,83 @@ def receive_assigned_order(store):
             or get_pc_role(store) != role):
         return False
     if not response.get("ok"):
+        if response.get("order_state") == "point_changed":
+            reason = response.get("error") or "Назначьте партию этому ПК на новой точке."
+            if store.get_setting("assigned_template_error") != reason:
+                _hold_unverified_order(reason)
+                return True
         return False
     if not response.get("template_catalog_current"):
         _hold_unverified_order("Обновите Dotmark на Мастер-ПК для проверки шаблона заказа")
         return True
     package = response.get("order")
     if not package:
+        missing = "Мастер-ПК не подтвердил назначение партии. Проверьте назначение заказа."
+        if (response.get("order_state") == "none" and (assigned_id or revision)
+                and store.get_setting("assigned_template_error") != missing):
+            _hold_unverified_order(missing)
+            return True
         return False
     if response.get("template_error"):
         _hold_unverified_order(response["template_error"])
         return True
-    package_id = f"assigned_{package['batch_id']}_{node_id}.json"
-    codes = package["codes"]
-    bindings = response.get("template") or {}
-    if not upsert_template_in_db(store, bindings):
-        _hold_unverified_order("Шаблон заказа удалён или недоступен. Привяжите актуальный макет на Мастер-ПК.")
-        return True
-    gtin_templates = {}
-    saved = {bindings["code"]}
-    for gtin, variant in bindings.get("gtin_templates", {}).items():
-        code = variant.get("code") if isinstance(variant, dict) else None
-        if not code or (code not in saved and not upsert_template_in_db(store, variant)):
-            _hold_unverified_order(f"Макет для GTIN {gtin} удалён или недоступен. Проверьте привязку на Мастер-ПК.")
-            return True
-        saved.add(code)
-        gtin_templates[gtin] = code
-    if codes:
-        save_codes_and_shk_links_to_db(store, point, codes, batch_name=package["package_title"],
-                                      package_id=package_id)
-    gtins = {code["gtin"] for code in codes}
-    settings = {
-        "assigned_order_revision": package["revision"],
-        "assigned_template_source": "master-catalog",
-        "assigned_template_error": "",
-        "assigned_package_id": package_id,
-        "active_package_id": package_id,
-        "active_batch_name": package["package_title"],
-        "active_batch_gtin": next(iter(gtins)) if len(gtins) == 1 else "",
-        "active_batch_shk": (codes[0].get("shk") or "") if len(gtins) == 1 else "",
-        "active_batch_template_code": bindings.get("code") or "",
-        "active_batch_template_name": bindings.get("name") or "",
-        "assigned_gtin_templates": json.dumps(gtin_templates),
-    }
-    with db.get_conn() as conn:
-        conn.executemany("INSERT INTO meta(key,value) VALUES (?,?) "
-                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", list(settings.items()))
+    try:
+        if not isinstance(package, dict) or type(package.get("batch_id")) is not int or package["batch_id"] <= 0:
+            raise ValueError("Мастер-ПК вернул неверный номер партии.")
+        if not package.get("revision") or not package.get("package_title") or not isinstance(package.get("codes"), list):
+            raise ValueError("Мастер-ПК вернул неполное назначение.")
+        package_id = f"assigned_{package['batch_id']}_{node_id}.json"
+        codes = package["codes"]
+        bindings = response.get("template") or {}
+        variants_by_gtin = bindings.get("gtin_templates", {})
+        if not isinstance(variants_by_gtin, dict):
+            raise ValueError("Мастер-ПК вернул неверный список макетов.")
+        with db.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if codes:
+                result = save_codes_and_shk_links_to_db(
+                    store, point, codes, batch_name=package["package_title"], package_id=package_id,
+                    conn=conn, strict=True,
+                )
+                if not result.get("ok"):
+                    raise ValueError(result.get("info") or "Коды партии не сохранились.")
+            elif not conn.execute("SELECT 1 FROM pool_codes WHERE package_id=? LIMIT 1", (package_id,)).fetchone():
+                raise ValueError("В новом назначении нет доступных кодов.")
+            if not upsert_template_in_db(store, bindings, conn=conn):
+                raise ValueError("Шаблон заказа удалён или недоступен. Привяжите актуальный макет на Мастер-ПК.")
+            gtin_templates = {}
+            saved = {bindings["code"]}
+            for gtin, variant in variants_by_gtin.items():
+                code = variant.get("code") if isinstance(variant, dict) else None
+                if not code or (code not in saved and not upsert_template_in_db(store, variant, conn=conn)):
+                    raise ValueError(f"Макет для GTIN {gtin} удалён или недоступен. Проверьте привязку на Мастер-ПК.")
+                saved.add(code)
+                gtin_templates[gtin] = code
+            gtins = {row[0] for row in conn.execute("SELECT DISTINCT gtin FROM pool_codes WHERE package_id=?", (package_id,))}
+            settings = {
+                "assigned_order_revision": package["revision"],
+                "assigned_template_source": "master-catalog",
+                "assigned_template_error": "",
+                "assigned_package_id": package_id,
+                "active_package_id": package_id,
+                "active_batch_name": package["package_title"],
+                "active_batch_gtin": next(iter(gtins)) if len(gtins) == 1 else "",
+                "active_batch_shk": (codes[0].get("shk") or "") if codes and len(gtins) == 1 else "",
+                "active_batch_template_code": bindings.get("code") or "",
+                "active_batch_template_name": bindings.get("name") or "",
+                "assigned_gtin_templates": json.dumps(gtin_templates),
+            }
+            if store.current_point != point:
+                raise _ObsoleteAssignment()
+            conn.executemany("INSERT INTO meta(key,value) VALUES (?,?) "
+                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value", list(settings.items()))
+    except _ObsoleteAssignment:
+        return False
+    except ValueError as exc:
+        _hold_unverified_order(str(exc))
+    except Exception:
+        log.exception("Импорт назначения прерван")
+        _hold_unverified_order("Назначение не загружено. Проверьте локальную базу и повторите синхронизацию.")
     return True
 
 
@@ -856,6 +905,7 @@ def list_available_json_packages(
             items.append({
                 "filename": p.name,
                 "is_server_batch": is_server_batch,
+                "point_id": str(data.get("point_id") or "").strip(),
                 "path": str(p),
                 "batch_title": batch_title,
                 "shk": shk,
@@ -973,6 +1023,7 @@ def save_codes_and_shk_links_to_db(
     gtin_map_extra: Optional[List[Dict[str, Any]]] = None,
     batch_name: str = "SYNC_JSON",
     package_id: Optional[str] = None,
+    *, conn=None, strict=False,
 ) -> Dict[str, Any]:
     """
     Быстро (одной транзакцией SQLite) сохраняет массив кодов ДМ и связки `ШК -> GTIN ЧЗ`
@@ -991,15 +1042,15 @@ def save_codes_and_shk_links_to_db(
         if gtin:
             valid_codes.append((item, raw_code, gtin))
     skipped_missing_gtin = len(codes) - len(valid_codes)
-    if not valid_codes:
+    if not valid_codes or (strict and skipped_missing_gtin):
         return {"ok": False, "added": 0, "shk_links": 0, "skipped_missing_gtin": skipped_missing_gtin,
-                "info": "Пакет не загружен: в кодах маркировки нет действительного GTIN."}
+                "info": f"Пакет не загружен: кодов без действительного GTIN — {skipped_missing_gtin}."}
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     added = 0
     shk_links = 0
 
-    with db.get_conn() as conn:
+    with (nullcontext(conn) if conn is not None else db.get_conn()) as conn:
         # 1. Сохраняем явные связки ШК -> GTIN ЧЗ из пакета (точная схема gtin_map: foreign_gtin, cz_gtin)
         if gtin_map_extra:
             for gm in gtin_map_extra:
@@ -1013,7 +1064,8 @@ def save_codes_and_shk_links_to_db(
                         )
                         shk_links += 1
                     except Exception:
-                        pass
+                        if strict:
+                            raise
 
         # 2. Сохраняем коды DataMatrix и автоматически создаём связку ШК <-> GTIN ЧЗ
         from product_catalog import save_fields
@@ -1022,6 +1074,16 @@ def save_codes_and_shk_links_to_db(
                 save_fields(conn, gtin, item["label_fields"])
         seen_pairs = set()
         for c, raw_code, cz_gtin in valid_codes:
+            if strict:
+                existing = conn.execute(
+                    "SELECT package_id,gtin,used,printed FROM pool_codes WHERE code=?", (raw_code,)
+                ).fetchone()
+                if existing and (
+                    existing["gtin"] != cz_gtin or
+                    (existing["package_id"] and existing["package_id"] != package_id) or
+                    ((existing["used"] or existing["printed"]) and existing["package_id"] != package_id)
+                ):
+                    raise ValueError("В назначении есть код, уже использованный или принадлежащий другой партии.")
             raw_gtin = str(c.get("gtin") or "").strip()
             raw_shk = str(c.get("shk") or c.get("barcode") or "").strip()
             sn = str(c.get("sn") or c.get("serial") or "").strip()
@@ -1057,7 +1119,8 @@ def save_codes_and_shk_links_to_db(
                         )
                         shk_links += 1
                     except Exception:
-                        pass
+                        if strict:
+                            raise
 
             try:
                 fields = c.get("label_fields")
@@ -1077,6 +1140,8 @@ def save_codes_and_shk_links_to_db(
                         (point_id, package_id, label_fields, raw_code),
                     )
             except Exception:
+                if strict:
+                    raise
                 cur = conn.execute(
                     "INSERT OR IGNORE INTO pool_codes (gtin, code, sn, assigned_point, used) "
                     "VALUES (?, ?, ?, ?, 0)",
@@ -1085,10 +1150,25 @@ def save_codes_and_shk_links_to_db(
                 if cur.rowcount and cur.rowcount > 0:
                     added += 1
 
-        conn.commit()
-
     return {"ok": True, "added": added, "shk_links": shk_links,
             "skipped_missing_gtin": skipped_missing_gtin}
+
+
+def refresh_restored_sync_identity(conn, *, previous_summary_revision=0, previous_code_history_seq=0,
+                                   previous_scanner_stats_seq=0):
+    """Keep worker identity stable while forcing a fresh verified assignment after restore."""
+    row = conn.execute("SELECT value FROM meta WHERE key='scan_summary_revision'").fetchone()
+    revision = max(int(row[0]) if row and str(row[0]).isdecimal() else 0, int(previous_summary_revision or 0))
+    conn.executemany(
+        "INSERT INTO meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [("scan_summary_revision", str(revision + 1)), ("assigned_order_revision", ""),
+         ("assigned_template_source", "")],
+    )
+    for table, previous in (("code_history", previous_code_history_seq), ("scanner_stats", previous_scanner_stats_seq)):
+        if previous:
+            cursor = conn.execute("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name=?", (int(previous), table))
+            if not cursor.rowcount:
+                conn.execute("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)", (table, int(previous)))
 
 
 def _local_transfer_point(store, point_id="") -> str:
@@ -1326,11 +1406,70 @@ def _confirmed_print_records(rows: list) -> list:
     return confirmed
 
 
-def import_results_at_master(
-    store,
-    folder: Optional[Path] = None,
-) -> Dict[str, Any]:
-    """Мастер-ПК принимает входящие отчёты от обычных ПК из `inbox/*.json` и пересылает их в MS SQL Server."""
+_SQL_REPORT_LOCK = threading.Lock()
+_REPORT_RECEIPT_LOCK = threading.Lock()
+_REPORT_WAKE = threading.Event()
+_REPORT_RECEIPTS_MAX = 50000
+
+
+def _report_receipt_db(folder):
+    processed = folder / "master" / "inbox" / "processed"
+    processed.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(processed / "receipts.sqlite3", timeout=10)
+    conn.execute("PRAGMA synchronous=FULL")
+    conn.execute("CREATE TABLE IF NOT EXISTS receipts ("
+                 "id INTEGER PRIMARY KEY, worker TEXT NOT NULL, batch TEXT NOT NULL, point TEXT NOT NULL,"
+                 "UNIQUE(worker,batch))")
+    return conn
+
+
+def _report_batch_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value):
+        raise _SyncRequestError(400, "У отчёта нет постоянного идентификатора. Обновите Dotmark на рабочем ПК.")
+    return value
+
+
+def _report_admission(folder, worker, point, data):
+    batch = _report_batch_id(data.get("report_id") or uuid4().hex)
+    inbox = folder / "master" / "inbox" / "pending"
+    target = inbox / f"report_{worker}_{batch}.json"
+    verified = dict(data, worker_id=worker, point_id=point, report_id=batch)
+    with _REPORT_RECEIPT_LOCK, closing(_report_receipt_db(folder)) as conn:
+        previous = conn.execute("SELECT point FROM receipts WHERE worker=? AND batch=?", (worker,batch)).fetchone()
+        if previous:
+            if previous[0] != point:
+                raise _SyncRequestError(409, "Ранее подтверждённый отчёт относится к другой точке.")
+            return target
+        if target.exists():
+            if _read_json(target) != verified:
+                raise _SyncRequestError(409, "Ранее принятый отчёт с этим номером отличается.")
+            return target
+        _write_json(target, verified, enrich=False, durable=True)
+    return target
+
+
+def _already_delivered(folder, worker, batch):
+    with _REPORT_RECEIPT_LOCK, closing(_report_receipt_db(folder)) as conn:
+        return conn.execute("SELECT 1 FROM receipts WHERE worker=? AND batch=?", (worker, batch)).fetchone() is not None
+
+
+def _mark_delivered(folder, path, worker, batch, point):
+    with _REPORT_RECEIPT_LOCK, closing(_report_receipt_db(folder)) as conn, conn:
+        conn.execute("INSERT OR IGNORE INTO receipts(worker,batch,point) VALUES(?,?,?)", (worker, batch, point))
+        conn.execute("DELETE FROM receipts WHERE id <= (SELECT COALESCE(MAX(id),0) FROM receipts) - ?",
+                     (_REPORT_RECEIPTS_MAX,))
+    # The server may crash between receipt commit and unlink. On restart the receipt wins.
+    path.unlink(missing_ok=True)
+
+
+def import_results_at_master(store, folder: Optional[Path] = None) -> Dict[str, Any]:
+    with _SQL_REPORT_LOCK:
+        return _deliver_pending_reports(store, folder)
+
+
+def _deliver_pending_reports(store, folder):
+    """Migrate legacy inbox files and drain authenticated reports, retaining failures."""
+
     folder = folder or get_sync_folder(store)
     inbox_dir = folder / "master" / "inbox"
     if not inbox_dir.exists():
@@ -1347,7 +1486,9 @@ def import_results_at_master(
     table_name = mapping.get("table", "dbo.ChestnyZnakCodes")
     mgr = MSSQLManager(cfg)
 
-    for path in sorted(inbox_dir.glob("from_*.json")):
+    files = sorted((inbox_dir / "pending").glob("report_*.json")) + sorted(inbox_dir.glob("from_*.json"))
+    for path in files:
+        pending = path.parent.name == "pending"
         data = _read_json(path)
         if not isinstance(data, dict):
             failed = True
@@ -1363,14 +1504,25 @@ def import_results_at_master(
             failed = True
             lines.append(f"  {point_id}: неверный состав отчёта, отчёт не отправлен")
             continue
+        worker_id = data.get("worker_id") if pending else None
+        report_id = data.get("report_id") if pending else None
+        if worker_id and report_id and _already_delivered(folder, worker_id, report_id):
+            path.unlink(missing_ok=True)
+            continue
         records = _confirmed_print_records(rows)
         if len(records) < len(rows):
             lines.append(f"  {point_id}: пропущено записей без подтверждённой печати — {len(rows) - len(records)}")
-        if not records:
-            continue
         try:
-            external, updated = mgr.export_supplier_statuses(records)
+            if pending and data.get("scanner_stats"):
+                _merge_remote_scanner_stats(data["scanner_stats"], point_id, strict=True, source_node=worker_id or "")
+            if records and worker_id:
+                external, updated = mgr.export_supplier_statuses(records, worker_id=worker_id)
+            elif records:
+                external, updated = mgr.export_supplier_statuses(records)
+            else:
+                external, updated = [], 0
             sql_total += updated
+            not_found = 0
             if external:
                 res_sql = mgr.export_code_statuses(mapping, table_name, external)
                 sql_total += res_sql.get("updated", 0)
@@ -1379,6 +1531,16 @@ def import_results_at_master(
                     lines.append(f"  {point_id}: кодов не найдено в SQL Server — {not_found}")
             total += len(records)
             lines.append(f"  {point_id}: записей передано в SQL Server — {len(records)}")
+            if not_found:
+                failed = True  # keep unresolved records for the next retry
+                continue
+            if worker_id and report_id:
+                _mark_delivered(folder, path, worker_id, report_id, point_id)
+            else:
+                done = inbox_dir / "processed"
+                done.mkdir(exist_ok=True)
+                archived = done / (path.name if pending else f"{path.stem}_{uuid4().hex}.json")
+                path.rename(archived)
             store.set_setting(f"last_import_{point_id}", datetime.now().isoformat(timespec="seconds"))
         except Exception as e:
             log.error("Ошибка транзита в MS SQL (%s): %s", point_id, e)
@@ -1500,7 +1662,7 @@ def publish_pc_heartbeat(store=None) -> Optional[Path]:
             payload["scan_summary"] = snapshot
             payload["worker_id"] = snapshot["node_id"]
             send_http_heartbeat(store, payload)
-            _write_json(scanner_summary_path(folder, snapshot["node_id"]), snapshot)
+            return None  # only the authenticated Master writes the network heartbeat
         _write_json(hb_path, payload)
         return hb_path
     except Exception:
@@ -1512,12 +1674,8 @@ def scanner_summary_path(folder: Path, node_id: str) -> Path:
 
 
 def read_shared_scanner_summaries(store) -> None:
-    folder = get_sync_folder(store) / "scanner_summaries"
-    try:
-        for path in folder.glob("*.json"):
-            scan_reporting.save_remote(_read_json(path))
-    except OSError as exc:
-        log.debug("Не удалось прочитать сетевые итоги сканов: %s", exc)
+    # Shared files have no authenticated origin. Remote summaries now arrive over TLS only.
+    return None
 
 
 def read_pc_heartbeats(folder: Optional[Path] = None, max_age_sec: float = 90.0) -> Dict[str, dict]:
@@ -1534,7 +1692,7 @@ def read_pc_heartbeats(folder: Optional[Path] = None, max_age_sec: float = 90.0)
 
     def add_heartbeat(data: dict, fallback_ts: float = 0.0) -> None:
         age = now - (float(data.get("ts") or 0) or fallback_ts)
-        if age > max_age_sec:
+        if not 0 <= age <= max_age_sec:
             return
         heartbeat = dict(data, _age_sec=age)
         worker_id = str(data.get("worker_id") or "").strip().lower()
@@ -1555,7 +1713,8 @@ def read_pc_heartbeats(folder: Optional[Path] = None, max_age_sec: float = 90.0)
             if not isinstance(data, dict):
                 continue
             try:
-                add_heartbeat(data, path.stat().st_mtime)
+                if data.get("role") == "master":
+                    add_heartbeat(data, path.stat().st_mtime)
             except (OSError, TypeError, ValueError) as exc:
                 log.debug("Не удалось учесть сетевой маячок %s: %s", path, exc)
     except OSError as exc:
@@ -1634,6 +1793,98 @@ def set_master_address(store, host: str, port: int = DEFAULT_SYNC_PORT) -> None:
         pass
 
 
+def _sync_tls_settings():
+    profile = Path(os.environ.get("APPDATA", Path.home())) / "ChestZn"
+    try:
+        settings = json.loads((profile / "sync_tls.json").read_text(encoding="utf-8"))
+        if not isinstance(settings, dict):
+            raise ValueError
+    except FileNotFoundError:
+        raise ValueError("Настройте защищённую синхронизацию в sync_tls.json. См. справку «Сетевое подключение».") from None
+    except (ValueError, OSError):
+        raise ValueError("Не удалось прочитать настройки защищённой синхронизации sync_tls.json.") from None
+    return settings
+
+
+def _sync_tls_context(settings, *, master=False):
+    try:
+        ca, cert, key = (settings[name] for name in ("ca_file", "cert_file", "key_file"))
+        if not all(isinstance(p, str) and Path(p).is_absolute() for p in (ca, cert, key)):
+            raise ValueError
+        if master:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.verify_mode = ssl.CERT_REQUIRED
+        else:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.hostname_checks_common_name = False
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_verify_locations(cafile=ca)
+        # No password prompt on startup. Install the key on a protected Windows profile.
+        context.load_cert_chain(cert, key, password=lambda: "")
+        return context
+    except (KeyError, TypeError, ValueError, OSError):
+        raise ValueError("Не удалось загрузить сертификаты TLS. Проверьте ca_file, cert_file и key_file.") from None
+
+
+def _master_tls_options(settings):
+    try:
+        bind_host = IPv4Address(settings.get("bind_host", "127.0.0.1"))
+        workers = settings.get("workers", {})
+        if (bind_host.is_unspecified or bind_host.is_multicast or not isinstance(workers, dict)
+                or not all(re.fullmatch(r"[0-9a-f]{32}", worker) and isinstance(point, str) and point.strip()
+                           for worker, point in workers.items())):
+            raise ValueError
+        return str(bind_host), {worker: point.strip() for worker, point in workers.items()}
+    except (TypeError, ValueError):
+        raise ValueError("Проверьте bind_host и список разрешённых рабочих ПК в sync_tls.json.") from None
+
+
+def sync_transport_status(store=None, *, master=False):
+    details = {}
+    if not master and store is not None:
+        import db
+        try:
+            details["worker_id"] = db.get_node_id()
+        except Exception:
+            log.debug("Не удалось прочитать идентификатор этого ПК.")
+    try:
+        settings = _sync_tls_settings()
+        _sync_tls_context(settings, master=master)
+        if master:
+            bind_host, workers = _master_tls_options(settings)
+            server = _HTTP_SERVER
+            actual_host, port = server.server_address if server is not None else (bind_host, DEFAULT_SYNC_PORT)
+            return {"ok": True, "info": f"Сертификаты TLS настроены · {actual_host} · разрешённых ПК: {len(workers)}",
+                    "bind_host": actual_host, "port": port}
+        return dict(details, ok=True, info="Сертификаты TLS настроены. Проверьте соединение с Мастер-ПК.")
+    except ValueError as exc:
+        return dict(details, ok=False, info=str(exc))
+
+
+def _worker_tls_identity(cert):
+    prefix = "urn:dotmark:worker:"
+    identities = [value[len(prefix):] for kind, value in cert.get("subjectAltName", ())
+                  if kind == "URI" and value.startswith(prefix)]
+    return identities[0] if len(identities) == 1 and re.fullmatch(r"[0-9a-f]{32}", identities[0]) else ""
+
+
+def _open_sync_https(request, timeout, context):
+    # An installed OS/Internet proxy is not part of the private Dotmark link.
+    from urllib.request import build_opener, HTTPSHandler, HTTPRedirectHandler, ProxyHandler
+
+    class DirectEndpoint(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    return build_opener(ProxyHandler({}), HTTPSHandler(context=context), DirectEndpoint()).open(
+        request, timeout=timeout,
+    )
+
+
+def _sync_json_bytes(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def _http_json_request(
     host: str,
     port: int,
@@ -1646,33 +1897,45 @@ def _http_json_request(
     import urllib.request
     import urllib.error
 
-    url = f"http://{host}:{int(port)}{path}"
+    context = _sync_tls_context(_sync_tls_settings())
+    url = f"https://{host}:{int(port)}{path}"
     body_bytes = None
     headers = {"Accept": "application/json"}
     if payload is not None:
-        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body_bytes = _sync_json_bytes(payload)
         headers["Content-Type"] = "application/json; charset=utf-8"
 
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    try:
+        response = _open_sync_https(req, timeout, context)
+    except urllib.error.HTTPError as exc:
+        response = exc
+    with response as resp:
         raw = resp.read().decode("utf-8")
         if not raw.strip():
             return {"ok": False, "error": "Мастер-ПК вернул пустой ответ"}
         data = json.loads(raw)
         if not isinstance(data, dict):
             return {"ok": False, "error": "Мастер-ПК вернул ответ неверного формата"}
+        if isinstance(response, urllib.error.HTTPError):
+            data["ok"] = False
         return data
 
 
-def test_master_connection(host: str, port: int = DEFAULT_SYNC_PORT, timeout: float = 2.5) -> Dict[str, Any]:
+def test_master_connection(host: str, port: int = DEFAULT_SYNC_PORT, timeout: float = 2.5, *, store=None) -> Dict[str, Any]:
     """Проверяет связь с Мастер-ПК по локальной сети на порту 8765."""
     import time
     h = str(host or "").strip()
     if not h:
         return {"ok": False, "info": "Укажите IP-адрес Мастер-ПК."}
+    point = _local_transfer_point(store)
+    if not point:
+        return {"ok": False, "info": "Сначала сохраните точку этого рабочего ПК в «Синхронизация»."}
+    from db import get_node_id
     t0 = time.time()
     try:
-        res = _http_json_request(h, port, "/api/ping", method="GET", timeout=timeout)
+        res = _http_json_request(h, port, "/api/status", method="POST", timeout=timeout,
+                                 payload={"node_id": get_node_id(), "point_id": point})
         ms = round((time.time() - t0) * 1000.0, 1)
         if res.get("ok"):
             node = res.get("node") or res.get("hostname") or h
@@ -1680,9 +1943,9 @@ def test_master_connection(host: str, port: int = DEFAULT_SYNC_PORT, timeout: fl
                 "ok": True,
                 "latency_ms": ms,
                 "master_node": node,
-                "info": f"Связь с Мастер-ПК ({node} · {h}:{port}) установлена ({ms} мс)",
+                "info": f"Мастер-ПК ({node}) подтвердил сертификат и точку {point} · {ms} мс",
             }
-        return {"ok": False, "info": f"Мастер-ПК {h}:{port} ответил с ошибкой: {res}"}
+        return {"ok": False, "info": res.get("error") or "Мастер-ПК не подтвердил подключение."}
     except Exception as e:
         return {
             "ok": False,
@@ -1701,7 +1964,7 @@ def register_worker_heartbeats(heartbeats) -> None:
     for heartbeat in heartbeats:
         if heartbeat.get("role", "worker") != "worker":
             continue
-        point_id = str(heartbeat.get("point_id") or "").strip().upper()
+        point_id = str(heartbeat.get("point_id") or "").strip()
         hostname = str(heartbeat.get("hostname") or "").strip()
         node_name = str(heartbeat.get("node_name") or hostname).strip()
         if point_id and node_name:
@@ -1762,7 +2025,7 @@ def register_worker_heartbeats(heartbeats) -> None:
             db.sync_computers_json(conn, point_id)
 
 
-def _merge_remote_scanner_stats(rows: list, report_point_id: str = "") -> int:
+def _merge_remote_scanner_stats(rows: list, report_point_id: str = "", *, strict=False, source_node="") -> int:
     """Сохраняет на Мастер-ПК статистику сканеров от Рабочих ПК без дубликатов."""
     if not rows:
         return 0
@@ -1787,10 +2050,15 @@ def _merge_remote_scanner_stats(rows: list, report_point_id: str = "") -> int:
                 )
                 """
             )
-            try:
+            columns = {col[1] for col in conn.execute("PRAGMA table_info(scanner_stats)")}
+            if "operator_name" not in columns:
                 conn.execute("ALTER TABLE scanner_stats ADD COLUMN operator_name TEXT DEFAULT ''")
-            except Exception:
-                pass
+            if "source_node" not in columns:
+                conn.execute("ALTER TABLE scanner_stats ADD COLUMN source_node TEXT NOT NULL DEFAULT ''")
+            if "source_seq" not in columns:
+                conn.execute("ALTER TABLE scanner_stats ADD COLUMN source_seq INTEGER")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS scanner_stats_source_event "
+                         "ON scanner_stats(source_node,source_seq) WHERE source_seq IS NOT NULL")
             for r in rows:
                 if not isinstance(r, dict):
                     continue
@@ -1806,19 +2074,24 @@ def _merge_remote_scanner_stats(rows: list, report_point_id: str = "") -> int:
                 gtin = str(r.get("gtin") or "")
                 sn = str(r.get("sn") or "")
                 op = str(r.get("operator_name") or "")
-                exists = conn.execute(
+                sequence = r.get("source_seq")
+                seq = sequence if source_node and type(sequence) is int and sequence > 0 else None
+                if seq is None and conn.execute(
                     "SELECT 1 FROM scanner_stats WHERE ts = ? AND point_id = ? AND scanner_name = ? AND sn = ? LIMIT 1",
                     (ts, pt, sc, sn),
-                ).fetchone()
-                if exists is None:
-                    conn.execute(
-                        "INSERT INTO scanner_stats (ts, date_str, point_id, scanner_name, printer_name, gtin, sn, status, operator_name) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (ts, date_str, pt, sc, pr, gtin, sn, st, op),
-                    )
-                    inserted += 1
+                ).fetchone():
+                    continue
+                cursor = conn.execute(
+                    "INSERT OR IGNORE INTO scanner_stats "
+                    "(ts,date_str,point_id,scanner_name,printer_name,gtin,sn,status,operator_name,source_node,source_seq) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (ts, date_str, pt, sc, pr, gtin, sn, st, op, source_node, seq),
+                )
+                inserted += max(0, cursor.rowcount)
             conn.commit()
     except Exception as e:
+        if strict:
+            raise
         log.debug("merge_remote_scanner_stats: %s", e)
     if skipped:
         log.warning("Пропущено записей о сканировании без времени, точки, сканера или статуса: %d", skipped)
@@ -1830,7 +2103,6 @@ def _merge_remote_scanner_stats(rows: list, report_point_id: str = "") -> int:
 _SYNC_HTTP_BODY_LIMIT = 16 * 1024 * 1024
 _SYNC_HTTP_REPORT_LIMIT = 64 * 1024 * 1024
 _SYNC_HTTP_IO_TIMEOUT = 10.0
-_HTTP_REPORT_WRITE_LOCK = threading.Lock()
 
 
 class _SyncRequestError(Exception):
@@ -1909,10 +2181,27 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
         if _HTTP_SERVER is not None:
             return True
 
+        try:
+            tls_settings = _sync_tls_settings()
+            tls_context = _sync_tls_context(tls_settings, master=True)
+            bind_host, enrolled = _master_tls_options(tls_settings)
+        except ValueError as exc:
+            log.warning("Синхронизация не запущена: %s", exc)
+            return False
         folder = get_sync_folder(store)
         ensure_layout(folder)
         node_name = get_pc_node_name(store)
         hostname = socket.gethostname().strip()
+
+        class DotmarkTlsServer(ThreadingHTTPServer):
+            def process_request_thread(self, request, client_address):
+                request.settimeout(_SYNC_HTTP_IO_TIMEOUT)
+                try:
+                    secure = tls_context.wrap_socket(request, server_side=True)
+                except (OSError, ssl.SSLError):
+                    self.close_request(request)
+                    return
+                super().process_request_thread(secure, client_address)
 
         class DotmarkSyncHandler(BaseHTTPRequestHandler):
             timeout = _SYNC_HTTP_IO_TIMEOUT
@@ -1929,6 +2218,12 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def _worker(self):
+                worker = _worker_tls_identity(self.connection.getpeercert() or {})
+                if worker not in enrolled:
+                    raise _SyncRequestError(403, "Этот рабочий ПК не зарегистрирован на Мастер-ПК.")
+                return worker, enrolled[worker]
+
             def _read_json_body(self) -> dict:
                 limit = _SYNC_HTTP_REPORT_LIMIT if self.path == "/api/report" else _SYNC_HTTP_BODY_LIMIT
                 return _read_sync_json_body(self.headers, self.rfile, limit)
@@ -1939,6 +2234,7 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
 
             def do_GET(self):
                 try:
+                    worker, point = self._worker()
                     if self.path == "/api/ping":
                         self._send_json(200, {
                             "ok": True,
@@ -1960,16 +2256,26 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                                 pkgs = list_available_json_packages(store, folder=folder, auto_query_server=False)
                             except Exception:
                                 pass
-                        legacy = [pkg for pkg in pkgs if not pkg.get("is_server_batch")]
+                        legacy = [
+                            {key: value for key, value in pkg.items() if key not in ("path", "sample_dm")}
+                            for pkg in pkgs if not pkg.get("is_server_batch") and pkg.get("point_id") == point
+                            and pkg.get("claimed_by") in (None, "", worker)
+                        ]
                         self._send_json(200, {"ok": True, "packages": legacy})
                     elif self.path == "/api/templates":
                         tpls = store.list_templates() if (store is not None and hasattr(store, "list_templates")) else []
                         bnds = store.list_bindings() if (store is not None and hasattr(store, "list_bindings")) else []
                         self._send_json(200, {"ok": True, "templates": tpls, "bindings": bnds})
                     elif self.path == "/api/heartbeats":
-                        self._send_json(200, {"ok": True, "heartbeats": read_pc_heartbeats(folder)})
+                        heartbeats = read_pc_heartbeats(folder)
+                        self._send_json(200, {"ok": True, "heartbeats": {
+                            key: hb for key, hb in heartbeats.items() if hb.get("worker_id") == worker
+                        }})
                     else:
                         self._send_json(404, {"ok": False, "error": "Not found"})
+                except _SyncRequestError as exc:
+                    self.close_connection = True
+                    self._send_json(exc.status, {"ok": False, "error": str(exc)})
                 except (ConnectionError, TimeoutError, socket.timeout):
                     self.close_connection = True
                 except Exception as e:
@@ -1977,16 +2283,23 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
 
             def do_POST(self):
                 try:
+                    worker, point = self._worker()
                     data = self._read_json_body()
-                    if self.path == "/api/heartbeat":
-                        client_ip = str(data.get("ip") or self.client_address[0] or "").strip()
+                    if self.path == "/api/status":
+                        if data.get("node_id") != worker or data.get("point_id") != point:
+                            raise _SyncRequestError(403, "Сертификат рабочей станции не зарегистрирован для сохранённой точки.")
+                        self._send_json(200, {"ok": True, "node": node_name, "point_id": point})
+                    elif self.path == "/api/heartbeat":
+                        if data.get("worker_id") != worker or data.get("point_id") != point:
+                            raise _SyncRequestError(403, "Привязка точки или сертификата рабочего ПК не совпадает.")
+                        client_ip = str(self.client_address[0] or "").strip()
                         hb = {
                             "point_id": str(data.get("point_id") or "").strip(),
                             "node_name": str(data.get("node_name") or data.get("hostname") or client_ip).strip(),
                             "hostname": str(data.get("hostname") or "").strip(),
                             "worker_id": str(data.get("worker_id") or "").strip(),
                             "ip": client_ip,
-                            "role": str(data.get("role") or "worker"),
+                            "role": "worker",
                             "printers_online": int(data.get("printers_online") or 0),
                             "scanners_online": int(data.get("scanners_online") or 0),
                             "printer_names": list(data.get("printer_names") or []),
@@ -1999,8 +2312,10 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                             return
                         point_label = _known_heartbeat_point_label(store, hb)
                         register_worker_heartbeats((hb,))
-                        scan_reporting.save_remote(data.get("scan_summary"))
-                        heartbeat_key = (hb["point_id"].upper(), hb["node_name"].lower())
+                        summary = data.get("scan_summary")
+                        if isinstance(summary, dict) and summary.get("node_id") == worker:
+                            scan_reporting.save_remote(summary, expected_point=point)
+                        heartbeat_key = (point, worker)
                         _HTTP_HEARTBEATS[heartbeat_key] = hb
                         hb_file = heartbeats_dir(folder) / (
                             _sanitize_filename_part(f"{hb['point_id']}_{hb['node_name']}", max_len=48) + ".json"
@@ -2014,6 +2329,8 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                     elif self.path == "/api/code-history":
                         from mssql import MSSQLManager, load_mssql_config
                         worker_id = str(data.get("node_id") or "")
+                        if worker_id != worker:
+                            raise _SyncRequestError(403, "Идентификатор отчёта не соответствует сертификату рабочего ПК.")
                         events = data.get("events")
                         if not re.fullmatch(r"[0-9a-f]{32}", worker_id) or not isinstance(events, list) or not 1 <= len(events) <= 200:
                             self._send_json(400, {"ok": False, "error": "Недопустимый отчёт истории"})
@@ -2036,13 +2353,15 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                         if not config.get("server"):
                             self._send_json(503, {"ok": False, "error": "SQL Server не настроен"})
                             return
-                        MSSQLManager(config).save_code_history(worker_id, str(data.get("pc_name") or ""), events)
-                        self._send_json(200, {"ok": True})
+                        acks = MSSQLManager(config).save_code_history(worker_id, str(data.get("pc_name") or ""), events)
+                        self._send_json(200, {"ok": True, "acked_seqs": acks})
 
                     elif self.path == "/api/active-order":
                         from mssql import MSSQLManager, load_mssql_config
                         worker_id = str(data.get("node_id") or "")
                         revision = str(data.get("revision") or "")
+                        if worker_id != worker:
+                            raise _SyncRequestError(403, "Идентификатор назначения не соответствует сертификату рабочего ПК.")
                         if not re.fullmatch(r"[0-9a-f]{32}", worker_id):
                             self._send_json(400, {"ok": False, "error": "Рабочий ПК не зарегистрирован"})
                             return
@@ -2052,8 +2371,18 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                             known = {tpl["code"] for tpl in store.list_templates()}
                             if any(isinstance(code, str) and code not in known for code in active):
                                 revision = ""  # a deleted layout invalidates an unchanged order
-                        order = MSSQLManager(config).supplier_order_for_post(worker_id, revision) if config.get("server") else None
-                        template = current_template_for_order(store, order) if order else None
+                        if not config.get("server"):
+                            raise _SyncRequestError(503, "SQL Server не настроен.")
+                        order = MSSQLManager(config).supplier_order_for_post(worker_id, revision, point_id=point)
+                        if order and order.get("point_changed"):
+                            self._send_json(409, {"ok": False, "order_state": "point_changed",
+                                                  "error": "Старое назначение не относится к этой точке. Назначьте партию этому ПК заново на Мастер-ПК."})
+                            return
+                        if not order or order.get("unchanged"):
+                            state = "unchanged" if order else "none"
+                            self._send_json(200, {"ok": True, "order_state": state, "template_catalog_current": True})
+                            return
+                        template = current_template_for_order(store, order)
                         if order:
                             order.pop("template", None)
                             order.pop("bound_template_code", None)
@@ -2072,6 +2401,8 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                     elif self.path == "/api/packages/claim":
                         fname = str(data.get("file_name") or "").strip()
                         point_id = _required_report_point(data.get("point_id"))
+                        if point_id != point:
+                            raise _SyncRequestError(403, "Пакет можно принять только на свою точку.")
                         if not fname or Path(fname).name != fname or not fname.endswith(".json"):
                             self._send_json(404, {"ok": False, "error": "Пакет не найден на Мастер-ПК"})
                             return
@@ -2084,7 +2415,9 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                             if "batch_id" in pkg_data:
                                 self._send_json(409, {"ok": False, "error": "Назначьте серверную партию на Мастер-ПК: «Партии и маркировка» → «Назначить посту». Рабочий ПК получит её автоматически."})
                                 return
-                            pkg_data["claimed_by"] = point_id
+                            if pkg_data.get("point_id") != point or pkg_data.get("claimed_by") not in (None, "", worker):
+                                raise _SyncRequestError(409, "Пакет не назначен этому ПК или уже принят другим ПК.")
+                            pkg_data["claimed_by"] = worker
                             pkg_data["claimed_at"] = datetime.now().isoformat(timespec="seconds")
                             t_code = str(pkg_data.get("template_code") or "").strip()
                             if t_code and store is not None and hasattr(store, "list_templates"):
@@ -2103,23 +2436,17 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                         for field in ("printed", "scanner_stats"):
                             if data.get(field) is not None and not isinstance(data[field], list):
                                 raise _SyncRequestError(400, "Недопустимый состав отчёта")
-                        with _HTTP_REPORT_WRITE_LOCK:
-                            point_id, out_file = _http_report_target(folder, data.get("point_id"))
-                            _write_json(out_file, data)
-                        if data.get("scanner_stats"):
-                            _merge_remote_scanner_stats(data.get("scanner_stats") or [], point_id)
-                        if store is not None and hasattr(store, "set_setting"):
-                            store.set_setting(
-                                f"last_report_{point_id}",
-                                datetime.now().isoformat(timespec="seconds"),
-                            )
-                        # Автоматически пересылаем принятый отчёт в MS SQL Server в фоне
-                        if store is not None:
-                            threading.Thread(
-                                target=lambda: import_results_at_master(store, folder=folder),
-                                daemon=True,
-                            ).start()
-                        self._send_json(200, {"ok": True, "count": len(data.get("printed") or [])})
+                        if data.get("worker_id") != worker or data.get("point_id") != point:
+                            raise _SyncRequestError(403, "Привязка отчёта к рабочему ПК не совпадает.")
+                        point_id, _ = _http_report_target(folder, point)
+                        report_id = _report_batch_id(data.get("report_id"))
+                        for field, key in (("scanner_stats", "point_id"), ("printed", "used_point")):
+                            if any(not isinstance(row, dict) or row.get(key) not in (None, "", point)
+                                   for row in data.get(field) or []):
+                                raise _SyncRequestError(409, "В отчёте есть записи не для точки этого ПК.")
+                        _report_admission(folder, worker, point_id, data)
+                        _REPORT_WAKE.set()
+                        self._send_json(200, {"ok": True, "report_id": report_id, "count": len(data.get("printed") or [])})
 
                     else:
                         self._send_json(404, {"ok": False, "error": "Not found"})
@@ -2132,11 +2459,21 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                     self._send_internal_error(e)
 
         try:
-            ThreadingHTTPServer.allow_reuse_address = True
-            srv = ThreadingHTTPServer(("0.0.0.0", int(port)), DotmarkSyncHandler)
+            DotmarkTlsServer.allow_reuse_address = True
+            srv = DotmarkTlsServer((bind_host, int(port)), DotmarkSyncHandler)
             _HTTP_SERVER = srv
             _HTTP_SERVER_THREAD = threading.Thread(target=srv.serve_forever, daemon=True)
             _HTTP_SERVER_THREAD.start()
+            def drain_reports():
+                while _HTTP_SERVER is srv:
+                    try:
+                        import_results_at_master(store, folder=folder)
+                    except Exception:
+                        log.exception("Не удалось обработать очередь отчётов SQL Server.")
+                    _REPORT_WAKE.wait(15)
+                    _REPORT_WAKE.clear()
+            if store is not None:
+                threading.Thread(target=drain_reports, name="Dotmark-report-delivery", daemon=True).start()
             log.info("[SyncHTTP] Сервер Мастер-ПК запущен на порту %d", port)
             return True
         except Exception as e:
@@ -2159,78 +2496,74 @@ def stop_master_http_server() -> None:
             except Exception:
                 pass
             _HTTP_SERVER = None
+            _HTTP_HEARTBEATS.clear()
+            _REPORT_WAKE.set()
 
 
-_LAST_SYNCED_REPORT_SIG = ""
+_REPORT_FLUSH_LOCK = threading.Lock()
 _LAST_FLUSH_CHECK_TS = 0.0
-_PENDING_REPORT_FLUSH = False
 
 
 def maybe_auto_flush_pending_report(store, point_id: str = "") -> None:
-    """При восстановлении связи или появлении новых напечатанных кодов досылает отчёт на Мастер-ПК."""
-    global _LAST_SYNCED_REPORT_SIG, _LAST_FLUSH_CHECK_TS, _PENDING_REPORT_FLUSH
+    """Drain a bounded number of persistent batches without timing or ID watermarks."""
+    global _LAST_FLUSH_CHECK_TS
+    from time import monotonic
     point_id = _local_transfer_point(store, point_id)
-    if not point_id:
+    if not point_id or monotonic() - _LAST_FLUSH_CHECK_TS < 30 or not _REPORT_FLUSH_LOCK.acquire(blocking=False):
         return
-    import time
-    import threading
-    now = time.time()
-    if not _PENDING_REPORT_FLUSH and (now - _LAST_FLUSH_CHECK_TS) < 30.0:
-        return
-    _LAST_FLUSH_CHECK_TS = now
-
-    def _bg():
-        global _LAST_SYNCED_REPORT_SIG, _PENDING_REPORT_FLUSH
+    _LAST_FLUSH_CHECK_TS = monotonic()
+    def flush():
         try:
-            import db
-            cnt_p = 0
-            cnt_s = 0
-            with db.get_conn() as conn:
-                r1 = conn.execute("SELECT COUNT(*) FROM pool_codes WHERE printed = 1").fetchone()
-                cnt_p = int(r1[0])
-                has_st = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='scanner_stats'").fetchone()
-                if has_st is not None:
-                    r2 = conn.execute("SELECT COUNT(*) FROM scanner_stats").fetchone()
-                    cnt_s = int(r2[0])
-            sig = f"{cnt_p}:{cnt_s}"
-            if (cnt_p == 0 and cnt_s == 0) or (not _PENDING_REPORT_FLUSH and sig == _LAST_SYNCED_REPORT_SIG):
-                return
-            res = send_report_via_http(store, point_id)
-            if isinstance(res, dict) and res.get("ok"):
-                _LAST_SYNCED_REPORT_SIG = sig
-                _PENDING_REPORT_FLUSH = False
-            else:
-                _PENDING_REPORT_FLUSH = True
+            for _ in range(4):
+                result = send_report_via_http(store, point_id)
+                if not result or not result.get("ok") or not result.get("report_id"):
+                    break
         except Exception:
-            _PENDING_REPORT_FLUSH = True
+            log.debug("Временная ошибка отправки отчёта. Пакет сохранён для повтора.", exc_info=True)
+        finally:
+            _REPORT_FLUSH_LOCK.release()
+    threading.Thread(target=flush, daemon=True).start()
 
-    threading.Thread(target=_bg, daemon=True).start()
+
+_HISTORY_ROUTE = None
+_HISTORY_CURSOR = 0
 
 
 def send_pending_code_history(store, host, port):
     import db
+    global _HISTORY_ROUTE, _HISTORY_CURSOR
 
-    # Подтверждение мастера приходит только после записи в SQL Server.
+    node_id = db.get_node_id()
+    route = (node_id, host, port)
+    if _HISTORY_ROUTE != route:
+        _HISTORY_ROUTE, _HISTORY_CURSOR = route, 0
+    # Move past still-pending rows without dropping them or blocking newer history.
     for _ in range(4):
         with db.get_conn() as conn:
             events = [dict(row) for row in conn.execute(
                 "SELECT seq,code,event,status,point,scanner,printer,operator,detail,is_copy,ts,batch_id,barcode "
-                "FROM code_history WHERE sent=0 ORDER BY seq LIMIT 200"
+                "FROM code_history WHERE sent=0 AND seq>? ORDER BY seq LIMIT 200", (_HISTORY_CURSOR,)
             )]
         if not events:
+            _HISTORY_CURSOR = 0
             return
         response = _http_json_request(host, port, "/api/code-history", method="POST", timeout=8,
-                                      payload={"node_id": db.get_node_id(), "pc_name": get_pc_node_name(store),
+                                      payload={"node_id": node_id, "pc_name": get_pc_node_name(store),
                                                "events": events})
-        if not response.get("ok"):
+        if not response.get("ok") or not isinstance(response.get("acked_seqs"), list):
             return
-        with db.get_conn() as conn:
-            conn.executemany("UPDATE code_history SET sent=1 WHERE seq=?", [(e["seq"],) for e in events])
+        accepted = {seq for seq in response["acked_seqs"] if type(seq) is int}
+        ack = [(event["seq"],) for event in events if event["seq"] in accepted]
+        if ack:
+            with db.get_conn() as conn:
+                conn.executemany("UPDATE code_history SET sent=1 WHERE seq=?", ack)
+        _HISTORY_CURSOR = events[-1]["seq"]
+        if len(ack) != len(events):
+            log.warning("Мастер-ПК не подтвердил часть событий истории. Они сохранены для повторной отправки.")
 
 
 def send_http_heartbeat(store, payload: dict) -> bool:
     """Отправляет живой маячок от Рабочего ПК на Мастер-ПК по HTTP и досылает отчёты после обрыва сети."""
-    global _PENDING_REPORT_FLUSH
     host, port = get_master_address(store)
     if not host:
         return False
@@ -2244,11 +2577,8 @@ def send_http_heartbeat(store, payload: dict) -> bool:
             if pt:
                 maybe_auto_flush_pending_report(store, point_id=pt)
             send_pending_code_history(store, host, port)
-        else:
-            _PENDING_REPORT_FLUSH = True
         return ok
     except Exception:
-        _PENDING_REPORT_FLUSH = True
         return False
 
 
@@ -2291,62 +2621,120 @@ def claim_package_via_http(store, file_name: str, point_id: str) -> Dict[str, An
     return claim_and_import_json_package(store, local_pkg, point_id=point_id)
 
 
+_CLIENT_REPORT_BODY_LIMIT = 512 * 1024
+_REPORT_ROWS_LIMIT = 250
+
+
+def _ensure_worker_report_tables(conn):
+    conn.execute("CREATE TABLE IF NOT EXISTS sync_report_outbox ("
+                 "route TEXT PRIMARY KEY, batch TEXT NOT NULL, payload TEXT NOT NULL, pending_ids TEXT NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS sync_report_ack ("
+                 "route TEXT NOT NULL, kind TEXT NOT NULL, source_id INTEGER NOT NULL,"
+                 "PRIMARY KEY(route,kind,source_id))")
+    conn.execute("CREATE INDEX IF NOT EXISTS sync_report_print_candidates "
+                 "ON pool_codes(printed, id) WHERE printed=1")
+
+
+def _next_report(route, point, worker):
+    import db
+    maximum = min(_CLIENT_REPORT_BODY_LIMIT, _SYNC_HTTP_REPORT_LIMIT)
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _ensure_worker_report_tables(conn)
+        stored = conn.execute("SELECT payload FROM sync_report_outbox WHERE route=?", (route,)).fetchone()
+        if stored:
+            return json.loads(stored[0]), ""
+        payload = {"point_id": point, "worker_id": worker, "report_id": uuid4().hex,
+                   "exported_at": datetime.now().isoformat(timespec="seconds"), "printed": [], "scanner_stats": []}
+        size = overhead = len(_sync_json_bytes(payload))
+        selected = []
+        oversized = 0
+        prints = conn.execute(
+            "SELECT id AS source_seq,code,gtin,sn,used,printed,used_point,printed_at FROM pool_codes p "
+            "WHERE printed=1 AND COALESCE(NULLIF(used_point,''),assigned_point)=? "
+            "AND NOT EXISTS (SELECT 1 FROM sync_report_ack a WHERE a.route=? AND a.kind='printed' AND a.source_id=p.id) "
+            "ORDER BY p.id LIMIT ?", (point,route,_REPORT_ROWS_LIMIT)
+        ).fetchall()
+        stat_columns = {r[1] for r in conn.execute("PRAGMA table_info(scanner_stats)")}
+        if stat_columns:
+            operator_column = "operator_name" if "operator_name" in stat_columns else "'' AS operator_name"
+            stats = conn.execute(
+                f"SELECT id AS source_seq,ts,date_str,point_id,scanner_name,printer_name,gtin,sn,status,{operator_column} "
+                "FROM scanner_stats s WHERE point_id=? "
+                "AND NOT EXISTS (SELECT 1 FROM sync_report_ack a WHERE a.route=? AND a.kind='scanner_stats' AND a.source_id=s.id) "
+                "ORDER BY s.id LIMIT ?", (point,route,_REPORT_ROWS_LIMIT)
+            ).fetchall()
+        else:
+            stats = []
+        # Both queues make progress even while one of them is backlogged.
+        from itertools import zip_longest
+        for pair in zip_longest(prints, stats):
+            for kind, row in zip(("printed", "scanner_stats"), pair):
+                if row is None:
+                    continue
+                row = dict(row)
+                item_size = len(_sync_json_bytes(row))
+                needed = item_size + bool(payload[kind])
+                if size + needed > maximum:
+                    if overhead + item_size > maximum:
+                        oversized += 1
+                    continue
+                selected.append((kind, row["source_seq"]))
+                payload[kind].append(row)
+                size += needed
+        if not selected:
+            if oversized:
+                return None, "Не удалось отправить крупную запись. Она сохранена на рабочем ПК; сообщите администратору."
+            return None, ""
+        body = _sync_json_bytes(payload)
+        if len(body) > maximum:
+            raise ValueError("Отчёт превышает лимит отправки.")
+        conn.execute("INSERT INTO sync_report_outbox(route,batch,payload,pending_ids) VALUES(?,?,?,?)",
+                     (route,payload["report_id"],body.decode("utf-8"),json.dumps(selected)))
+        return payload, ""
+
+
+def _accept_report_receipt(route, report_id):
+    import db
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        batch = conn.execute("SELECT pending_ids FROM sync_report_outbox WHERE route=? AND batch=?",
+                             (route, report_id)).fetchone()
+        if batch:
+            conn.executemany("INSERT OR IGNORE INTO sync_report_ack(route,kind,source_id) VALUES(?,?,?)",
+                             [(route, kind, seq) for kind, seq in json.loads(batch[0])])
+            conn.execute("DELETE FROM sync_report_outbox WHERE route=? AND batch=?", (route, report_id))
+
+
 def send_report_via_http(store, point_id: str) -> Optional[Dict[str, Any]]:
-    """Отправляет отчёт о напечатанных кодах с Рабочего ПК на Мастер-ПК по HTTP."""
+    """Save a bounded report locally and advance only on an authenticated matching receipt."""
     point_id = _local_transfer_point(store, point_id)
     if not point_id:
         return {"ok": False, "info": "Отчёт не отправлен: настройте точку этого ПК в «Синхронизация»."}
     host, port = get_master_address(store)
     if not host:
         return None
-    import db
-    with db.get_conn() as conn:
-        rows = conn.execute(
-            "SELECT code, gtin, sn, used, printed, used_point, created_at "
-            "FROM pool_codes WHERE printed = 1"
-        ).fetchall()
-    printed_list = [dict(r) if hasattr(r, "keys") else {
-        "code": r[0], "gtin": r[1], "sn": r[2], "used": r[3],
-        "printed": r[4], "used_point": r[5], "created_at": r[6],
-    } for r in rows]
-
-    scanner_stats_list = []
-    try:
-        with db.get_conn() as conn:
-            has_st = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='scanner_stats'").fetchone()
-            if has_st is not None:
-                try:
-                    st_rows = conn.execute(
-                        "SELECT ts, date_str, point_id, scanner_name, printer_name, gtin, sn, status, operator_name "
-                        "FROM scanner_stats ORDER BY id DESC LIMIT 5000"
-                    ).fetchall()
-                except Exception:
-                    st_rows = conn.execute(
-                        "SELECT ts, date_str, point_id, scanner_name, printer_name, gtin, sn, status, '' AS operator_name "
-                        "FROM scanner_stats ORDER BY id DESC LIMIT 5000"
-                    ).fetchall()
-                scanner_stats_list = [dict(r) if hasattr(r, "keys") else {
-                    "ts": r[0], "date_str": r[1], "point_id": r[2], "scanner_name": r[3],
-                    "printer_name": r[4], "gtin": r[5], "sn": r[6], "status": r[7], "operator_name": r[8],
-                } for r in st_rows]
-    except Exception:
-        scanner_stats_list = []
-
-    payload = {
-        "point_id": point_id,
-        "exported_at": datetime.now().isoformat(timespec="seconds"),
-        "printed": printed_list,
-        "scanner_stats": scanner_stats_list,
-    }
+    from db import get_node_id
+    worker = get_node_id()
+    route = json.dumps([worker, host.casefold(), port, point_id])
+    payload, reason = _next_report(route, point_id, worker)
+    if not payload:
+        if reason:
+            log.warning("%s", reason)
+            return {"ok": False, "info": reason}
+        return {"ok": True, "count": 0, "info": "Новых записей для отчёта нет."}
+    if len(_sync_json_bytes(payload)) > min(_CLIENT_REPORT_BODY_LIMIT, _SYNC_HTTP_REPORT_LIMIT):
+        return {"ok": False, "info": "Сохранённый отчёт больше лимита. Он не удалён; сообщите администратору."}
     res = _http_json_request(host, port, "/api/report", method="POST", payload=payload, timeout=4.0)
-    if res.get("ok"):
-        return {
-            "ok": True,
-            "count": len(printed_list),
-            "info": f"Отправлено на Мастер-ПК ({host}:{port}): {len(printed_list)} кодов",
-        }
-    return {"ok": False, "info": f"Ошибка отправки отчёта на {host}:{port}: {res}"}
-def upsert_template_in_db(store, tpl_obj: Dict[str, Any]) -> bool:
+    report_id = payload["report_id"]
+    if res.get("ok") and res.get("report_id") == report_id:
+        _accept_report_receipt(route, report_id)
+        return {"ok": True, "report_id": report_id, "count": len(payload["printed"]),
+                "info": f"Мастер-ПК принял в очередь ({host}:{port}): {len(payload['printed'])} кодов"}
+    return {"ok": False, "info": res.get("error") or "Мастер-ПК не подтвердил отчёт. Он сохранён для повтора."}
+
+
+def upsert_template_in_db(store, tpl_obj: Dict[str, Any], *, conn=None) -> bool:
     """Создаёт или обновляет шаблон этикетки в локальной БД Рабочего ПК через Store."""
     if not isinstance(tpl_obj, dict) or not tpl_obj.get("code"):
         return False
@@ -2365,6 +2753,22 @@ def upsert_template_in_db(store, tpl_obj: Dict[str, Any]) -> bool:
         t_cfg["print_mode"] = t_mode
 
     try:
+        if conn is not None:
+            combined = t_cfg.get("combined") if isinstance(t_cfg, dict) else None
+            if not isinstance(combined, dict) or not combined.get("fields"):
+                return False
+            if conn.execute("SELECT 1 FROM deleted_label_templates WHERE code=?", (t_code,)).fetchone():
+                return False
+            conn.execute(
+                "INSERT INTO label_templates (code,name,width_mm,height_mm,dpi,fields_json,config_json) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(code) DO UPDATE SET name=excluded.name,"
+                "width_mm=excluded.width_mm,height_mm=excluded.height_mm,dpi=excluded.dpi,"
+                "fields_json=excluded.fields_json,config_json=excluded.config_json,"
+                "updated_at=datetime('now','localtime')",
+                (t_code, t_name, combined["w"], combined["h"], combined["dpi"],
+                 json.dumps(combined["fields"], ensure_ascii=False), json.dumps(t_cfg, ensure_ascii=False)),
+            )
+            return True
         if store.get_template(t_code):
             result = store.update_template(code=t_code, name=t_name, config=t_cfg,
                                            is_default=True if t_def else None)

@@ -29,6 +29,8 @@ def _exercise(profile):
             return SimpleNamespace(device=port, description="USB Serial", hwid="USB VID_05E0",
                                    serial_number=port, vid=0x05E0, pid=0x1234)
 
+        unknown_com = SimpleNamespace(device="COM4", description="USB-Serial CH340", hwid="USB VID_1A86",
+                                      serial_number="ID4", vid=0x1A86, pid=0x1234)
         a = r"\\?\HID#VID_05E0&PID_1234#DEVICE_A#GUID"
         b = r"\\?\HID#VID_05E0&PID_1234#DEVICE_B#GUID"
         c = r"\\?\HID#VID_1111&PID_2222#DEVICE_C#GUID"
@@ -38,7 +40,7 @@ def _exercise(profile):
             discovery, "_refresh_ps_hardware_snapshot"
         ), patch.object(hid_scanners, "WindowsRawInput", return_value=raw), patch.object(
             discovery, "_registered_hid_names", return_value={hid_scanners.device_key(c): "Опознанный сканер"}
-        ), patch.object(serial.tools.list_ports, "comports", return_value=[com("COM3"), com("COM7"), com("com3")]):
+        ), patch.object(serial.tools.list_ports, "comports", return_value=[com("COM3"), com("COM7"), com("com3"), unknown_com]):
             scanners = discovery._scan_scanners_sync()
         assert len(scanners) == 5, scanners
         assert [x["device"] for x in scanners[:2]] == ["COM3", "COM7"]

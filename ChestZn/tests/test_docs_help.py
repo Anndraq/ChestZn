@@ -47,6 +47,10 @@ class OfflineHelpTests(unittest.TestCase):
         self.assertEqual((self.cache / "printer.md").stat().st_mtime_ns, before)
         self.assertEqual((self.cache / "printer.md").read_text(encoding="utf-8"), "new")
 
+    def test_launch_reports_browser_failure(self):
+        with patch.object(helpmod.webbrowser, "open", return_value=False):
+            self.assertFalse(helpmod.open_url("https://example.invalid"))
+
     def test_first_click_before_background_copy_and_restricted_names(self):
         (self.installed / "printer.md").write_text("правки", encoding="utf-8")
         with patch.object(os, "startfile", create=True) as openfile:

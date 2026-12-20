@@ -1520,8 +1520,9 @@ class OperatorWindow(QWidget):
         refresh = QPushButton("Обновить")
         retry = QPushButton("Повторить выбранное")
         confirm = QPushButton("Этикетка уже напечатана")
+        reroute = QPushButton("Перенести на новый принтер")
         close = QPushButton("Закрыть")
-        for button in (refresh, retry, confirm, close):
+        for button in (refresh, retry, confirm, reroute, close):
             actions.addWidget(button)
         layout.addLayout(actions)
         jobs = []
@@ -1540,6 +1541,8 @@ class OperatorWindow(QWidget):
                 printer = config.get("printer_name") or config.get("printer_ip") or job["printer_id"]
                 status = {"queued": "В очереди", "printing": "Печать", "failed": "Ошибка",
                           "uncertain": "Требуется проверка"}[job["status"]]
+                if job["status"] == "printing" and self.engine.is_saving_print_result(job["id"]):
+                    status = "Сохранение результата"
                 for column, value in enumerate((job["scanner_id"], printer, job["batch_name"],
                                                 job["barcode"], job["sn"], status, job["error"])):
                     jobs_table.setItem(index, column, QTableWidgetItem(str(value or "")))
@@ -1568,9 +1571,53 @@ class OperatorWindow(QWidget):
                 error = self.engine.job_print_error(job)
                 if error:
                     QMessageBox.warning(dialog, "Повтор печати недоступен", error)
-                elif print_jobs.retry(job["id"], confirmed_not_printed=job["status"] == "uncertain"):
-                    self.engine.pump_print_queue()
+                else:
+                    try:
+                        if print_jobs.retry(job["id"], confirmed_not_printed=job["status"] == "uncertain"):
+                            self.engine.pump_print_queue()
+                    except Exception:
+                        log.exception("Не удалось сохранить повтор задания печати")
+                        QMessageBox.warning(dialog, "Повтор не запущен", "Не удалось записать изменение задания.")
                 refresh_jobs()
+
+        def reroute_selected():
+            from admin_guard import require_admin
+
+            job = selected_job()
+            if not job or not print_jobs.is_known_unsent(job):
+                return
+            route, error = self.engine.replacement_route_for_job(job)
+            if not route:
+                if error:
+                    QMessageBox.warning(dialog, "Перенос недоступен", error)
+                return
+            current_target = print_jobs.printer_target(route)
+            if not require_admin(self.store, dialog, "Перенос задания печати"):
+                return
+            old_config = json.loads(job["print_config"])
+            old_name = self._route_printer_name(old_config) or job["printer_id"]
+            new_name = self._route_printer_name(route) or current_target
+            if QMessageBox.question(
+                dialog, "Перенос задания печати",
+                f"Старый принтер: {old_name}\nНовый принтер: {new_name}\n\n"
+                "Задание не было отправлено. Проверьте, что этикетки нет и в очереди старого принтера "
+                "не осталось копии. Отправить тот же код на новый принтер?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
+            route, error = self.engine.replacement_route_for_job(job)
+            if error or not route or print_jobs.printer_target(route) != current_target:
+                QMessageBox.warning(dialog, "Перенос недоступен", error or "Назначение принтера изменилось.")
+            else:
+                try:
+                    if print_jobs.reroute_unsent(job["id"], job["printer_id"], job["retry_count"], route):
+                        self.engine.pump_print_queue()
+                    else:
+                        QMessageBox.warning(dialog, "Перенос недоступен", "Состояние задания изменилось. Обновите список.")
+                except Exception:
+                    log.exception("Не удалось сохранить перенос задания печати")
+                    QMessageBox.warning(dialog, "Перенос не выполнен", "Не удалось записать изменение задания.")
+            refresh_jobs()
 
         def confirm_printed():
             job = selected_job()
@@ -1580,9 +1627,14 @@ class OperatorWindow(QWidget):
                 dialog, "Подтверждение печати", "Отметить выбранную этикетку напечатанной?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             ) == QMessageBox.Yes:
-                updated = print_jobs.finish(job["id"], True, confirmed=True)
-                if updated:
-                    self.engine.print_job_finished.emit(updated)
+                try:
+                    updated = print_jobs.finish(job["id"], True, confirmed=True)
+                except Exception:
+                    log.exception("Не удалось записать подтверждение печати")
+                    QMessageBox.warning(dialog, "Подтверждение не сохранено", "Не удалось записать изменение задания.")
+                else:
+                    if updated:
+                        self.engine.print_job_finished.emit(updated)
                 refresh_jobs()
 
         def update_actions():
@@ -1591,6 +1643,15 @@ class OperatorWindow(QWidget):
             error = self.engine.job_print_error(job) if can_retry else ""
             retry.setEnabled(can_retry and not error)
             confirm.setEnabled(bool(job and job["status"] == "uncertain"))
+            is_unsent = bool(job and print_jobs.is_known_unsent(job))
+            route, reroute_error = self.engine.replacement_route_for_job(job) if is_unsent else ({}, "")
+            reroute.setEnabled(bool(route))
+            if route:
+                error = "Новый принтер назначен. Перенос доступен администратору только для неотправленного задания."
+            elif not error:
+                error = reroute_error
+            elif job and not is_unsent:
+                error += " Автоматически переносить задание с неподтверждённым результатом нельзя."
             retry_hint.setText(error)
             retry_hint.setVisible(bool(error))
 
@@ -1598,6 +1659,7 @@ class OperatorWindow(QWidget):
         close.clicked.connect(dialog.reject)
         retry.clicked.connect(retry_selected)
         confirm.clicked.connect(confirm_printed)
+        reroute.clicked.connect(reroute_selected)
         jobs_table.itemSelectionChanged.connect(update_actions)
         refresh_jobs()
         update_actions()

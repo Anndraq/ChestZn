@@ -41,77 +41,54 @@ def parse_cz_code(raw: str) -> dict:
     - _x001D_ (escape от Excel)
     - просто склеенные AI (без разделителей)
     """
+    empty = {"gtin": None, "sn": None, "verify": None, "crypto": None}
     if not raw:
-        return {"gtin": None, "sn": None, "verify": None, "crypto": None}
+        return empty
+    text = re.sub(r"_x001d_", "\x1d", str(raw), flags=re.IGNORECASE)
+    text = text.strip(" \t\r\n").removeprefix("]d2").lstrip("\x1d")
+    if text.startswith("(01)"):
+        m = re.match(r"^\(01\)([0-9]{14})\(21\)(.+?)(?=\(91\)|\(92\)|$)", text)
+        if m:
+            gtin, sn = m.groups()
+            return dict(empty, gtin=gtin, sn=sn if _valid_serial(sn) else None)
+        return empty
 
-    s = str(raw)
-
-    # Заменяем escape-последовательность на реальный GS
-    s = re.sub(r"_x001d_", "\x1d", s, flags=re.IGNORECASE)
-
-    # Убираем пробелы и переводы строк, но не сам GS.
-    s = s.strip(" \t\r\n")
-
-    # GS завершает поле (21). Цифры 91 и 92 внутри серийника — часть номера.
-    # Поддерживаем предыдущий разбор служебных полей после разделителя.
-    explicit = re.match(r"^01(\d{14})21([^\x1d\r\n]+)\x1d", s)
-    if explicit:
-        sn = explicit.group(2)
-        first, separator, second = s[explicit.end():].partition("\x1d")
-        verify = crypto = None
-        if separator and first.startswith("91") and second.startswith("92"):
-            # With both boundaries present, digits inside either field are literal.
+    m = re.fullmatch(r"01([0-9]{14})(?:21(.*))?", text, re.DOTALL)
+    if not m:
+        return empty
+    gtin, body = m.groups()
+    sn, separator, tail = (body or "").partition("\x1d")
+    verify = crypto = None
+    if separator:
+        first, inner_sep, second = tail.partition("\x1d")
+        if inner_sep and first.startswith("91") and second.startswith("92"):
+            # Both boundaries are explicit: any 91/92 digits in the fields are literal.
             verify, crypto = first[2:] or None, second[2:] or None
-        elif not separator and first.startswith("91"):
-            # An older export sometimes omitted only the second separator.
-            tail = re.fullmatch(r"91(.+?)92(.+)", first)
-            if tail:
-                verify, crypto = tail.groups()
-        elif not separator and first.startswith("92"):
-            # Legacy apparel export: 13-character serial, 91, four characters,
-            # then the sole separator before 92. Don't guess any other length.
-            legacy = re.fullmatch(r"(.{13})91(.{4})", sn)
-            if legacy:
-                sn, verify = legacy.groups()
+        elif not inner_sep and first.startswith("91"):
+            # Known export with only the first GS (apparel, four-character field 91).
+            packed_tail = re.fullmatch(r"91(.{4})92(.+)", first)
+            if packed_tail:
+                verify, crypto = packed_tail.groups()
+        elif not inner_sep and first.startswith("92"):
+            # Known export with only the second GS and fixed serial/field lengths.
+            packed_head = re.fullmatch(r"(.{13})91(.{4})", sn)
+            if packed_head:
+                sn, verify = packed_head.groups()
             crypto = first[2:] or None
-        return {"gtin": explicit.group(1), "sn": sn, "verify": verify, "crypto": crypto}
+    elif not _valid_serial(sn):
+        # A complete short (21) is a serial, even if it contains digits 91/92.
+        # An undelimited tail is recognized only for the known fixed-length export.
+        packed = re.fullmatch(r"(.{13})91(.{4})92(.+)", sn)
+        if packed:
+            sn, verify, crypto = packed.groups()
 
-    # Старые файлы без разделителя поля (21).
-    # Разделитель \x1d необязателен
-    pattern = re.compile(
-        r"^01(\d{14})21(.+?)(?:\x1d)?91([^\x1d]+)(?:\x1d)?92(.+)$",
-        re.DOTALL,
-    )
-    m = pattern.match(s)
-    if m:
-        return {
-            "gtin": m.group(1),
-            "sn": m.group(2),
-            "verify": m.group(3),
-            "crypto": m.group(4),
-        }
+    if not _valid_serial(sn):
+        return dict(empty, gtin=gtin)
+    return {"gtin": gtin, "sn": sn, "verify": verify, "crypto": crypto}
 
-    # Fallback: только GTIN и SN (без 91/92)
-    m = re.match(r"^01(\d{14})21(.+)$", s, re.DOTALL)
-    if m:
-        return {
-            "gtin": m.group(1),
-            "sn": m.group(2),
-            "verify": None,
-            "crypto": None,
-        }
 
-    # Fallback: просто GTIN
-    m = re.match(r"^01(\d{14})", s)
-    if m:
-        return {
-            "gtin": m.group(1),
-            "sn": None,
-            "verify": None,
-            "crypto": None,
-        }
-
-    return {"gtin": None, "sn": None, "verify": None, "crypto": None}
+def _valid_serial(value):
+    return bool(value.strip()) and len(value) <= 20 and all(ord(char) >= 32 for char in value)
 
 
 # ==========================================================
@@ -203,7 +180,7 @@ def parse_xlsx(path: str) -> list:
         parsed = parse_cz_code(raw_code)
 
         gtin = parsed["gtin"]
-        if not gtin:
+        if not gtin or not parsed["sn"]:
             continue
 
         rows.append({

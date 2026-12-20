@@ -79,7 +79,7 @@ def local_snapshot(pc_name, *, publish=False):
     return snapshot
 
 
-def save_remote(snapshot):
+def save_remote(snapshot, *, expected_point=None):
     if not isinstance(snapshot, dict):
         return
     node = snapshot.get("node_id")
@@ -92,11 +92,19 @@ def save_remote(snapshot):
     for row in snapshot["rows"]:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("point_id", "scanner_id")):
             return
+        if expected_point is not None and row["point_id"] != expected_point:
+            continue
         if not all(type(row.get(k)) is int and row[k] >= 0 for k in ("scans", "prints", "errors")):
             return
         clean = {key: row[key] for key in ("point_id", "scanner_id", "scans", "prints", "errors")}
         clean["device_id"] = str(row.get("device_id") or clean["scanner_id"])
         rows.append(clean)
+    if expected_point is not None:
+        rows_in = snapshot.get("operator_rows")
+        if isinstance(rows_in, list):
+            snapshot = dict(snapshot, operator_rows=[
+                row for row in rows_in if isinstance(row, dict) and row.get("point_id") == expected_point
+            ])
     operator_report = _validated_operator_summary(snapshot)
     operator_rows, operator_since, snapshot_at = operator_report or (None, None, None)
     with db.get_conn() as conn:
@@ -133,34 +141,9 @@ class DashboardMetricsReader:
     _MAX_SUMMARY_FILE = 2 * 1024 * 1024
 
     def __init__(self):
-        self._shared_files = {}
         self._signature = None
         self._conn = None
         self._metrics = None
-
-    def _import_changed_files(self, folder, *, force=False):
-        folder = Path(folder)
-        current = {}
-        for path in folder.glob("*.json"):
-            try:
-                st = path.stat()
-                if st.st_size > self._MAX_SUMMARY_FILE:
-                    continue
-                stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
-                if not force and self._shared_files.get(path) == stamp:
-                    current[path] = stamp
-                    continue
-                with path.open("r", encoding="utf-8") as file:
-                    text = file.read(self._MAX_SUMMARY_FILE + 1)
-                if len(text) > self._MAX_SUMMARY_FILE:
-                    continue
-                snapshot = json.loads(text)
-                save_remote(snapshot)
-                current[path] = stamp
-            except (OSError, ValueError, TypeError):
-                # Временную ошибку импорта повторим на следующем тике.
-                continue
-        self._shared_files = current
 
     def close(self):
         if self._conn is not None:
@@ -178,11 +161,6 @@ class DashboardMetricsReader:
             self._conn = conn
         is_master = sync_mod.get_pc_role(store) == "master"
         pc_name = sync_mod.get_pc_node_name(store)
-        if is_master:
-            self._import_changed_files(sync_mod.get_sync_folder(store) / "scanner_summaries", force=force)
-        else:
-            self._shared_files = {}
-
         with db.get_conn() as conn:
             signature = (conn.execute("PRAGMA data_version").fetchone()[0], conn.total_changes,
                          datetime.now().date(), is_master, pc_name)

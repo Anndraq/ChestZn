@@ -168,6 +168,7 @@ def sql(sync, db, profile):
         ]
         assert store.set_setting.call_args.args[0] == "last_import_R-report"
         store.reset_mock()
+        sync._write_json(path, {"printed": [{"code": "recovery-test", "printed": 1}]})
         manager.export_supplier_statuses.side_effect = OSError("fixture SQL unavailable")
         failed = sync.import_results_at_master(store, profile)
         assert not failed["ok"] and failed["total"] == 0, failed
@@ -177,7 +178,8 @@ def sql(sync, db, profile):
 
 def http(sync, db, profile):
     for body, ok in [(b"", False), (b"[]", False), (b'{"ok": true}', True)]:
-        with patch("urllib.request.urlopen", return_value=MagicMock()) as connection:
+        with patch.object(sync, "_sync_tls_settings", return_value={}), patch.object(
+                sync, "_sync_tls_context"), patch.object(sync, "_open_sync_https", return_value=MagicMock()) as connection:
             connection.return_value.__enter__.return_value.read.return_value = body
             result = sync._http_json_request("fixture", 1, "/api/report")
             assert result["ok"] is ok, result
