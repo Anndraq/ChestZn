@@ -36,17 +36,12 @@ class RecoveryWindow(QDialog):
         # ---------- Заголовок ----------
         title = QLabel("ВОССТАНОВЛЕНИЕ ДОСТУПА")
         title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet("""
-            color: #e6edf3;
-            font-size: 14px;
-            font-weight: 600;
-            letter-spacing: 2px;
-        """)
+        title.setObjectName("sectionTitle")
         root.addWidget(title)
 
         subtitle = QLabel("Ответьте на секретный вопрос\nи задайте новый пароль")
         subtitle.setAlignment(Qt.AlignCenter)
-        subtitle.setStyleSheet("color: #8b97a6; font-size: 12px;")
+        subtitle.setObjectName("subtitle")
         root.addWidget(subtitle)
 
         root.addSpacing(6)
@@ -59,20 +54,12 @@ class RecoveryWindow(QDialog):
         label_q = QLabel(question)
         label_q.setAlignment(Qt.AlignCenter)
         label_q.setWordWrap(True)
-        label_q.setStyleSheet("""
-            color: #3b82f6;
-            font-size: 13px;
-            font-weight: 600;
-            padding: 10px;
-            background-color: #1c2530;
-            border-radius: 8px;
-            border: 1px solid #2a3542;
-        """)
+        label_q.setObjectName("sectionTitle")
+        label_q.setTextFormat(Qt.PlainText)
         root.addWidget(label_q)
 
         # ---------- Ответ ----------
         label_a = QLabel("Ответ:")
-        label_a.setStyleSheet("color: #e6edf3; font-size: 12px;")
         root.addWidget(label_a)
 
         self.answer_input = QLineEdit()
@@ -83,7 +70,6 @@ class RecoveryWindow(QDialog):
 
         # ---------- Новый пароль ----------
         label_p1 = QLabel("Новый пароль:")
-        label_p1.setStyleSheet("color: #e6edf3; font-size: 12px;")
         root.addWidget(label_p1)
 
         self.password_input = QLineEdit()
@@ -95,7 +81,6 @@ class RecoveryWindow(QDialog):
 
         # ---------- Повтор пароля ----------
         label_p2 = QLabel("Повторите пароль:")
-        label_p2.setStyleSheet("color: #e6edf3; font-size: 12px;")
         root.addWidget(label_p2)
 
         self.password_repeat_input = QLineEdit()
@@ -108,7 +93,8 @@ class RecoveryWindow(QDialog):
         # ---------- Ошибка ----------
         self.error_label = QLabel("")
         self.error_label.setAlignment(Qt.AlignCenter)
-        self.error_label.setStyleSheet("color: #ef4444; font-size: 12px;")
+        self.error_label.setObjectName("integrationStatus")
+        self.error_label.setProperty("state", "error")
         self.error_label.setMinimumHeight(18)
         root.addWidget(self.error_label)
 
@@ -124,6 +110,7 @@ class RecoveryWindow(QDialog):
 
         self.btn_reset = QPushButton("Сбросить пароль")
         self.btn_reset.setObjectName("resetButton")
+        self.btn_reset.setProperty("primary", True)
         self.btn_reset.setMinimumHeight(40)
         self.btn_reset.setDefault(True)
         self.btn_reset.clicked.connect(self.try_reset)
@@ -140,9 +127,6 @@ class RecoveryWindow(QDialog):
         self.password_repeat_input.returnPressed.connect(self.try_reset)
         QShortcut(QKeySequence("Escape"), self, self.reject)
 
-        # ---------- Стили ----------
-        self._apply_style()
-
         # ---------- Фокус ----------
         from PySide6.QtCore import QTimer
         QTimer.singleShot(0, self.answer_input.setFocus)
@@ -153,51 +137,6 @@ class RecoveryWindow(QDialog):
 
     def _focus_repeat(self):
         self.password_repeat_input.setFocus()
-
-    # ------------------------------------------------------------------
-    def _apply_style(self):
-        self.setStyleSheet("""
-            QDialog#recoveryWindow {
-                background-color: #0f1419;
-            }
-            QLineEdit#recoveryInput {
-                background-color: #1c2530;
-                border: 1px solid #2a3542;
-                border-radius: 8px;
-                padding: 8px 14px;
-                color: #e6edf3;
-                font-size: 13px;
-            }
-            QLineEdit#recoveryInput:focus {
-                border: 2px solid #3b82f6;
-                padding: 7px 13px;
-            }
-            QPushButton#resetButton {
-                background-color: #3b82f6;
-                border: none;
-                border-radius: 8px;
-                color: #ffffff;
-                font-size: 13px;
-                font-weight: 600;
-            }
-            QPushButton#resetButton:hover {
-                background-color: #2563eb;
-            }
-            QPushButton#resetButton:pressed {
-                background-color: #1d4ed8;
-            }
-            QPushButton#cancelButton {
-                background-color: transparent;
-                border: 1px solid #2a3542;
-                border-radius: 8px;
-                color: #8b97a6;
-                font-size: 13px;
-            }
-            QPushButton#cancelButton:hover {
-                background-color: #1c2530;
-                color: #e6edf3;
-            }
-        """)
 
     # ------------------------------------------------------------------
     def try_reset(self):

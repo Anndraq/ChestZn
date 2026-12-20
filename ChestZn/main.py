@@ -3,15 +3,17 @@ import sys
 import os
 import json
 from pathlib import Path
+from html import escape
 from typing import Optional
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout,
-    QHBoxLayout, QLabel, QFrame, QMessageBox
+    QHBoxLayout, QLabel, QFrame, QMessageBox, QPushButton
 )
 from PySide6.QtGui import QIcon
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 
 import docs_helper
+import sync as sync_mod
 import startup_check
 from startup_check import has_critical, has_warnings, check_all
 from startup_problems_window import StartupProblemsWindow
@@ -20,11 +22,13 @@ from banner import WarningBanner
 from store import Store
 from operator_window import OperatorWindow
 from admin_window import AdminWindow
-from styles import get_qss, get_current_theme
+from styles import get_qss, get_current_theme, set_current_theme, set_state
+from toast import Toast
 from login_window import LoginWindow
 from security_question_window import SecurityQuestionWindow
 
 
+APP_VERSION = "1.0"
 ADMIN_LOGIN = "admin"
 
 
@@ -208,6 +212,8 @@ def _resolve_app_icon() -> QIcon:
 
 
 class MainWindow(QMainWindow):
+    point_display_ready = Signal()
+
     def __init__(self, initial_problems: list = None, store: Optional[Store] = None):
         super().__init__()
         self.setWindowTitle("Dotmark · Маркировка")
@@ -217,26 +223,17 @@ class MainWindow(QMainWindow):
         self.resize(1360, 900)
 
         # --------- Загрузка конфига ---------
-        from printer import load_config, save_config, detect_point, autodetect
+        from printer import load_config, save_config, autodetect
         cfg = load_config()
 
-        # --------- Определение точки ---------
-        point = detect_point(cfg, store=store)
-        if not point:
-            point = "T-01"
-            print(f"[Dotmark] Точка не задана в config.json, используется по умолчанию: {point}")
-        else:
-            print(f"[Dotmark] Точка определена: {point}")
-
-        # --------- Создание / переиспользование Store ---------
+        # Resolve the workstation before constructing the operator and its hardware engine.
         self.store = store if store is not None else Store()
         _ensure_store_compat(self.store)
-        self.store.current_point = point
-
-        # --------- Оператор по точке ---------
-        operator = self._operator_for_point(point)
-        self.store.current_operator = operator
-        print(f"[Dotmark] Оператор: {operator}")
+        self._manual_local_point = ""
+        location = self.refresh_local_point()
+        point = location.point_id
+        operator = self.store.current_operator
+        self.point_display_ready.connect(self._refresh_point_headers, Qt.QueuedConnection)
 
         # --------- Автоопределение принтера ---------
         if not cfg.get("printer_name") and not cfg.get("printer_ip"):
@@ -286,41 +283,33 @@ class MainWindow(QMainWindow):
                 self.banner.details_clicked.connect(self.show_problems_window)
                 self.root_layout.addWidget(self.banner)
 
-        # --------- Шапка ---------
+        # Бренд и состояние оборудования на одной линии с вкладками.
         header = QFrame()
         header.setObjectName("header")
-        header.setFixedHeight(50)
-
-        h = QHBoxLayout(header)
-        h.setContentsMargins(20, 8, 20, 8)
-        h.setSpacing(12)
-
-        brand = QLabel("📦  DOTMARK · МАРКИРОВКА")
+        brand_row = QHBoxLayout(header)
+        brand_row.setContentsMargins(20, 12, 24, 12)
+        brand_row.setSpacing(9)
+        if not icon.isNull():
+            mark = QLabel()
+            mark.setPixmap(icon.pixmap(30, 30))
+            brand_row.addWidget(mark)
+        brand = QLabel("Dotmark")
         brand.setObjectName("brand")
-        h.addWidget(brand)
+        brand_row.addWidget(brand)
 
-        role = QLabel("DESKTOP")
-        role.setObjectName("brandRole")
-        h.addWidget(role)
-
-        h.addSpacing(16)
-
-        # Точка в шапке
-        point_badge = QLabel(f"• {point}")
-        point_badge.setObjectName("pointBadge")
-        h.addWidget(point_badge)
-
-        # Название точки
-        point_name = self._point_name(point)
-        if point_name:
-            point_label = QLabel(point_name)
-            point_label.setObjectName("pointLabel")
-            h.addWidget(point_label)
-
-        h.addSpacing(14)
+        equipment = QFrame()
+        equipment.setObjectName("header")
+        h = QHBoxLayout(equipment)
+        h.setContentsMargins(12, 14, 20, 14)
+        h.setSpacing(20)
+        self.point_badge = QLabel()
+        self.point_badge.setObjectName("pointBadge")
+        self.point_badge.setTextFormat(Qt.PlainText)
+        self._refresh_point_headers()
+        h.addWidget(self.point_badge)
 
         # Динамические индикаторы оборудования (на одной строке с принтером и сканером)
-        self.header_printer_badge = QLabel("🖨 Принтер: Опрос...")
+        self.header_printer_badge = QLabel("●  Опрос принтера…")
         self.header_printer_badge.setObjectName("headerDeviceBadge")
         self.header_printer_badge.setProperty("state", "warn")
         self.header_printer_badge.setFixedHeight(26)
@@ -329,7 +318,7 @@ class MainWindow(QMainWindow):
         self.header_printer_badge.mousePressEvent = lambda _: self.show_problems_window()
         h.addWidget(self.header_printer_badge)
 
-        self.header_scanner_badge = QLabel("📡 Сканер: Опрос...")
+        self.header_scanner_badge = QLabel("●  Опрос сканера…")
         self.header_scanner_badge.setObjectName("headerDeviceBadge")
         self.header_scanner_badge.setProperty("state", "warn")
         self.header_scanner_badge.setFixedHeight(26)
@@ -338,16 +327,19 @@ class MainWindow(QMainWindow):
         self.header_scanner_badge.mousePressEvent = lambda _: self.show_problems_window()
         h.addWidget(self.header_scanner_badge)
 
-        h.addStretch(1)
-
-        meta_ver = QLabel("Версия: v0.2")
+        meta_ver = QLabel(f"v{APP_VERSION}")
         meta_ver.setObjectName("meta")
         h.addWidget(meta_ver)
 
-        self.root_layout.addWidget(header)
-
         # --------- Вкладки (вкладка «Админ» создаётся лениво при входе для мгновенного запуска) ---------
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("workspaceTabs")
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setObjectName("workspaceNav")
+        self.tabs.tabBar().setExpanding(False)
+        self.tabs.tabBar().setDrawBase(False)
+        self.tabs.setCornerWidget(header, Qt.TopLeftCorner)
+        self.tabs.setCornerWidget(equipment, Qt.TopRightCorner)
         self.operator = OperatorWindow(self.store)
         self.admin: Optional[AdminWindow] = None
         self._admin_placeholder = QWidget()
@@ -358,6 +350,23 @@ class MainWindow(QMainWindow):
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
         self.root_layout.addWidget(self.tabs, stretch=1)
+
+        # Отдельная строка не перекрывает кнопки и не сдвигает их при уведомлениях.
+        notice_strip = QFrame()
+        notice_strip.setObjectName("noticeStrip")
+        notices = QHBoxLayout(notice_strip)
+        notices.setContentsMargins(14, 3, 16, 3)
+        notices.setSpacing(14)
+        self.btn_theme = QPushButton("Сменить тему")
+        self.btn_theme.setObjectName("themeShortcut")
+        self.btn_theme.setCursor(Qt.PointingHandCursor)
+        self.btn_theme.setToolTip("Переключить светлое и тёмное оформление на этом ПК")
+        self.btn_theme.setFocusPolicy(Qt.TabFocus)  # клик не уводит фокус из ввода ШК
+        self.btn_theme.clicked.connect(self._toggle_workspace_theme)
+        notices.addWidget(self.btn_theme)
+        self.toast = Toast(notice_strip)
+        notices.addWidget(self.toast, 1)
+        self.root_layout.addWidget(notice_strip)
 
         self.setCentralWidget(root)
 
@@ -390,37 +399,72 @@ class MainWindow(QMainWindow):
         print(f"[Dotmark] Точка работы: {point} · Оператор: {operator}")
 
     # -----------------------------------------------------------------
-    def _point_name(self, point_id: str) -> str:
-        """Название точки по ID."""
-        for p in self.store.points:
-            if p["id"] == point_id:
-                return p["name"]
-        return ""
+    def _toggle_workspace_theme(self):
+        theme = "dark" if get_current_theme() == "light" else "light"
+        saved = True
+        try:
+            set_current_theme(theme, require_save=True)
+        except (OSError, ValueError):
+            saved = False
+        app = QApplication.instance()
+        app.setStyleSheet(get_qss(theme))
+        app._applied_theme_name = theme
+        self.operator.apply_theme(theme)
+        # Не открывать и не создавать админку ради настройки внешнего вида.
+        if self.admin is not None:
+            self.admin.apply_theme(refresh_data=False)
+        message = "Включена светлая тема" if theme == "light" else "Включена тёмная тема"
+        if not saved:
+            message += " только на этот сеанс: не удалось сохранить настройку"
+        self.toast.show_message(message, "ok" if saved else "warn")
+
+    def refresh_local_point(self, *, manual_point=None):
+        if manual_point is not None:
+            self._manual_local_point = manual_point
+        previous = getattr(self.store, "local_point", None)
+        location = sync_mod.resolve_local_point(self.store, manual_point=self._manual_local_point)
+        if location.source != "manual":
+            self._manual_local_point = ""
+        if previous is None or previous.point_id != location.point_id:
+            self.store._master_point_label = None
+            self.store.current_operator = self._operator_for_point(location.point_id)
+        self.store.local_point = location
+        self.store.current_point = location.point_id
+        self._refresh_point_headers()
+        return location
+
+    def _refresh_point_headers(self):
+        if hasattr(self, "point_badge"):
+            name, tip = sync_mod.point_display(self.store)
+            self.point_badge.setText(self.point_badge.fontMetrics().elidedText(name, Qt.ElideRight, 175))
+            self.point_badge.setAccessibleName(name)
+            self.point_badge.setToolTip(f"<qt>{escape(tip)}</qt>")
+        if hasattr(self, "operator"):
+            self.operator.refresh_point_label()
 
     def _operator_for_point(self, point_id: str) -> str:
         """Найти ФИО оператора по точке."""
         for p in self.store.points:
             if p["id"] == point_id:
-                return p.get("operator") or "Оператор"
-        return "Оператор"
+                return p.get("operator") or ""
+        return ""
 
     def _set_badge_state(self, badge: QLabel, state: str, text: str, tooltip: str):
-        if badge.text() == text and badge.property("state") == state:
+        text = badge.fontMetrics().elidedText(text, Qt.ElideRight, 260)
+        if badge.text() == text and badge.property("state") == state and badge.toolTip() == tooltip:
             return
         badge.setText(text)
         badge.setToolTip(tooltip)
-        if badge.property("state") != state:
-            badge.setProperty("state", state)
-            badge.style().unpolish(badge)
-            badge.style().polish(badge)
+        set_state(badge, state)
 
-    # -----------------------------------------------------------------
     def _publish_heartbeat_async(self):
         import threading
         def _bg():
             try:
-                import sync as sync_mod
+                before = getattr(self.store, "_master_point_label", None)
                 sync_mod.publish_pc_heartbeat(self.store)
+                if getattr(self.store, "_master_point_label", None) != before:
+                    self.point_display_ready.emit()
             except Exception:
                 pass
         threading.Thread(target=_bg, daemon=True).start()
@@ -444,14 +488,14 @@ class MainWindow(QMainWindow):
                     self._set_badge_state(
                         self.header_printer_badge,
                         "ok",
-                        f"🟢 🖨 {pr_name}",
+                        f"●  {pr_name}",
                         f"Принтер подключён: {pr_name} (кликните для подробностей)",
                     )
                 else:
                     self._set_badge_state(
                         self.header_printer_badge,
                         "err",
-                        "🔴 🖨 Принтер отключён",
+                        "●  Принтер отключён",
                         "Внимание: принтер физически выключен или отсоединён от ПК!",
                     )
 
@@ -460,14 +504,14 @@ class MainWindow(QMainWindow):
                     self._set_badge_state(
                         self.header_scanner_badge,
                         "ok",
-                        f"🟢 📡 {sc_name}",
+                        f"●  {sc_name}",
                         f"Сканер подключён: {sc_name} (кликните для подробностей)",
                     )
                 else:
                     self._set_badge_state(
                         self.header_scanner_badge,
                         "warn",
-                        "🔴 📡 Сканер офлайн",
+                        "●  Сканер офлайн",
                         "Предупреждение: сканер штрихкодов не отвечает или не подключён!",
                     )
 
@@ -679,7 +723,7 @@ def _needs_first_run_setup(store) -> bool:
 
 
 def _run_first_run_wizard(store) -> bool:
-    """Мастер первичной настройки при первом запуске exe на новом ПК: роль (Мастер/Рабочий) и точка (T-01..T-03)."""
+    """Мастер первичной настройки: роль ПК и явно выбранная точка, если она известна."""
     import socket
     import sync as sync_mod
     from PySide6.QtWidgets import (
@@ -734,13 +778,11 @@ def _run_first_run_wizard(store) -> bool:
 
     cmb_point = QComboBox()
     cmb_point.setEditable(True)
-    pts = getattr(store, "points", []) or []
-    if pts:
-        for p in pts:
-            cmb_point.addItem(f"{p['id']} — {p.get('name', '')}", p["id"])
-    else:
-        for pid, pname in [("T-01", "Пост 1"), ("T-02", "Пост 2"), ("T-03", "Пост 3")]:
-            cmb_point.addItem(f"{pid} — {pname}", pid)
+    unset_point = "Точка не настроена"
+    cmb_point.addItem(unset_point, "")
+    for p in (getattr(store, "points", []) or []):
+        cmb_point.addItem(f"{p['id']} — {p.get('name', '')}", p["id"])
+    cmb_point.lineEdit().setPlaceholderText("Выберите точку или введите её код")
 
     ed_pc_name = QLineEdit(socket.gethostname().strip() or "POST-01")
     lbl_master_ip = QLabel("IP-адрес Мастер-ПК:")
@@ -772,55 +814,9 @@ def _run_first_run_wizard(store) -> bool:
     def _on_save():
         role = "master" if rb_master.isChecked() else "worker"
         raw_pt = str(cmb_point.currentText() or "").strip()
-        if not raw_pt:
-            raw_pt = str(cmb_point.currentData() or "T-01").strip()
-        pt_id = raw_pt.split("—")[0].strip().upper() or "T-01"
+        pt_id = "" if raw_pt == unset_point else raw_pt.split("—", 1)[0].strip().upper()
         pc_name = ed_pc_name.text().strip() or socket.gethostname().strip()
         m_ip = ed_master_ip.text().strip()
-
-        # Создаём точку (если её ещё нет) и привязываем к ней этот компьютер в «Точки и ПК»
-        try:
-            import db
-            local_ip = "127.0.0.1"
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                s.settimeout(0.05)
-                s.connect(("8.8.8.8", 80))
-                local_ip = s.getsockname()[0]
-                s.close()
-            except Exception:
-                pass
-
-            with db.get_conn() as conn:
-                # Если пользователь задал собственную точку при первом запуске — очищаем стартовые демо-точки
-                if pt_id not in ("T-01", "T-02", "T-03"):
-                    try:
-                        conn.execute(
-                            "DELETE FROM points WHERE id IN ('T-01', 'T-02', 'T-03') "
-                            "AND id NOT IN (SELECT DISTINCT point_id FROM computers)"
-                        )
-                    except Exception:
-                        pass
-                conn.execute(
-                    "INSERT OR IGNORE INTO points (id, name, address) VALUES (?, ?, ?)",
-                    (pt_id, f"Пост {pt_id}", ""),
-                )
-                comp_exists = conn.execute(
-                    "SELECT id FROM computers WHERE point_id = ? AND (LOWER(name) = LOWER(?) OR LOWER(sync_node) = LOWER(?)) LIMIT 1",
-                    (pt_id, pc_name, pc_name),
-                ).fetchone()
-                if comp_exists is None:
-                    comp_role = "Основной оператор" if role == "master" else "Рабочий пост"
-                    conn.execute(
-                        "INSERT INTO computers (point_id, name, ip, role, sync_node, sync_enabled, online) "
-                        "VALUES (?, ?, ?, ?, ?, 1, 1)",
-                        (pt_id, pc_name, local_ip, comp_role, pc_name),
-                    )
-                conn.commit()
-            if store is not None and hasattr(store, "reload"):
-                store.reload()
-        except Exception:
-            pass
 
         if role == "worker" and not m_ip:
             if QMessageBox.question(
@@ -830,6 +826,35 @@ def _run_first_run_wizard(store) -> bool:
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.Yes,
             ) != QMessageBox.Yes:
+                return
+
+        # No implicit demo point or cleanup of other locations on setup.
+        if pt_id:
+            try:
+                from uuid import uuid4
+                import db
+
+                with db.get_conn() as conn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO points (id, name, address) VALUES (?, ?, ?)",
+                        (pt_id, f"Пост {pt_id}", ""),
+                    )
+                    comp_exists = conn.execute(
+                        "SELECT id FROM computers WHERE point_id = ? AND deleted = 0 "
+                        "AND (LOWER(name) = LOWER(?) OR LOWER(sync_node) = LOWER(?)) LIMIT 1",
+                        (pt_id, pc_name, pc_name),
+                    ).fetchone()
+                    if comp_exists is None:
+                        comp_role = "Основной оператор" if role == "master" else "Рабочий пост"
+                        conn.execute(
+                            "INSERT INTO computers (id, node_id, point_id, name, role, sync_node, sync_enabled, online) "
+                            "VALUES (?, ?, ?, ?, ?, ?, 1, 1)",
+                            (uuid4().hex, db.get_node_id(conn), pt_id, pc_name, comp_role, pc_name),
+                        )
+                if store is not None:
+                    store.reload_points()
+            except Exception:
+                QMessageBox.warning(dlg, "Первичная настройка", "Не удалось сохранить выбранную точку.")
                 return
 
         sync_mod.set_pc_role(store, role, pc_name)
@@ -865,6 +890,7 @@ def _run_first_run_wizard(store) -> bool:
 
 def main():
     app = QApplication(sys.argv)
+    app.setApplicationVersion(APP_VERSION)
     icon = _resolve_app_icon()
     if not icon.isNull():
         app.setWindowIcon(icon)

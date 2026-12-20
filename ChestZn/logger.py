@@ -1,10 +1,11 @@
-"""
+r"""
 Логирование ChestZn.
 Пишет в %APPDATA%\ChestZn\logs\chestzn.log с ротацией по дням.
 При разработке (не .exe) дублирует в консоль.
 """
 import logging
 import os
+import re
 import sys
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
@@ -15,6 +16,46 @@ LOG_DIR = APP_DIR / "logs"
 LOG_FILE = LOG_DIR / "chestzn.log"
 
 _initialized = False
+
+# The log viewer only reads this recent byte window, even for negative searches.
+LOG_PREVIEW_BYTES = 1024 * 1024
+_LOG_ENTRY = re.compile(
+    r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+"
+    r"(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+\[([^\]]+)\]\s+(.*)$"
+)
+
+
+def read_log_tail(path, *, limit=500, level="", search=""):
+    """Read at most LOG_PREVIEW_BYTES from the active file, newest first."""
+    with Path(path).open("rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        start = max(0, size - LOG_PREVIEW_BYTES)
+        starts_on_line = not start
+        if start:
+            stream.seek(start - 1)
+            starts_on_line = stream.read(1) == b"\n"
+        else:
+            stream.seek(0)
+        tail = stream.read(size - start)
+    if not starts_on_line:
+        tail = tail.partition(b"\n")[2]
+    needle = search.strip().casefold()
+    result = []
+    limit = max(1, min(5000, int(limit)))
+    for line in reversed(tail.decode("utf-8-sig", errors="replace").split("\n")):
+        match = _LOG_ENTRY.match(line.rstrip("\r"))
+        if not match:
+            continue
+        ts, severity, module, message = match.groups()
+        if level and severity != level:
+            continue
+        if needle and needle not in message.casefold() and needle not in module.casefold():
+            continue
+        result.append((ts, severity, module, message))
+        if len(result) == limit:
+            break
+    return result, size, bool(start)
+
 
 
 def setup_logging(debug: bool = False):

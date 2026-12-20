@@ -47,12 +47,36 @@ def parse_cz_code(raw: str) -> dict:
     s = str(raw)
 
     # Заменяем escape-последовательность на реальный GS
-    s = s.replace("_x001D_", "\x1d")
+    s = re.sub(r"_x001d_", "\x1d", s, flags=re.IGNORECASE)
 
-    # Убираем пробелы и переводы строк
-    s = s.strip()
+    # Убираем пробелы и переводы строк, но не сам GS.
+    s = s.strip(" \t\r\n")
 
-    # Основной шаблон: 01<gtin>21<sn>[\x1d]91<verify>[\x1d]92<crypto>
+    # GS завершает поле (21). Цифры 91 и 92 внутри серийника — часть номера.
+    # Поддерживаем предыдущий разбор служебных полей после разделителя.
+    explicit = re.match(r"^01(\d{14})21([^\x1d\r\n]+)\x1d", s)
+    if explicit:
+        sn = explicit.group(2)
+        first, separator, second = s[explicit.end():].partition("\x1d")
+        verify = crypto = None
+        if separator and first.startswith("91") and second.startswith("92"):
+            # With both boundaries present, digits inside either field are literal.
+            verify, crypto = first[2:] or None, second[2:] or None
+        elif not separator and first.startswith("91"):
+            # An older export sometimes omitted only the second separator.
+            tail = re.fullmatch(r"91(.+?)92(.+)", first)
+            if tail:
+                verify, crypto = tail.groups()
+        elif not separator and first.startswith("92"):
+            # Legacy apparel export: 13-character serial, 91, four characters,
+            # then the sole separator before 92. Don't guess any other length.
+            legacy = re.fullmatch(r"(.{13})91(.{4})", sn)
+            if legacy:
+                sn, verify = legacy.groups()
+            crypto = first[2:] or None
+        return {"gtin": explicit.group(1), "sn": sn, "verify": verify, "crypto": crypto}
+
+    # Старые файлы без разделителя поля (21).
     # Разделитель \x1d необязателен
     pattern = re.compile(
         r"^01(\d{14})21(.+?)(?:\x1d)?91([^\x1d]+)(?:\x1d)?92(.+)$",

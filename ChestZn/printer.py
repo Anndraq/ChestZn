@@ -94,7 +94,7 @@ def save_config(cfg: Dict[str, Any]) -> bool:
 
 
 def detect_point(cfg: Optional[Dict[str, Any]] = None, store=None, *args, **kwargs) -> str:
-    """Определяет идентификатор текущей рабочей точки (например, 'T-01')."""
+    """Читает назначенную рабочую точку; без назначения возвращает пустое значение."""
     if store is not None:
         try:
             pt = getattr(store, "current_point", None)
@@ -127,15 +127,7 @@ def detect_point(cfg: Optional[Dict[str, Any]] = None, store=None, *args, **kwar
     except Exception:
         pass
 
-    try:
-        host = socket.gethostname().upper()
-        m = re.search(r"(?:T|P|POST|POINT)[-_]?(\d{1,2})", host)
-        if m:
-            return f"T-{int(m.group(1)):02d}"
-    except Exception:
-        pass
-
-    return "T-01"
+    return ""
 
 
 def detect_language(name: str) -> str:
@@ -374,66 +366,57 @@ def get_active_template_spec(gtin: str = "", store: Any = None, tab_override: st
     }
 
 
-def resolve_label_field_values(code: str, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
-    """
-    Собирает значения всех полей этикетки (`gtin`, `sn`/`serial`, `shk`, `name`/`name_ru`, `date` и др.)
-    для конкретного печатаемого кода ЧЗ:
-    1. Разбирает GS1 DataMatrix (`01<GTIN>21<SN>...`).
-    2. Ищет название товара и внешний ШК в активном заказе оператора или в БД (`pool_codes`, `gtin_map`).
-    3. Дополняет переданными метаданными из `cfg`.
-    """
+class _InvalidMarkingCode(ValueError):
+    pass
+
+
+def _marking_identity(code: str) -> Tuple[str, str]:
+    """Use the identity in the supplied DataMatrix, not settings or template fields."""
+    from cz_import import parse_cz_code
+
+    raw = str(code or "").strip(" \t\r\n").lstrip("\x1d")
+    if raw.startswith("(01)"):
+        # Human-readable GS1: recognize field delimiters, not ordinary punctuation in (21).
+        match = re.match(r"^\(01\)([0-9]{14})\(21\)(.+?)(?=\(91\)|\(92\)|$)", raw)
+        gtin, sn = match.groups() if match else ("", "")
+    else:
+        parsed = parse_cz_code(raw)
+        gtin, sn = parsed.get("gtin") or "", parsed.get("sn") or ""
+    if not re.fullmatch(r"[0-9]{14}", gtin) or not sn.strip() or len(sn) > 20 or any(ord(ch) < 32 for ch in sn):
+        raise _InvalidMarkingCode("В коде маркировки отсутствует или повреждён GTIN либо серийный номер. Этикетка не отправлена.")
+    return gtin, sn
+
+
+def resolve_label_field_values(
+    code: str, cfg: Optional[Dict[str, Any]] = None, *, identity: Optional[Tuple[str, str]] = None,
+) -> Dict[str, str]:
+    """Collect fields for this code and queued job only, independent of the screen's active order."""
     from datetime import datetime
-    from barcode import parse_datamatrix_gs1
+    import db
+    from product_catalog import load_fields
 
     cfg = cfg or {}
-    parsed = parse_datamatrix_gs1(code)
-    gtin = str(cfg.get("gtin") or parsed.get("gtin") or "").strip()
-    sn = str(cfg.get("sn") or cfg.get("serial") or parsed.get("sn") or "").strip()
+    gtin, sn = identity if identity is not None else _marking_identity(code)
     shk = str(cfg.get("barcode") or cfg.get("shk") or "").strip()
-    prod_name = str(cfg.get("product_name") or cfg.get("title") or cfg.get("name_ru") or cfg.get("name") or "").strip()
+    prod_name = str(cfg.get("product_name") or cfg.get("title") or cfg.get("name_ru") or "").strip()
 
-    # Проверяем активную партию в окне оператора или БД, чтобы подтянуть реальное наименование товара и ШК
-    try:
-        from PySide6.QtWidgets import QApplication
-        app = QApplication.instance()
-        if app is not None:
-            for w in app.topLevelWidgets():
-                op = getattr(w, "operator", None)
-                if op is not None:
-                    b_info = getattr(op, "_active_batch_info", None)
-                    if isinstance(b_info, dict):
-                        if not prod_name and b_info.get("title"):
-                            prod_name = str(b_info["title"]).strip()
-                        if not shk and b_info.get("shk"):
-                            shk = str(b_info["shk"]).strip()
-                        if not gtin and b_info.get("gtin"):
-                            gtin = str(b_info["gtin"]).strip()
-                    break
-    except Exception:
-        pass
+    with db.get_conn() as conn:
+        record = conn.execute("SELECT label_fields FROM pool_codes WHERE code=?", (code,)).fetchone()
+        if not shk:
+            mapping = conn.execute(
+                "SELECT foreign_gtin FROM gtin_map WHERE cz_gtin=? OR LTRIM(cz_gtin, '0')=? LIMIT 1",
+                (gtin, gtin.lstrip("0")),
+            ).fetchone()
+            if mapping:
+                shk = str(mapping[0] or "").strip()
 
-    if gtin and (not shk or not prod_name):
-        try:
-            import db
-            with db.get_conn() as conn:
-                if not shk:
-                    row_g = conn.execute(
-                        "SELECT foreign_gtin FROM gtin_map WHERE cz_gtin = ? OR LTRIM(cz_gtin, '0') = ? LIMIT 1",
-                        (gtin, gtin.lstrip("0"))
-                    ).fetchone()
-                    if row_g:
-                        shk = str(row_g[0] or "").strip()
-        except Exception:
-            pass
-
-    if not shk and gtin:
-        shk = gtin.lstrip("0") or gtin
-
+    fields = json.loads(record[0]) if record and record[0] is not None else load_fields(gtin)
+    prod_name = str(fields.get("name_ru") or fields.get("name") or prod_name).strip()
     values: Dict[str, str] = {
-        "gtin": gtin or "04607001234567",
-        "shk": shk or gtin or "4607001234567",
-        "sn": sn or "SN000001",
-        "serial": sn or "SN000001",
+        "gtin": gtin,
+        "shk": shk,
+        "sn": sn,
+        "serial": sn,
         "name": prod_name,
         "name_ru": prod_name,
         "date": datetime.now().strftime("%d.%m.%Y"),
@@ -442,15 +425,8 @@ def resolve_label_field_values(code: str, cfg: Optional[Dict[str, Any]] = None) 
     for k, v in cfg.items():
         if isinstance(v, (str, int, float)) and k.lower() not in values:
             values[k.lower()] = str(v)
-    import db
-    from product_catalog import load_fields
-
-    with db.get_conn() as conn:
-        record = conn.execute("SELECT label_fields FROM pool_codes WHERE code=?", (code,)).fetchone()
-    fields = json.loads(record[0]) if record and record[0] is not None else load_fields(gtin)
-    if fields.get("name_ru"):
-        values["name"] = fields["name_ru"]
-    values.update(fields)
+    # Excel template columns may share these names, but cannot replace label identity.
+    values.update({k: v for k, v in fields.items() if k not in {"gtin", "shk", "sn", "serial", "name", "name_ru"}})
     return values
 
 
@@ -459,6 +435,8 @@ def _format_field_text(f: Dict[str, Any], field_values: Dict[str, str]) -> str:
     fname = str(f.get("name") or "").strip()
     fname_l = fname.lower()
     flabel = str(f.get("label") or "").strip()
+    if f.get("static_text"):
+        return flabel
     val = str(field_values.get(fname_l) or "").strip()
 
     if fname_l in ("name", "name_ru"):
@@ -726,7 +704,8 @@ def render_template_section_to_qimage(
       начертанием, межстрочным интервалом и переносом строк внутри рамки.
     """
     from PySide6.QtCore import Qt, QRect
-    from PySide6.QtGui import QImage, QPainter, QColor, QFont, QFontMetrics, QPen
+    from PySide6.QtGui import QImage, QPainter, QColor
+    from label_text_layout import draw_text_frame, layout_text, text_bounds
     from barcode import render_datamatrix
 
     if section.get("group_label"):
@@ -773,6 +752,7 @@ def render_template_section_to_qimage(
             painter.drawPixmap(QRect(sx, sy, ssz, ssz), pix)
 
     # 2. Отрисовка текстовых полей шаблона
+    bounds = text_bounds(w_dots, h_dots, dpi)
     for f in fields:
         if f.get("name") == "dataMatrix":
             continue
@@ -785,99 +765,11 @@ def render_template_section_to_qimage(
         saved_w_dots = int(f["width"]) if ("width" in f and f["width"] is not None) else None
         saved_h_dots = int(f["height"]) if ("height" in f and f["height"] is not None) else None
 
-        font_size_pt = max(6, int(f.get("font_size") or 10))
-        target_font_px = max(8, int(round(font_size_pt * dpi / 72.0)))
-        is_bold = bool(f.get("bold", False))
-        is_italic = bool(f.get("italic", False))
-        line_spacing = float(f.get("line_spacing") or 1.15)
-
-        sx = x_dots
-        sy = y_dots
-
-        def _layout_text(px_size: int):
-            f_obj = QFont("Arial")
-            f_obj.setBold(is_bold)
-            f_obj.setItalic(is_italic)
-            f_obj.setPixelSize(max(8, px_size))
-            fm_obj = QFontMetrics(f_obj)
-
-            if saved_w_dots is not None and saved_w_dots > 20:
-                bw = max(24, saved_w_dots)
-            else:
-                avail_natural = max(32, right_px - sx)
-                words = text_str.split()
-                max_word_w = max((fm_obj.horizontalAdvance(w) for w in words), default=0) + 8
-                single_line_w = fm_obj.horizontalAdvance(text_str) + 8
-                bw = min(avail_natural, max(max_word_w, single_line_w))
-
-            bw = min(bw, right_px - left_px)
-            lh = max(10, int(round(fm_obj.height() * line_spacing)))
-            lines_out: List[str] = []
-            cur_l = ""
-            max_line_w = max(12, bw - 6)
-            for raw_para in text_str.splitlines() or [text_str]:
-                for word in raw_para.split():
-                    test_l = f"{cur_l} {word}".strip()
-                    if fm_obj.horizontalAdvance(test_l) <= max_line_w:
-                        cur_l = test_l
-                    else:
-                        if cur_l:
-                            lines_out.append(cur_l)
-                            cur_l = ""
-                        if fm_obj.horizontalAdvance(word) > max_line_w:
-                            chunk = ""
-                            for ch in word:
-                                if fm_obj.horizontalAdvance(chunk + ch) <= max_line_w or not chunk:
-                                    chunk += ch
-                                else:
-                                    lines_out.append(chunk)
-                                    chunk = ch
-                            cur_l = chunk
-                        else:
-                            cur_l = word
-                if cur_l:
-                    lines_out.append(cur_l)
-                    cur_l = ""
-            nat_h = max(fm_obj.height() + 4, len(lines_out) * lh + 4)
-            return f_obj, fm_obj, bw, lh, lines_out, nat_h
-
-        min_px = max(8, int(round(6 * dpi / 72.0)))
-        cur_px = target_font_px
-        font, fm, box_w, line_h, wrapped_lines, natural_h = _layout_text(cur_px)
-
-        if saved_h_dots is not None and saved_h_dots > 14:
-            target_box_h = min(max(18, saved_h_dots), bottom_px - top_px)
-            while natural_h > target_box_h and cur_px > min_px:
-                cur_px = max(min_px, cur_px - max(1, (cur_px - min_px) // 4 or 1))
-                font, fm, box_w, line_h, wrapped_lines, natural_h = _layout_text(cur_px)
-            box_h = target_box_h
-        else:
-            max_avail_h = max(18, bottom_px - max(top_px, min(sy, bottom_px - 18)))
-            while natural_h > max_avail_h and cur_px > min_px:
-                cur_px = max(min_px, cur_px - max(1, (cur_px - min_px) // 4 or 1))
-                font, fm, box_w, line_h, wrapped_lines, natural_h = _layout_text(cur_px)
-            box_h = min(natural_h, bottom_px - top_px)
-
-        sx = max(left_px, min(sx, right_px - box_w))
-        sy = max(top_px, min(sy, bottom_px - box_h))
-        if natural_h > box_h:
+        frame = layout_text(text_str, f, x_dots, y_dots, bounds, dpi, saved_w_dots, saved_h_dots)
+        if not frame.fits:
             painter.end()
             raise ValueError(f"Текст поля «{f.get('label') or f.get('name')}» не помещается в рамку даже при 6 pt. Увеличьте рамку в шаблоне.")
-        ascent = fm.ascent()
-
-        rect = QRect(sx, sy, box_w, box_h)
-        painter.save()
-        painter.setClipRect(rect, Qt.IntersectClip)
-        painter.setFont(font)
-        painter.setPen(QPen(QColor(0, 0, 0)))
-
-        cur_y = sy + ascent + 2
-        for l_idx, line in enumerate(wrapped_lines):
-            if l_idx > 0 and (cur_y - ascent) >= (sy + box_h):
-                break
-            painter.drawText(sx + 2, cur_y, line)
-            cur_y += line_h
-        painter.restore()
+        draw_text_frame(painter, frame, QColor(0, 0, 0))
 
     painter.end()
     return img
@@ -961,7 +853,7 @@ def _print_sections_via_windows_gdi(
     Отправляет срендеренный макет этикетки (1 или 2 секции при раздельном режиме «ЧЗ + Русификатор»)
     через системный драйвер принтера Windows (`QPrinter` + `QPainter`) с точным размером страницы в мм.
     """
-    from PySide6.QtCore import QSizeF, QRectF, QMarginsF, Qt
+    from PySide6.QtCore import QSizeF, QRectF
     from PySide6.QtGui import QPageSize, QPageLayout, QPainter
     from PySide6.QtPrintSupport import QPrinter
 
@@ -1012,7 +904,7 @@ def _print_sections_via_windows_gdi(
                 layout.setUnits(QPageLayout.Millimeter)
                 qprinter.setPageMargins(layout.minimumMargins(), QPageLayout.Millimeter)
                 if not qprinter.newPage():
-                    return {"ok": False, "info": "Не удалось создать страницу печати", "error_code": "SPOOLER_ERROR"}
+                    return {"ok": False, "uncertain": True, "info": "Не удалось создать страницу печати", "error_code": "SPOOLER_ERROR"}
 
             img = render_template_section_to_qimage(code, sec, field_values)
             painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
@@ -1025,30 +917,34 @@ def _print_sections_via_windows_gdi(
             phys_h = sec_h_mm / 25.4 * qprinter.logicalDpiY()
             scale = min(1.0, target_rect.width() / phys_w, target_rect.height() / phys_h)
             if scale <= 0:
-                return {"ok": False, "info": "У принтера нет доступной области печати", "error_code": "PAGE_SIZE_ERROR"}
+                return {"ok": False, "uncertain": idx > 0, "info": "У принтера нет доступной области печати", "error_code": "PAGE_SIZE_ERROR"}
             draw_rect = QRectF(0, 0, phys_w * scale, phys_h * scale)
             painter.drawImage(draw_rect, img, QRectF(img.rect()))
+    except Exception as exc:
+        return {"ok": False, "uncertain": True, "info": f"Не удалось завершить задание печати: {exc}"}
     finally:
-        painter.end()
+        accepted = painter.end()
+    if not accepted:
+        return {"ok": False, "uncertain": True, "info": "Драйвер не подтвердил приём задания печати."}
 
     return {
         "ok": True,
-        "info": f"Этикетка ({int(w_mm)}×{int(h_mm)} мм, {dpi} DPI) напечатана на «{printer_name}»",
+        "info": f"Этикетка ({int(w_mm)}×{int(h_mm)} мм, {dpi} DPI) принята на печать · {printer_name}",
     }
 
 
 def _send_raw_bytes_to_printer(pr_name: str, pr_ip: str, pr_port: int, raw_payload: bytes) -> Dict[str, Any]:
     """Отправляет сформированные байты команд ZPL / TSPL / EZPL по TCP/IP или через Windows Spooler."""
     if pr_ip and pr_ip != "—":
+        sending = False
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(2.5)
-            sock.connect((pr_ip, int(pr_port or 9100)))
-            sock.sendall(raw_payload)
-            sock.close()
+            with socket.create_connection((pr_ip, int(pr_port or 9100)), timeout=2.5) as sock:
+                sending = True
+                sock.sendall(raw_payload)
             return {"ok": True, "info": f"Отправлено по сети {pr_ip}:{pr_port}"}
-        except Exception as e:
-            return {"ok": False, "info": f"Ошибка сетевой печати ({pr_ip}:{pr_port}): {e}", "error_code": "NET_ERROR"}
+        except OSError as exc:
+            return {"ok": False, "uncertain": sending, "error_code": "NET_ERROR",
+                    "info": f"Ошибка сетевой печати ({pr_ip}:{pr_port}): {exc}"}
 
     import platform
     if platform.system() != "Windows":
@@ -1067,13 +963,20 @@ def _send_raw_bytes_to_printer(pr_name: str, pr_ip: str, pr_port: int, raw_paylo
                 "error_code": "PRINTER_OFFLINE",
             }
 
-        job = win32print.StartDocPrinter(h, 1, ("Dotmark Label", None, "RAW"))
+        win32print.StartDocPrinter(h, 1, ("Dotmark Label", None, "RAW"))
         try:
             win32print.StartPagePrinter(h)
-            win32print.WritePrinter(h, raw_payload)
+            written = win32print.WritePrinter(h, raw_payload)
+            if written != len(raw_payload):
+                raise OSError(f"Очередь приняла {written} из {len(raw_payload)} байт")
             win32print.EndPagePrinter(h)
-        finally:
             win32print.EndDocPrinter(h)
+        except Exception as exc:
+            try:
+                win32print.AbortPrinter(h)
+            except Exception as abort_error:
+                log.warning("Не удалось отменить задание печати: %s", abort_error)
+            return {"ok": False, "uncertain": True, "info": f"Проверьте очередь принтера «{pr_name}». {exc}"}
         return {"ok": True, "info": f"Отправлено на принтер «{pr_name}»"}
     finally:
         win32print.ClosePrinter(h)
@@ -1106,6 +1009,11 @@ def print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs)
        для режима `windows` (и `auto` на обычных/GDI принтерах) рендерит макет 1-в-1 как на предпросмотре
        и отправляет через драйвер Windows (`QPrinter`).
     """
+    try:
+        identity = _marking_identity(code)
+    except _InvalidMarkingCode as exc:
+        return {"ok": False, "info": str(exc), "error_code": "INVALID_MARKING_CODE"}
+
     if cfg is None:
         cfg = load_config()
 
@@ -1115,6 +1023,11 @@ def print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs)
     is_conn = cfg.get("connected", True) and cfg.get("online", True)
 
     if (not is_conn or not pr_name) and not pr_ip:
+        if cfg.get("_fixed_printer"):
+            return {
+                "ok": False, "error_code": "PRINTER_OFFLINE",
+                "info": f"Назначенный принтер недоступен: {pr_name or 'не выбран'}.",
+            }
         try:
             from device_discovery import get_currently_connected_printer
             live = get_currently_connected_printer(preferred_name=pr_name, force_refresh=False)
@@ -1138,7 +1051,7 @@ def print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs)
 
     try:
         # 1. Подготавливаем значения полей этикетки (GTIN, SN, ШК, Наименование товара)
-        field_values = resolve_label_field_values(code, cfg)
+        field_values = resolve_label_field_values(code, cfg, identity=identity)
         gtin_val = field_values.get("gtin", "")
 
         # 2. Загружаем активный шаблон этикетки из БД

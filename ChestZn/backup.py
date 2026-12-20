@@ -4,7 +4,9 @@
 - Автоматическое удаление старых бэкапов: раз в полгода (удаляются бэкапы старше 6 месяцев = 180 дней).
 """
 import os
-import shutil
+from contextlib import closing
+from tempfile import TemporaryDirectory
+from time import monotonic
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,26 +25,7 @@ def get_app_dir() -> Path:
 
 def get_db_path() -> Path:
     """Надёжно определяет путь к активной базе данных Dotmark."""
-    for attr in ("DB_PATH", "DB_FILE", "db_path", "DATABASE_PATH"):
-        if hasattr(db, attr) and getattr(db, attr):
-            p = Path(getattr(db, attr))
-            if p.exists():
-                return p
-
-    # Пробуем узнать точный путь через активное подключение к SQLite
-    try:
-        if hasattr(db, "get_conn"):
-            with db.get_conn() as conn:
-                for row in conn.execute("PRAGMA database_list").fetchall():
-                    # row: (seq, name, file)
-                    db_name = row[1] if isinstance(row, (list, tuple)) else row["name"]
-                    db_file = row[2] if isinstance(row, (list, tuple)) else row["file"]
-                    if db_name == "main" and db_file:
-                        return Path(db_file)
-    except Exception:
-        pass
-
-    return get_app_dir() / "chestzn.db"
+    return Path(db.DB_FILE)
 
 
 APP_DIR = get_app_dir()
@@ -60,8 +43,38 @@ def ensure_backup_dir() -> Path:
 
 def make_backup_path(prefix: str = "chestzn") -> Path:
     ensure_backup_dir()
-    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
     return BACKUP_DIR / f"{prefix}_{stamp}.db"
+
+
+def _check_snapshot(conn):
+    if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        raise ValueError("Повреждённая резервная копия")
+    conn.execute("SELECT code, gtin, used FROM pool_codes LIMIT 0")
+    conn.execute("SELECT key, value FROM meta LIMIT 0")
+
+
+def _copy_database(source, target):
+    # sqlite3.backup повторяет BUSY/LOCKED без ограничения даже при заданном timeout соединения.
+    deadline = monotonic() + 10
+
+    def check_lock(status, remaining, total):
+        # Python 3.9's sqlite3 wrapper does not export the SQLite result codes.
+        if status in (getattr(sqlite3, "SQLITE_BUSY", 5), getattr(sqlite3, "SQLITE_LOCKED", 6)) and monotonic() >= deadline:
+            raise TimeoutError("База занята. Остановите сканирование и печать и повторите попытку.")
+
+    source.backup(target, progress=check_lock)
+
+
+def _save_snapshot(source, target):
+    """SQLite включает подтверждённые записи WAL в снимок даже при активных читателях."""
+    with TemporaryDirectory(dir=target.parent) as folder:
+        snapshot = Path(folder) / "snapshot.db"
+        with closing(db.connect_database(snapshot)) as dest:
+            _copy_database(source, dest)
+        with closing(db.connect_database(snapshot)) as check:
+            _check_snapshot(check)
+        snapshot.rename(target)
 
 
 def create_backup(is_auto: bool = False) -> Dict[str, Any]:
@@ -76,30 +89,10 @@ def create_backup(is_auto: bool = False) -> Dict[str, Any]:
         return {"ok": False, "info": f"Файл БД не найден ({db_file.name})"}
 
     prefix = "chestzn_auto" if is_auto else "chestzn"
-    target = make_backup_path(prefix=prefix)
     try:
-        # Сначала пробуем сбросить WAL-журнал через активное (в т.ч. SQLCipher) соединение db.get_conn()
-        # и безопасно скопировать файл БД, чтобы не падать с "file is not a database" на зашифрованной БД
-        copied_ok = False
-        try:
-            if hasattr(db, "get_conn"):
-                with db.get_conn() as conn:
-                    try:
-                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    except Exception:
-                        pass
-                shutil.copy2(str(db_file), str(target))
-                copied_ok = target.exists() and target.stat().st_size > 0
-        except Exception:
-            copied_ok = False
-
-        if not copied_ok:
-            src = sqlite3.connect(str(db_file), timeout=10.0)
-            dst = sqlite3.connect(str(target))
-            with dst:
-                src.backup(dst)
-            dst.close()
-            src.close()
+        target = make_backup_path(prefix=prefix)
+        with closing(db.connect_database(db_file)) as source:
+            _save_snapshot(source, target)
 
         size_kb = max(1, target.stat().st_size // 1024)
         kind_label = "Автобэкап (раз в 2 недели)" if is_auto else "Бэкап"
@@ -109,20 +102,11 @@ def create_backup(is_auto: bool = False) -> Dict[str, Any]:
         deleted_old = cleanup_res.get("deleted_count", 0)
 
         try:
-            if hasattr(db, "get_conn"):
-                with db.get_conn() as conn:
-                    tbl_row = conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('settings', 'app_settings') LIMIT 1"
-                    ).fetchone()
-                    if tbl_row is not None:
-                        tbl_name = tbl_row[0] if isinstance(tbl_row, (list, tuple)) else tbl_row["name"]
-                        conn.execute(
-                            f"INSERT OR REPLACE INTO {tbl_name} (key, value) VALUES ('last_auto_backup', ?)",
-                            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),)
-                        )
-                        conn.commit()
-        except Exception:
-            pass
+            with db.get_conn() as conn:
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_auto_backup', ?)",
+                             (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),))
+        except Exception as exc:
+            log.warning("Не удалось сохранить время копирования: %s", exc)
 
         extra_msg = f" · удалено старых (>6 мес.): {deleted_old}" if deleted_old > 0 else ""
         return {
@@ -190,7 +174,7 @@ def cleanup_old_backups(max_age_days: int = BACKUP_RETENTION_DAYS) -> Dict[str, 
             if hasattr(db, "get_conn"):
                 with db.get_conn() as conn:
                     conn.execute(
-                        "INSERT OR REPLACE INTO settings (key, value) VALUES ('last_backup_cleanup', ?)",
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_backup_cleanup', ?)",
                         (f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} (удалено: {len(deleted_names)})",)
                     )
                     conn.commit()
@@ -218,7 +202,7 @@ def purge_old_db_records(retention_days: int = BACKUP_RETENTION_DAYS) -> Dict[st
     """
     Удаляет из БД архивные записи старше retention_days (по умолчанию 180 дней):
     - scanner_stats старше cutoff_date
-    - использованные/напечатанные коды pool_codes (used=1 AND printed=1) старше cutoff_ts
+    - коды pool_codes (used=1 AND printed=1), напечатанные до cutoff_ts
       (свободные коды used=0 никогда не удаляются)
     """
     cutoff_dt = datetime.now() - timedelta(days=int(retention_days or BACKUP_RETENTION_DAYS))
@@ -243,9 +227,9 @@ def purge_old_db_records(retention_days: int = BACKUP_RETENTION_DAYS) -> Dict[st
                         (r[1] if isinstance(r, (list, tuple)) else r["name"])
                         for r in conn.execute("PRAGMA table_info(pool_codes)").fetchall()
                     }
-                    if "created_at" in cols:
+                    if "printed_at" in cols:
                         cur2 = conn.execute(
-                            "DELETE FROM pool_codes WHERE used = 1 AND printed = 1 AND created_at != '' AND created_at < ?",
+                            "DELETE FROM pool_codes WHERE used = 1 AND printed = 1 AND printed_at != '' AND printed_at < ?",
                             (cutoff_ts,),
                         )
                         deleted_codes = int(cur2.rowcount or 0)
@@ -278,21 +262,20 @@ def auto_backup_if_needed(
     """
     try:
         cleanup_old_backups(max_age_days=retention_days)
-        purge_old_db_records(retention_days=retention_days)
     except Exception as e:
         log.warning("Ошибка плановой очистки старых бэкапов: %s", e)
 
     last = last_backup_time()
-    if last is None:
-        log.info("Автобэкап (14 дн.): бэкапов ещё нет — создаём первый")
-        return create_backup(is_auto=True)
+    if last is not None:
+        age_days = (datetime.now() - last).total_seconds() / 86400
+        if age_days < float(interval_days):
+            return None
 
-    age_days = (datetime.now() - last).total_seconds() / (3600.0 * 24.0)
-    if age_days >= float(interval_days):
-        log.info("Автобэкап: прошло %.1f дн. (порог %d дн.) — создаём новый бэкап", age_days, interval_days)
-        return create_backup(is_auto=True)
-
-    return None
+    result = create_backup(is_auto=True)
+    if result["ok"]:
+        # Устаревшие записи должны попасть в проверенный снимок перед очисткой.
+        purge_old_db_records(retention_days=retention_days)
+    return result
 
 
 def restore_backup(backup_path: str) -> Dict[str, Any]:
@@ -301,28 +284,22 @@ def restore_backup(backup_path: str) -> Dict[str, Any]:
     Текущая БД предварительно сохраняется как chestzn_before_restore_*.db.
     """
     src_path = Path(backup_path)
-    if not src_path.exists():
+    if not src_path.is_file():
         log.error("Восстановление: файл не найден (%s)", backup_path)
         return {"ok": False, "info": "Файл бэкапа не найден"}
 
     target_db = get_db_path()
     try:
-        if target_db.exists():
-            ensure_backup_dir()
-            stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            safety = BACKUP_DIR / f"chestzn_before_restore_{stamp}.db"
-            shutil.copy2(str(target_db), str(safety))
-            log.info("Текущая БД сохранена перед восстановлением: %s", safety.name)
-
-        for suffix in ("-wal", "-shm"):
-            aux = Path(str(target_db) + suffix)
-            if aux.exists():
-                try:
-                    aux.unlink()
-                except Exception as e:
-                    log.warning("Не удалось удалить %s: %s", aux.name, e)
-
-        shutil.copy2(str(src_path), str(target_db))
+        if not target_db.is_file() or src_path.samefile(target_db):
+            raise ValueError("Выберите отдельную копию для восстановления текущей базы.")
+        with closing(db.connect_database(src_path)) as source:
+            _check_snapshot(source)
+            with closing(db.connect_database(target_db)) as live:
+                safety = make_backup_path("chestzn_before_restore")
+                _save_snapshot(live, safety)
+                log.info("Текущая БД сохранена перед восстановлением: %s", safety.name)
+                # SQLite выполняет замену транзакционно, без удаления открытых WAL/SHM.
+                _copy_database(source, live)
         size_kb = max(1, target_db.stat().st_size // 1024)
         log.info("БД восстановлена из %s (%s КБ)", src_path.name, size_kb)
         return {

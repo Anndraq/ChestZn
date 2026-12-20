@@ -1,5 +1,6 @@
 """Админ-панель: боковое меню + QStackedWidget с разделами."""
 import re
+from pathlib import Path
 from typing import Optional
 from threading import Thread
 
@@ -8,8 +9,8 @@ from PySide6.QtWidgets import (
     QPushButton, QStackedWidget, QTableWidget, QTableWidgetItem,
     QHeaderView, QGridLayout, QSizePolicy, QAbstractItemView,
     QLineEdit, QComboBox, QMessageBox, QCheckBox, QSpinBox,
-    QDoubleSpinBox, QInputDialog, QTabWidget,
-    QTreeWidget, QTreeWidgetItem, QPlainTextEdit, QDialog
+    QDoubleSpinBox, QInputDialog, QTabWidget, QMenu, QScrollArea,
+    QTreeWidget, QTreeWidgetItem, QPlainTextEdit, QDialog, QListView
 )
 
 from edit_point_window import EditPointDialog
@@ -18,7 +19,7 @@ from device_dialogs import (
 )
 
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QSortFilterProxyModel, QEvent, QPoint
 from PySide6.QtGui import QColor, QBrush
 
 from store import Store
@@ -45,6 +46,7 @@ def table(headers: list) -> QTableWidget:
     t = QTableWidget(0, len(headers))
     t.setHorizontalHeaderLabels(headers)
     t.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+    t.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
     t.verticalHeader().setVisible(False)
     t.setEditTriggers(QAbstractItemView.NoEditTriggers)
     t.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -73,11 +75,11 @@ def cell(text, color: Optional[str] = None, mono: bool = False) -> QTableWidgetI
                 "#f8fafc": "#0f172a",
                 "#c9d1d9": "#1e293b",
                 "#f1f5f9": "#0f172a",
-                "#38bdf8": "#0284c7",
+                "#38bdf8": "#1d57ae",
                 "#93c5fd": "#2e5988",
                 "#4ade80": "#246e53",
-                "#34d399": "#059669",
-                "#22c55e": "#2e8b69",
+                "#34d399": "#006b56",
+                "#22c55e": "#006b56",
                 "#f87171": "#dc2626",
                 "#f59e0b": "#d97706",
             }
@@ -88,8 +90,103 @@ def cell(text, color: Optional[str] = None, mono: bool = False) -> QTableWidgetI
     return it
 
 
+class _ProductCombo(QComboBox):
+    """Search only inside the popup. Typing never changes the selected product."""
+    search_role = Qt.UserRole + 1
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._popup = QFrame(self, Qt.Popup)
+        self._popup.setFrameShape(QFrame.StyledPanel)
+        layout = QVBoxLayout(self._popup)
+        layout.setContentsMargins(5, 5, 5, 5)
+        layout.setSpacing(3)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Поиск по названию, артикулу, GTIN или штрихкоду")
+        self.search.setAccessibleName("Поиск товара")
+        self.search.setClearButtonEnabled(True)
+        layout.addWidget(self.search)
+        self.results = QListView()
+        self.results.setAccessibleName("Найденные товары")
+        self.results.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.results.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.results.setTextElideMode(Qt.ElideRight)
+        self._filter = QSortFilterProxyModel(self)
+        self._filter.setSourceModel(self.model())
+        self._filter.setFilterRole(self.search_role)
+        self._filter.setFilterCaseSensitivity(Qt.CaseInsensitive)
+        self.results.setModel(self._filter)
+        layout.addWidget(self.results, 1)
+        self._empty = QLabel("Товары не найдены")
+        self._empty.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self._empty)
+        self._empty.hide()
+        self.search.textChanged.connect(self._filter_items)
+        self.results.clicked.connect(self._choose)
+        self.search.installEventFilter(self)
+        self.results.installEventFilter(self)
+
+    def _filter_items(self, text):
+        self._filter.setFilterFixedString(text.strip())
+        current = self._filter.mapFromSource(self.model().index(self.currentIndex(), 0))
+        if not current.isValid():
+            current = self._filter.index(0, 0)
+        self.results.setCurrentIndex(current)
+        self.results.setVisible(self._filter.rowCount() > 0)
+        self._empty.setVisible(self._filter.rowCount() == 0)
+
+    def showPopup(self):
+        self.search.clear()
+        self._filter_items("")
+        screen = self.screen().availableGeometry()
+        top = self.mapToGlobal(QPoint(0, 0))
+        below = top.y() + self.height()
+        width = min(self.width(), screen.width())
+        row_h = max(self.results.sizeHintForRow(0), self.fontMetrics().height() + 8)
+        wanted = self.search.sizeHint().height() + min(max(self.count(), 1), 9) * row_h + 20
+        room_below = screen.bottom() + 1 - below
+        room_above = top.y() - screen.top()
+        upwards = room_below < wanted and room_above > room_below
+        height = max(1, min(wanted, room_above if upwards else room_below))
+        x = max(screen.left(), min(top.x(), screen.right() + 1 - width))
+        self._popup.setGeometry(x, top.y() - height if upwards else below, width, height)
+        self._popup.show()
+        self.search.setFocus(Qt.PopupFocusReason)
+        self.results.scrollTo(self.results.currentIndex())
+
+    def hidePopup(self):
+        self._popup.hide()
+        super().hidePopup()
+
+    def _choose(self, index):
+        source = self._filter.mapToSource(index)
+        if source.isValid():
+            self.setCurrentIndex(source.row())
+            self.hidePopup()
+            self.activated.emit(source.row())
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.KeyPress:
+            key = event.key()
+            if key == Qt.Key_Escape:
+                self.hidePopup()
+                return True
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                self._choose(self.results.currentIndex())
+                return True
+            if watched is self.search and key in (Qt.Key_Up, Qt.Key_Down):
+                row = self.results.currentIndex().row() + (1 if key == Qt.Key_Down else -1)
+                index = self._filter.index(max(0, min(row, self._filter.rowCount() - 1)), 0)
+                self.results.setCurrentIndex(index)
+                self.results.scrollTo(index)
+                return True
+        return super().eventFilter(watched, event)
+
+
 class AdminWindow(QWidget):
     template_catalog_ready = Signal(int, str, object, str)
+    template_binding_ready = Signal(str, object, str)
+    dashboard_metrics_ready = Signal(object)
 
     def __init__(self, store: Store, parent=None):
         super().__init__(parent)
@@ -99,26 +196,38 @@ class AdminWindow(QWidget):
         from PySide6.QtCore import QTimer
         self._tpl_catalog_request = 0
         self._tpl_product_batch = ""
-        self._tpl_selected_gtin = ""
+        self._tpl_catalog_error = ""
+        self._tpl_binding = None
+        self._tpl_drafts = {}
+        self.template_binding_ready.connect(self._on_tpl_binding_ready, Qt.QueuedConnection)
         self.template_catalog_ready.connect(self._on_tpl_catalog_ready)
         self._tpl_preview_timer = QTimer(self)
         self._tpl_preview_timer.setSingleShot(True)
         self._tpl_preview_timer.setInterval(30)
         self._tpl_preview_timer.timeout.connect(self._tpl_refresh_preview_now)
+        self.dashboard_metrics_ready.connect(self._on_dashboard_metrics_ready, Qt.QueuedConnection)
         self._dashboard_metrics_timer = QTimer(self)
         self._dashboard_metrics_timer.setInterval(3000)
         self._dashboard_metrics_timer.timeout.connect(self._refresh_dashboard_metrics)
         self._dashboard_metrics_timer.start()
 
-        root = QHBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        content = QWidget()
+        root = QHBoxLayout(content)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
 
         # ============ SIDEBAR ============
         sidebar = QFrame(); sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(220)
+        sidebar.setFixedWidth(228)
         sb = QVBoxLayout(sidebar)
-        sb.setContentsMargins(10, 14, 10, 14)
+        sb.setContentsMargins(12, 6, 12, 10)
         sb.setSpacing(2)
 
         def section(text):
@@ -126,9 +235,18 @@ class AdminWindow(QWidget):
             lbl.setObjectName("navSection")
             sb.addWidget(lbl)
 
-        def nav(text, page_id):
+        def nav(text, page_id, glyph):
             btn = QPushButton(text)
             btn.setObjectName("navBtn")
+            btn.setFixedHeight(36)
+            icon = QLabel(glyph, btn)
+            icon.setObjectName("navIcon")
+            icon.setGeometry(10, 0, 22, btn.height())
+            icon.setAlignment(Qt.AlignCenter)
+            icon.setAttribute(Qt.WA_TransparentForMouseEvents)
+            if page_id is None:
+                sb.addWidget(btn)
+                return btn
             btn.setCheckable(True)
             btn.clicked.connect(lambda: self.switch(page_id))
             btn.setProperty("page_id", page_id)
@@ -136,44 +254,37 @@ class AdminWindow(QWidget):
             return btn
 
         section("ОБЗОР")
-        self.nav_dashboard = nav("📊  Дашборд", "dashboard")
-        self.nav_queue     = nav("🔄  Очередь", "queue")
+        self.nav_dashboard = nav("Дашборд", "dashboard", "\ue80f")
+        self.nav_queue     = nav("Очередь", "queue", "\ue823")
         self.nav_queue.hide()
 
         section("НАСТРОЙКА")
-        self.nav_points       = nav("🏢  Точки и ПК", "devices")
-        self.nav_devices      = nav("🖧  Устройства", "devices")
+        self.nav_points       = nav("Точки и ПК", "devices", "\ue7f8")
+        self.nav_devices      = nav("Устройства", "devices", "\ue772")
         self.nav_devices.hide()
-        self.nav_templates    = nav("🏷️  Шаблоны", "templates")
-        self.nav_pool         = nav("🎫  Партии и маркировка", "pool")
-        self.nav_printer      = nav("🖨  Принтеры по точкам", "printer")
+        self.nav_templates    = nav("Шаблоны", "templates", "\ue8ec")
+        self.nav_pool         = nav("Партии и маркировка", "pool", "\ue8b7")
+        self.nav_printer      = nav("Принтеры по точкам", "printer", "\ue749")
         self.nav_printer.hide()
 
         section("ИНТЕГРАЦИЯ И ОБМЕН")
-        self.nav_sql          = nav("🗄  SQL Server", "sql")
-        self.nav_sync         = nav("🔄  Синхронизация", "sync")
+        self.nav_sql          = nav("SQL Server", "sql", "\ue7c3")
+        self.nav_sync         = nav("Синхронизация", "sync", "\ue895")
 
         section("КОНТРОЛЬ")
-        self.nav_journal       = nav("📜  Журнал", "journal")
-        self.nav_discrepancies = nav("⚠  Расхождения", "discrepancies")
-        self.nav_security      = nav("🔒  Безопасность", "security")
-        self.nav_logs          = nav("📄  Логи", "logs")
-        self.nav_backup        = nav("💾  Бэкапы", "backup")
+        self.nav_journal       = nav("Журнал", "journal", "\ue81c")
+        self.nav_discrepancies = nav("Расхождения", "discrepancies", "\ue7ba")
+        self.nav_security      = nav("Безопасность", "security", "\ue72e")
+        self.nav_logs          = nav("Логи", "logs", "\ue8a5")
+        self.nav_backup        = nav("Бэкапы", "backup", "\ue896")
 
         sb.addStretch(1)
 
-        self.lbl_sidebar_role = QLabel("👑 Режим: Мастер-ПК")
-        self.lbl_sidebar_role.setStyleSheet(
-            "background:#1e293b; color:#38bdf8; font-size:11px; font-weight:600; "
-            "padding:6px 10px; border-radius:6px; border:1px solid #334155;"
-        )
+        self.lbl_sidebar_role = QLabel()
+        self.lbl_sidebar_role.setObjectName("sidebarRole")
+        self.lbl_sidebar_role.setWordWrap(True)
         self.lbl_sidebar_role.setAlignment(Qt.AlignCenter)
         sb.addWidget(self.lbl_sidebar_role)
-
-        self.btn_theme = QPushButton("🌓  Сменить тему")
-        self.btn_theme.setObjectName("navBtn")
-        self.btn_theme.clicked.connect(self._toggle_theme)
-        sb.addWidget(self.btn_theme)
 
         # ============ STACK (ленивая инициализация вкладок для мгновенного старта) ============
         self.stack = QStackedWidget()
@@ -240,7 +351,12 @@ class AdminWindow(QWidget):
         }
         idx = pages.get(page_id, 0)
         self._ensure_page_built(idx)
-        self.stack.setCurrentIndex(idx)
+        # Минимальный размер скрытого редактора не должен растягивать другие страницы.
+        current = self.stack.currentWidget()
+        if current is not self.stack.widget(idx):
+            current.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+            self.stack.widget(idx).setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            self.stack.setCurrentIndex(idx)
         for btn in [self.nav_dashboard, self.nav_queue, self.nav_points,
                     self.nav_devices, self.nav_templates, self.nav_pool,
                     self.nav_printer, self.nav_journal,
@@ -253,7 +369,9 @@ class AdminWindow(QWidget):
         if page_id == "dashboard":      self._refresh_dashboard()
         if page_id == "queue":          self._refresh_queue()
         if page_id == "points":         self._refresh_points()
-        if page_id == "devices":        self._refresh_devices()
+        if page_id == "devices":
+            self._refresh_devices()
+            self._sync_load_master_points()
         if page_id == "templates":      self._refresh_templates()
         if page_id == "pool":           self._refresh_pool()
         if page_id == "printer":        self._refresh_printer()
@@ -262,7 +380,9 @@ class AdminWindow(QWidget):
         if page_id == "security":       self._refresh_security()
         if page_id == "backup":         self._refresh_backup()
         if page_id == "discrepancies":  self._refresh_discrepancies()
-        if page_id == "sync":           self._refresh_sync()
+        if page_id == "sync":
+            self._refresh_sync()
+            self._sync_load_master_points()
         if page_id == "sql":            self._refresh_sql()
 
     # ==================================================================
@@ -278,36 +398,15 @@ class AdminWindow(QWidget):
             pc_name = "PC-MAIN"
 
         is_master = (role == "master")
+        if hasattr(self, "dash_operator_export"):
+            self.dash_operator_export.setVisible(self._can_export_operator_shift_report())
         if hasattr(self, "nav_sql"):
             self.nav_sql.setVisible(is_master)
             self.nav_pool.setVisible(is_master)
             self.nav_templates.setVisible(is_master)
         if hasattr(self, "lbl_sidebar_role"):
-            is_lt = _is_light_theme()
-            if is_master:
-                self.lbl_sidebar_role.setText(f"👑 Мастер-ПК · {pc_name}")
-                if is_lt:
-                    self.lbl_sidebar_role.setStyleSheet(
-                        "background:#dcfce7; color:#246e53; font-size:11px; font-weight:700; "
-                        "padding:6px 10px; border-radius:6px; border:1px solid #2e8b69;"
-                    )
-                else:
-                    self.lbl_sidebar_role.setStyleSheet(
-                        "background:#0f291e; color:#34d399; font-size:11px; font-weight:600; "
-                        "padding:6px 10px; border-radius:6px; border:1px solid #059669;"
-                    )
-            else:
-                self.lbl_sidebar_role.setText(f"💻 Обычный ПК · {pc_name}")
-                if is_lt:
-                    self.lbl_sidebar_role.setStyleSheet(
-                        "background:#dbeafe; color:#2e5988; font-size:11px; font-weight:700; "
-                        "padding:6px 10px; border-radius:6px; border:1px solid #3b82f6;"
-                    )
-                else:
-                    self.lbl_sidebar_role.setStyleSheet(
-                        "background:#172554; color:#60a5fa; font-size:11px; font-weight:600; "
-                        "padding:6px 10px; border-radius:6px; border:1px solid #3b6ea5;"
-                    )
+            role_text = "Мастер-ПК" if is_master else "Обычный ПК"
+            self.lbl_sidebar_role.setText(f"{role_text}  ·  {pc_name}")
 
     def _run_auto_backup_on_startup(self):
         """Фоновая проверка автобэкапа в отдельном потоке-демоне без блокировки UI."""
@@ -322,43 +421,7 @@ class AdminWindow(QWidget):
                 log.error("auto_backup_if_needed: %s", e)
         threading.Thread(target=_bg, daemon=True).start()
 
-    def _clean_legacy_demo_points_in_db(self):
-        """Очищает старые демо-принтеры (TSC TE200, Godex G500, Zebra ZD421) и демо-операторов из БД (1 раз за сессию)."""
-        if getattr(self, "_legacy_cleaned", False):
-            return
-        self._legacy_cleaned = True
-        try:
-            import db
-            with db.get_conn() as conn:
-                try:
-                    conn.execute(
-                        "UPDATE points SET printer = '' "
-                        "WHERE printer IN ('Zebra ZD421', 'TSC TE200', 'Godex G500')"
-                    )
-                    conn.commit()
-                except Exception:
-                    pass
-                try:
-                    conn.execute(
-                        "UPDATE points SET operator = '' "
-                        "WHERE operator IN ('Иванов И.И.', 'Петрова А.С.', 'Сидоров В.П.', 'Оператор')"
-                    )
-                    conn.commit()
-                except Exception:
-                    pass
-            if hasattr(self.store, "_load_points"):
-                self.store.points = self.store._load_points()
-            else:
-                for pt in getattr(self.store, "points", []):
-                    if pt.get("printer") in ("Zebra ZD421", "TSC TE200", "Godex G500"):
-                        pt["printer"] = ""
-                    if pt.get("operator") in ("Иванов И.И.", "Петрова А.С.", "Сидоров В.П.", "Оператор"):
-                        pt["operator"] = ""
-        except Exception:
-            pass
-
     def _page_dashboard(self) -> QWidget:
-        self._clean_legacy_demo_points_in_db()
 
         w = QWidget()
         v = QVBoxLayout(w)
@@ -368,17 +431,22 @@ class AdminWindow(QWidget):
         head = QHBoxLayout()
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
-        title = QLabel("Дашборд и управление сменой")
-        title.setStyleSheet("font-size:18px; font-weight:600;")
+        title = QLabel("Управление сменой")
+        title.setObjectName("title")
         title_col.addWidget(title)
 
-        sub = QLabel("Сводка выработки за смену и остатки кодов ЧЗ")
-        sub.setStyleSheet("color:#8b97a6; font-size:12px;")
+        sub = QLabel("Сводка по точке, оборудованию и остаткам кодов")
+        sub.setObjectName("subtitle")
         title_col.addWidget(sub)
         head.addLayout(title_col)
         head.addStretch(1)
 
-        btn_refresh_dash = QPushButton("🔄 Обновить")
+        self.dash_operator_export = QPushButton("Отчёт по сотрудникам")
+        self.dash_operator_export.setProperty("primary", True)
+        self.dash_operator_export.setToolTip("Выгрузить CSV по сканам, ошибкам и печати за выбранную смену")
+        self.dash_operator_export.clicked.connect(self._export_operator_shift_report)
+        head.addWidget(self.dash_operator_export)
+        btn_refresh_dash = QPushButton("Обновить")
         btn_refresh_dash.clicked.connect(self._refresh_dashboard)
         head.addWidget(btn_refresh_dash)
         v.addLayout(head)
@@ -389,8 +457,8 @@ class AdminWindow(QWidget):
         self.kpi_labels = {}
         for key, label, color in [
             ("scans",  "Сканов за смену",   "accent"),
-            ("prints", "Напечатано ЧЗ",     "ok"),
-            ("errors", "Ошибок / Брак",     "err"),
+            ("prints", "Принято на печать", "ok"),
+            ("errors", "Ошибки обработки",  "err"),
             ("queue",  "В очереди обмена",  "warn"),
         ]:
             kpi_row.addWidget(self._make_kpi(key, label, color))
@@ -404,8 +472,8 @@ class AdminWindow(QWidget):
         sc_layout.setContentsMargins(18, 14, 18, 14)
         sc_layout.setSpacing(10)
 
-        sc_title = QLabel("ПАРАМЕТРЫ ТЕКУЩЕЙ СМЕНЫ НА ЭТОМ ПК")
-        sc_title.setStyleSheet("color:#8b97a6; font-size:11px; font-weight:600; letter-spacing:1px;")
+        sc_title = QLabel("Параметры смены на этом ПК")
+        sc_title.setObjectName("sectionTitle")
         sc_layout.addWidget(sc_title)
 
         sc_row = QHBoxLayout()
@@ -414,18 +482,17 @@ class AdminWindow(QWidget):
         sc_row.addWidget(QLabel("Активная точка:"))
         self.dash_point_combo = QComboBox()
         self.dash_point_combo.setMinimumWidth(220)
-        for p in self.store.points:
-            self.dash_point_combo.addItem(f"{p['id']} — {p['name']}", p["id"])
+        self.dash_point_combo.addItem("Точка не настроена", "")
         sc_row.addWidget(self.dash_point_combo)
 
         # Лимит смены убран: размер партии задаётся заказом с сервера
 
-        btn_save_shift = QPushButton("💾 Применить")
+        btn_save_shift = QPushButton("Применить")
         btn_save_shift.setProperty("primary", True)
         btn_save_shift.clicked.connect(self._dash_save_shift_settings)
         sc_row.addWidget(btn_save_shift)
 
-        btn_reset_shift = QPushButton("🧹 Новая смена (Сбросить счётчики)")
+        btn_reset_shift = QPushButton("Новая смена со сбросом счётчиков")
         btn_reset_shift.clicked.connect(self._dash_reset_shift_counters)
         sc_row.addWidget(btn_reset_shift)
 
@@ -441,28 +508,139 @@ class AdminWindow(QWidget):
         pv.setSpacing(8)
 
         pts_head = QHBoxLayout()
-        pts_lbl = QLabel("СВОДКА ПО ТОЧКАМ, СКАНЕРАМ И ОСТАТКАМ КОДОВ ЧЗ")
-        pts_lbl.setStyleSheet("color:#8b97a6; font-size:11px; font-weight:600; letter-spacing:1px;")
+        pts_lbl = QLabel("Оборудование и коды активной точки")
+        pts_lbl.setObjectName("sectionTitle")
         pts_head.addWidget(pts_lbl)
         pts_head.addStretch(1)
 
-        self.dash_route_lbl = QLabel("")
-        dr_col = "#216149" if _is_light_theme() else "#4ade80"
-        self.dash_route_lbl.setStyleSheet(f"color:{dr_col}; font-family:Consolas,monospace; font-size:12px; font-weight:600;")
+        self.dash_route_lbl = QLabel("Загрузка сводки…")
+        self.dash_route_lbl.setObjectName("caption")
         pts_head.addWidget(self.dash_route_lbl)
         pv.addLayout(pts_head)
 
         self.dash_points_table = table([
-            "Точка", "Наименование", "Сканер (Пост)", "Привязанный принтер",
-            "Всего кодов ЧЗ", "Свободно ЧЗ", "Напечатано ЧЗ", "Использовано ЧЗ"
+            "Точка", "Наименование", "Сканер", "Принтер",
+            "Всего кодов", "Свободно", "Принято на печать", "Использовано"
         ])
+        header = self.dash_points_table.horizontalHeader()
+        for column in (0, 4, 5, 6, 7):
+            header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        header.setMinimumSectionSize(85)
         pv.addWidget(self.dash_points_table, stretch=1)
         v.addWidget(pts_card, stretch=1)
-        v.addWidget(QLabel("Сканы по устройствам за текущую смену"))
-        self.dash_scanner_totals = table(["ПК", "Точка", "Сканер", "Сканы", "Печать", "Ошибки"])
+        totals_heading = QLabel("Итоги смены по сканерам")
+        totals_heading.setObjectName("sectionTitle")
+        v.addWidget(totals_heading)
+        self.dash_scanner_totals = table(["ПК", "Точка", "Сканер", "Сканы", "Принято на печать", "Ошибки"])
+        self.dash_scanner_totals.setToolTip("Печать принята принтером или подтверждена вручную. "
+                                           "Физический выход этикетки автоматически не проверяется.")
         v.addWidget(self.dash_scanner_totals, stretch=1)
 
         return w
+
+    def _can_export_operator_shift_report(self):
+        """Экспорт доступен только явно настроенному Мастер-ПК."""
+        import json
+        import db
+
+        try:
+            role = self.store.get_setting("pc_role")
+            if role not in (None, ""):
+                return role == "master"
+            cfg = db.APP_DIR / "config.json"
+            return json.loads(cfg.read_text(encoding="utf-8")).get("pc_role") == "master"
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
+        except Exception:
+            log.warning("Не удалось определить роль ПК для отчёта", exc_info=True)
+            return False
+
+    def _export_operator_shift_report(self):
+        import scan_reporting
+        from datetime import timedelta
+        from pathlib import Path
+        from PySide6.QtCore import QDate, QDateTime, QTime
+        from PySide6.QtWidgets import QDateTimeEdit, QDialogButtonBox, QFileDialog
+
+        if not self._can_export_operator_shift_report():
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Отчёт по сотрудникам")
+        dialog.setMinimumWidth(490)
+        layout = QVBoxLayout(dialog)
+        title = QLabel("Период смены")
+        title.setStyleSheet("font-size:17px; font-weight:600;")
+        layout.addWidget(title)
+        hint = QLabel("Выберите начало и конец с точностью до часа по местному времени рабочих ПК. "
+                      "Для ночной смены укажите следующую дату в конце. "
+                      "Несинхронизированные данные не попадут в выгрузку.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        today = QDate.currentDate()
+        start = QDateTimeEdit(QDateTime(today, QTime(0, 0)), dialog)
+        end = QDateTimeEdit(QDateTime(today.addDays(1), QTime(0, 0)), dialog)
+        for label, field in (("Начало (включается)", start), ("Конец (не включается)", end)):
+            field.setCalendarPopup(True)
+            field.setDisplayFormat("dd.MM.yyyy HH':00'")
+            layout.addWidget(QLabel(label))
+            layout.addWidget(field)
+
+        status = QLabel("")
+        status.setWordWrap(True)
+        layout.addWidget(status)
+        controls = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dialog)
+        controls.button(QDialogButtonBox.Ok).setText("Скачать CSV")
+        controls.button(QDialogButtonBox.Cancel).setText("Отмена")
+        controls.rejected.connect(dialog.reject)
+        layout.addWidget(controls)
+
+        def period():
+            return [field.dateTime().toPython().replace(minute=0, second=0, microsecond=0, tzinfo=None)
+                    for field in (start, end)]
+
+        def accept_period():
+            first, last = period()
+            if not timedelta() < last - first <= timedelta(days=scan_reporting.REPORT_DAYS):
+                status.setText(f"Конец должен быть позже начала. Максимальный период: {scan_reporting.REPORT_DAYS} суток.")
+                return
+            dialog.accept()
+
+        controls.accepted.connect(accept_period)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        first, last = period()
+        picker = QFileDialog(self, "Сохранить отчёт по сотрудникам")
+        picker.setNameFilter("Таблица CSV (*.csv)")
+        picker.setAcceptMode(QFileDialog.AcceptSave)
+        picker.setDefaultSuffix("csv")
+        picker.selectFile(f"dotmark_operators_{first:%Y-%m-%d_%H-%M}.csv")
+        if picker.exec() != QDialog.Accepted or not picker.selectedFiles():
+            return
+        path = picker.selectedFiles()[0]
+        if not self._can_export_operator_shift_report():
+            return
+        try:
+            count, notes = scan_reporting.export_operator_report(
+                path, sync_mod.get_pc_node_name(self.store),
+                first.isoformat(sep=" ", timespec="seconds"), last.isoformat(sep=" ", timespec="seconds"),
+            )
+        except Exception:
+            log.exception("Не удалось выгрузить отчёт по сотрудникам")
+            QMessageBox.warning(self, "Отчёт не сохранён", "Проверьте, доступна ли папка и не открыт ли файл в Excel.")
+            return
+        if notes:
+            short_notes = "\n".join(notes[:4])
+            if len(notes) > 4:
+                short_notes += "\nОстальные примечания указаны в файле."
+            message = QMessageBox(self)
+            message.setIcon(QMessageBox.Information)
+            message.setWindowTitle("Отчёт сохранён с примечаниями")
+            message.setTextFormat(Qt.PlainText)
+            message.setText(f"{Path(path).name}\nСтрок с итогами: {count}\n\n{short_notes}")
+            message.exec()
+        else:
+            self.toast.show_message(f"Отчёт сохранён · строк: {count}", "ok")
 
     def _make_kpi(self, key: str, label: str, color: str) -> QFrame:
         box = QFrame()
@@ -471,25 +649,14 @@ class AdminWindow(QWidget):
         box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         v = QVBoxLayout(box)
-        v.setContentsMargins(16, 14, 16, 14)
-        v.setSpacing(6)
+        v.setContentsMargins(18, 12, 18, 12)
+        v.setSpacing(4)
 
         l = QLabel(label)
-        l.setStyleSheet(
-            "color:#8b97a6; font-size:11px; letter-spacing:.5px;"
-        )
-
+        l.setObjectName("metricLabel")
         val = QLabel("0")
-        colors = {
-            "accent": "#3b82f6",
-            "ok":     "#22c55e",
-            "warn":   "#f59e0b",
-            "err":    "#ef4444",
-        }
-        val.setStyleSheet(
-            f"color:{colors[color]}; font-size:26px; "
-            f"font-weight:600; font-family:Consolas,monospace;"
-        )
+        val.setObjectName("metric")
+        val.setProperty("state", color)
 
         v.addWidget(l)
         v.addWidget(val)
@@ -498,29 +665,28 @@ class AdminWindow(QWidget):
         self.kpi_labels[key] = val
         return box
 
+    def _refresh_workstation_point(self, *, manual_point=None):
+        refresh = getattr(self.window(), "refresh_local_point", None)
+        if refresh is not None:
+            return refresh(manual_point=manual_point)
+        return sync_mod.resolve_local_point(self.store, manual_point=manual_point)
+
     def _dash_save_shift_settings(self):
-        """Сохраняет активную точку смены."""
         pt_id = self.dash_point_combo.currentData()
-        if pt_id:
-            self.store.current_point = pt_id
-
-
-
-        # Синхронизируем шапку и счётчики с открытым OperatorWindow
-        try:
-            win = self.window()
-            if hasattr(win, "operator"):
-                op_w = win.operator
-                if hasattr(op_w, "lbl_point") and pt_id:
-                    pt_obj = self.store.get_point(pt_id) or {}
-                    op_w.lbl_point.setText(f"📍 Точка: {pt_id} · {pt_obj.get('name', '')}")
-                if hasattr(op_w, "_refresh_counter"):
-                    op_w._refresh_counter()
-        except Exception:
-            pass
-
+        if not pt_id:
+            self.toast.show_message("Выберите активную точку смены", "warn")
+            return
+        location = self._refresh_workstation_point(manual_point=pt_id)
+        if location.point_id != pt_id:
+            self._refresh_dashboard()
+            self.toast.show_message("Точка этого ПК задаётся в «Точки и ПК» или «Синхронизация».", "warn")
+            return
+        self.store.current_point = location.point_id
+        operator = getattr(self.window(), "operator", None)
+        if operator is not None:
+            operator._refresh_counter()
         self._refresh_dashboard()
-        self.toast.show_message(f"Настройки смены сохранены (точка {pt_id})", "ok")
+        self.toast.show_message(f"Точка смены: {location.point_name}", "ok")
 
     def _dash_reset_shift_counters(self):
         """Обнуляет счётчики сканов, печатей и ошибок при начале новой смены."""
@@ -534,16 +700,12 @@ class AdminWindow(QWidget):
         if ans != QMessageBox.Yes:
             return
 
-        self.store.counter["scans"] = 0
-        self.store.counter["prints"] = 0
-        self.store.counter["errors"] = 0
         try:
-            import db
-            with db.get_conn() as conn:
-                conn.execute("UPDATE counters SET scans = 0, prints = 0, errors = 0 WHERE id = 1")
-                conn.commit()
+            self.store.reset_counters()
         except Exception:
-            pass
+            log.warning("Не удалось начать новую смену", exc_info=True)
+            self.toast.show_message("Счётчики не сброшены. Попробуйте ещё раз.", "err")
+            return
 
         try:
             win = self.window()
@@ -570,7 +732,8 @@ class AdminWindow(QWidget):
             dialog.deleteLater()
         self._refresh_devices()
 
-    def _get_live_connected_devices(self):
+    @staticmethod
+    def _get_live_connected_devices():
         """
         Опрашивает физически подключенные в данный момент сканеры и принтеры
         через device_discovery (detect_local_scanners / detect_local_printers).
@@ -627,128 +790,188 @@ class AdminWindow(QWidget):
 
         return rows_out
 
-    def _refresh_scanner_totals(self):
-        import scan_reporting
-
-        is_master = sync_mod.get_pc_role(self.store) == "master"
-        if is_master:
-            sync_mod.read_shared_scanner_summaries(self.store)
-        rows = scan_reporting.dashboard_rows(sync_mod.get_pc_node_name(self.store), is_master)
+    def _render_scanner_totals(self, rows):
         if getattr(self, "_scanner_totals_cache", None) == rows:
             return
         self._scanner_totals_cache = rows
-        self.dash_scanner_totals.setRowCount(len(rows))
-        for index, row in enumerate(rows):
-            for column, key in enumerate(("pc_name", "point_id", "scanner_id", "scans", "prints", "errors")):
-                item = cell(str(row[key]))
-                if key == "pc_name":
-                    item.setToolTip(row["node_id"])
-                elif key == "scanner_id":
-                    item.setToolTip(row.get("device_id") or row["scanner_id"])
-                self.dash_scanner_totals.setItem(index, column, item)
+        table_widget = self.dash_scanner_totals
+        table_widget.setUpdatesEnabled(False)
+        try:
+            table_widget.setRowCount(len(rows))
+            for index, row in enumerate(rows):
+                for column, key in enumerate(("pc_name", "point_id", "scanner_id", "scans", "prints", "errors")):
+                    value = str(row[key])
+                    item = table_widget.item(index, column)
+                    if item is None:
+                        item = cell(value)
+                        table_widget.setItem(index, column, item)
+                    elif item.text() != value:
+                        item.setText(value)
+                    if key == "pc_name":
+                        item.setToolTip(row["node_id"])
+                    elif key == "scanner_id":
+                        item.setToolTip(row.get("device_id") or row["scanner_id"])
+        finally:
+            table_widget.setUpdatesEnabled(True)
+
+    @staticmethod
+    def _dashboard_reader_loop(requests, store, window_ref, stopped):
+        from scan_reporting import DashboardMetricsReader
+        from time import monotonic
+
+        reader = DashboardMetricsReader()
+        live_rows = []
+        last_device_poll = None
+        try:
+            while not stopped.is_set():
+                request = requests.get()
+                if request is None or stopped.is_set():
+                    return
+                point_id, force = request
+                try:
+                    data = reader.read(store, force=force)
+                    if stopped.is_set():
+                        return
+                    now = monotonic()
+                    if force or last_device_poll is None or now - last_device_poll >= 12:
+                        live_rows = AdminWindow._get_live_connected_devices()
+                        last_device_poll = monotonic()
+                    point = store.get_point(point_id) or {}
+                    result = dict(data, point_id=point_id, point_name=point.get("name", "—"), live_rows=live_rows)
+                except Exception:
+                    if stopped.is_set():
+                        return
+                    log.warning("Не удалось обновить сводку дашборда", exc_info=True)
+                    result = {"point_id": point_id, "error": True}
+                target = window_ref()
+                if target is None or stopped.is_set():
+                    return
+                try:
+                    target.dashboard_metrics_ready.emit(dict(result, stopped=stopped))
+                except RuntimeError:
+                    return
+                finally:
+                    del target
+        finally:
+            reader.close()
+
+    def _request_dashboard_metrics(self, *, force=False):
+        if getattr(self, "_dashboard_inflight", False):
+            self._dashboard_force_pending = getattr(self, "_dashboard_force_pending", False) or force
+            return
+        queue = getattr(self, "_dashboard_requests", None)
+        stopped = getattr(self, "_dashboard_stop_event", None)
+        if queue is None or stopped.is_set():
+            from queue import Queue
+            from threading import Event
+            from PySide6.QtWidgets import QApplication
+            import weakref
+
+            queue = self._dashboard_requests = Queue()
+            stopped = self._dashboard_stop_event = Event()
+            if not getattr(self, "_dashboard_quit_hook", False):
+                QApplication.instance().aboutToQuit.connect(self._stop_dashboard_reader)
+                self._dashboard_quit_hook = True
+
+            def stop_current(*_):
+                stopped.set()
+                queue.put(None)
+
+            self.destroyed.connect(stop_current)
+            self._dashboard_reader_thread = Thread(
+                target=AdminWindow._dashboard_reader_loop, args=(queue, self.store, weakref.ref(self), stopped),
+                name="dotmark-dashboard", daemon=True,
+            )
+            self._dashboard_reader_thread.start()
+        self._dashboard_inflight = True
+        queue.put((self.store.current_point or "", force))
+
+    def _stop_dashboard_reader(self):
+        event = getattr(self, "_dashboard_stop_event", None)
+        if event is not None and not event.is_set():
+            event.set()
+            self._dashboard_requests.put(None)
+        self._dashboard_inflight = False
+        self._dashboard_force_pending = False
+
+    def closeEvent(self, event):
+        self._stop_dashboard_reader()
+        super().closeEvent(event)
 
     def _refresh_dashboard_metrics(self):
-        if not self.isVisible() or self.stack.currentIndex() != 0:
-            return
-        self._refresh_scanner_totals()
-        self.store.counter.update(self.store._load_counter())
-        for key in ("scans", "prints", "errors"):
-            self.kpi_labels[key].setText(str(self.store.counter.get(key, 0)))
-        stats = self.store.dashboard_point_stats()
-        for row in range(self.dash_points_table.rowCount()):
-            # Итоги точки показываются только на первой строке её оборудования.
-            total_item = self.dash_points_table.item(row, 4)
-            if total_item is None or not total_item.text():
-                continue
-            point_id = self.dash_points_table.item(row, 0).text()
-            st = stats.get(point_id, {})
-            for column, key in ((4, "total"), (5, "free"), (6, "printed"), (7, "scanned")):
-                self.dash_points_table.item(row, column).setText(str(st.get(key, 0)))
+        if self.isVisible() and self.stack.currentIndex() == 0:
+            self._request_dashboard_metrics()
 
     def _refresh_dashboard(self):
-        self._clean_legacy_demo_points_in_db()
-        self._refresh_scanner_totals()
+        combo = self.dash_point_combo
+        combo.clear()
+        combo.addItem("Точка не настроена", "")
+        for point in self.store.points:
+            combo.addItem(f"{point['id']} — {point['name']}", point["id"])
+        combo.setCurrentIndex(max(0, combo.findData(self.store.current_point)))
+        self._request_dashboard_metrics(force=True)
 
-        self.store.counter.update(self.store._load_counter())
-        c = self.store.counter
-        self.kpi_labels["scans"].setText(str(c.get("scans", 0)))
-        self.kpi_labels["prints"].setText(str(c.get("prints", 0)))
-        self.kpi_labels["errors"].setText(str(c.get("errors", 0)))
-        if "limit" in self.kpi_labels:
-            self.kpi_labels["limit"].setText(str(c.get("limit", 0)))
-        self.kpi_labels["queue"].setText(str(len(self.store.queue)))
+    def _on_dashboard_metrics_ready(self, result):
+        stopped = result["stopped"]
+        if stopped is not self._dashboard_stop_event or stopped.is_set():
+            return
+        self._dashboard_inflight = False
+        force = getattr(self, "_dashboard_force_pending", False)
+        self._dashboard_force_pending = False
+        same_point = result["point_id"] == (self.store.current_point or "")
+        if not same_point or force:
+            self._request_dashboard_metrics(force=True)
+        if not same_point:
+            return
+        if result.get("error"):
+            self.dash_route_lbl.setText("Не удалось обновить · показаны предыдущие данные")
+            return
+        for key in ("scans", "prints", "errors", "queue", "limit"):
+            label = self.kpi_labels.get(key)
+            if label is not None:
+                number = result["queue"] if key == "queue" else result["counter"].get(key, 0)
+                value = str(number)
+                if label.text() != value:
+                    label.setText(value)
+        self._render_scanner_totals(result["scanner_rows"])
+        live_rows = result["live_rows"]
+        connected_scanners = [row for row in live_rows if row[0]]
+        if connected_scanners:
+            ready = sum(bool(row[1] and row[2]) for row in connected_scanners)
+            route = f"Готовы к работе: {ready} из {len(connected_scanners)} пар"
+        elif live_rows:
+            route = "Сканеры не обнаружены"
+        else:
+            route = "Подключённых устройств нет"
+        if self.dash_route_lbl.text() != route:
+            self.dash_route_lbl.setText(route)
+        self._render_dashboard_points(result)
 
-        if hasattr(self, "dash_point_combo"):
-            idx = self.dash_point_combo.findData(self.store.current_point)
-            if idx >= 0:
-                self.dash_point_combo.setCurrentIndex(idx)
-        if hasattr(self, "dash_limit_spin"):
-            self.dash_limit_spin.setValue(int(c.get("limit", 0)))
-
-        # Опрашиваем АКТУАЛЬНЫЕ данные по подключенным сканерам и принтерам
-        live_rows = self._get_live_connected_devices()
-        active_full_pairs = [
-            (item[0], item[1], item[2] if len(item) > 2 else True)
-            for item in live_rows if item[0] and item[1]
-        ]
-
-        try:
-            win = self.window()
-            if hasattr(win, "operator") and hasattr(win.operator, "_refresh_header_route"):
-                win.operator._refresh_header_route()
-        except Exception:
-            pass
-
-        if hasattr(self, "dash_route_lbl"):
-            if active_full_pairs:
-                parts = []
-                for sc, pr, is_on in active_full_pairs:
-                    status_icon = "🟢" if is_on else "🔴"
-                    parts.append(f"📡 {sc} → 🖨 {pr} {status_icon}")
-                ok_col = "#216149" if _is_light_theme() else "#4ade80"
-                self.dash_route_lbl.setStyleSheet(f"color:{ok_col}; font-family:Consolas,monospace; font-size:12px; font-weight:600;")
-                self.dash_route_lbl.setText("  |  ".join(parts))
-            else:
-                err_col = "#9f3a44" if _is_light_theme() else "#f87171"
-                self.dash_route_lbl.setStyleSheet(f"color:{err_col}; font-family:Consolas,monospace; font-size:12px; font-weight:600;")
-                self.dash_route_lbl.setText("🔴 Нет активных подключенных устройств")
-
-        if hasattr(self, "dash_points_table"):
-            t = self.dash_points_table
-            t.setRowCount(0)
-
-            if not live_rows:
-                live_rows = [("", "", False)]
-
-            stats_by_pt = self.store.dashboard_point_stats()
-
-            cur_pt_id = self.store.current_point or "Т-01"
-            cur_pt_obj = self.store.get_point(cur_pt_id) or {}
-            cur_pt_name = cur_pt_obj.get("name", "—")
-            st = stats_by_pt.get(cur_pt_id, {"total": 0, "free": 0, "printed": 0})
-
-            for idx_row, row_data in enumerate(live_rows):
-                sc_lbl = row_data[0]
-                pr_lbl = row_data[1]
-                is_online = row_data[2] if len(row_data) > 2 else True
-
-                r = t.rowCount()
-                t.insertRow(r)
-                t.setItem(r, 0, cell(cur_pt_id, mono=True))
-                t.setItem(r, 1, cell(cur_pt_name))
-                t.setItem(
-                    r, 2,
-                    cell(f"📡 {sc_lbl}", "#38bdf8", mono=True) if sc_lbl else cell("", mono=True)
-                )
-                pr_color = "#4ade80" if is_online else "#f87171"
-                t.setItem(
-                    r, 3,
-                    cell(f"🖨 {pr_lbl}", pr_color, mono=True) if pr_lbl else cell("", mono=True)
-                )
-                t.setItem(r, 4, cell(st.get("total", 0) if idx_row == 0 else "", mono=True))
-                t.setItem(r, 5, cell(st.get("free", 0) if idx_row == 0 else "", "#22c55e", mono=True))
-                t.setItem(r, 6, cell(st.get("printed", 0) if idx_row == 0 else "", "#38bdf8", mono=True))
-                t.setItem(r, 7, cell(st.get("scanned", 0) if idx_row == 0 else "", "#38bdf8", mono=True))
+    def _render_dashboard_points(self, result):
+        live_rows = result["live_rows"] or [("", "", False)]
+        point_id, name = result["point_id"], result["point_name"]
+        stats = result["stats"].get(point_id, {})
+        structure = (point_id, name, tuple(live_rows), _is_light_theme())
+        table_widget = self.dash_points_table
+        if getattr(self, "_dashboard_points_structure", None) != structure:
+            self._dashboard_points_structure = structure
+            table_widget.setUpdatesEnabled(False)
+            try:
+                table_widget.setRowCount(len(live_rows))
+                for row, (scanner, printer, online) in enumerate(live_rows):
+                    values = (cell(point_id, mono=True), cell(name), cell(scanner),
+                              cell(printer, "#22c55e" if online else "#b96363"),
+                              cell("", mono=True), cell("", "#22c55e", mono=True),
+                              cell("", "#38bdf8", mono=True), cell("", mono=True))
+                    for column, item in enumerate(values):
+                        table_widget.setItem(row, column, item)
+            finally:
+                table_widget.setUpdatesEnabled(True)
+        for column, key in ((4, "total"), (5, "free"), (6, "printed"), (7, "scanned")):
+            item = table_widget.item(0, column)
+            value = str(stats.get(key, 0))
+            if item.text() != value:
+                item.setText(value)
 
     # ==================================================================
     # QUEUE
@@ -761,7 +984,7 @@ class AdminWindow(QWidget):
 
         h = QHBoxLayout()
         tt = QLabel("Очередь синхронизации")
-        tt.setStyleSheet("font-size:18px; font-weight:600;")
+        tt.setObjectName("title")
         h.addWidget(tt)
         h.addStretch(1)
 
@@ -817,7 +1040,7 @@ class AdminWindow(QWidget):
 
         head = QHBoxLayout()
         tt = QLabel("Точки и подключённые компьютеры")
-        tt.setStyleSheet("font-size:18px; font-weight:600;")
+        tt.setObjectName("title")
         head.addWidget(tt)
         head.addStretch(1)
 
@@ -859,7 +1082,6 @@ class AdminWindow(QWidget):
         self.points_tree.setColumnWidth(3, 160)
         self.points_tree.setAlternatingRowColors(False)
         self.points_tree.setRootIsDecorated(True)
-        # Стили дерева управляются централизованно через styles.py и apply_theme()
 
         self.points_tree.itemDoubleClicked.connect(
             lambda item, col: self._points_edit_item(item)
@@ -913,8 +1135,8 @@ class AdminWindow(QWidget):
                     real_ip = "127.0.0.1"
             self._cached_real_ip = real_ip
 
-        local_ips = {"127.0.0.1", "localhost", real_ip.lower()}
-        cur_pt_id = getattr(self.store, "current_point", "T-01") or "T-01"
+        location = self._refresh_workstation_point()
+        cur_pt_id = location.point_id
 
         for p in self.store.points:
             item = QTreeWidgetItem(self.points_tree)
@@ -928,36 +1150,22 @@ class AdminWindow(QWidget):
             f.setPointSize(f.pointSize() + 1)
             item.setFont(0, f)
 
-            computers = p.get("computers", [])
+            computers = self.store.list_computers(point_id=p["id"])
             point_has_online_comp = False
-
-            explicit_match_found = any(
-                ((c.get("ip") or "").strip().lower() in local_ips)
-                or ((c.get("name") or "").strip().lower() in (my_node.lower(), real_hostname.lower()))
-                for c in computers
-            )
 
             if not computers:
                 child = QTreeWidgetItem(item)
                 child.setText(0, "    Нет подключённых компьютеров")
                 child.setForeground(0, QBrush(QColor("#64748b")))
             else:
-                for idx_c, c in enumerate(computers):
+                for c in computers:
                     ch = QTreeWidgetItem(item)
                     c_name = c.get("name", "ПК")
                     c_ip = (c.get("ip") or "").strip()
                     c_ip_l = c_ip.lower()
                     c_name_l = c_name.lower()
 
-                    is_local = (
-                        (c_ip_l in local_ips and c_ip_l != "")
-                        or (c_name_l in (my_node.lower(), real_hostname.lower()))
-                        or (
-                            not explicit_match_found
-                            and p["id"] == cur_pt_id
-                            and (c_name_l in ("пк-01", "pc-01", "master") or idx_c == 0)
-                        )
-                    )
+                    is_local = bool(location.computer_id and c["id"] == location.computer_id)
 
                     if is_local:
                         point_has_online_comp = True
@@ -1162,8 +1370,8 @@ class AdminWindow(QWidget):
         v.setSpacing(14)
 
         head = QHBoxLayout()
-        tt = QLabel("Точки, компьютеры и оборудование (Сканер ↔ Принтер)")
-        tt.setStyleSheet("font-size:18px; font-weight:600;")
+        tt = QLabel("Точки и оборудование")
+        tt.setObjectName("title")
         head.addWidget(tt)
         head.addStretch(1)
 
@@ -1175,12 +1383,13 @@ class AdminWindow(QWidget):
         btn_collapse.clicked.connect(lambda: self.devices_tree.collapseAll())
         head.addWidget(btn_collapse)
 
-        btn_quick_bind = QPushButton("🔗 Быстрая привязка Сканер ↔ Принтер (этот ПК)")
+        btn_quick_bind = QPushButton("Привязать сканер к принтеру")
+        btn_quick_bind.setToolTip("Настроить привязки сканеров и принтеров на этом ПК")
         btn_quick_bind.setProperty("primary", True)
         btn_quick_bind.clicked.connect(self._open_master_devices_window)
         head.addWidget(btn_quick_bind)
 
-        btn_refresh = QPushButton("🔄 Обновить")
+        btn_refresh = QPushButton("Обновить")
         def _on_manual_refresh():
             btn_refresh.setEnabled(False)
             btn_refresh.setText("Обновление...")
@@ -1198,21 +1407,26 @@ class AdminWindow(QWidget):
                 log.warning("Не удалось обновить точки и оборудование: %s", exc)
                 self.toast.show_message("Не удалось обновить точки и оборудование", "err")
             else:
-                self.toast.show_message("Точки, ПК и оборудование обновлены", "ok")
+                if sync_mod.get_pc_role(self.store) == "worker":
+                    self._sync_load_master_points(show_feedback=True)
+                else:
+                    self.toast.show_message("Точки, ПК и оборудование обновлены", "ok")
             finally:
                 btn_refresh.setEnabled(True)
-                btn_refresh.setText("🔄 Обновить")
+                btn_refresh.setText("Обновить")
         btn_refresh.clicked.connect(_on_manual_refresh)
         head.addWidget(btn_refresh)
 
         v.addLayout(head)
 
-        sub = QLabel(
-            "Иерархия: точка → компьютер → (принтеры + сканеры). "
-            "Двойной клик по узлу — редактирование."
-        )
-        sub.setStyleSheet("color:#8b97a6; font-size:12px;")
+        sub = QLabel("Выберите точку или ПК, чтобы увидеть оборудование. Двойной щелчок открывает настройки.")
+        sub.setWordWrap(True)
+        sub.setObjectName("subtitle")
         v.addWidget(sub)
+        self.devices_points_status = QLabel()
+        self.devices_points_status.setObjectName("subtitle")
+        self.devices_points_status.setWordWrap(True)
+        v.addWidget(self.devices_points_status)
 
         self.devices_tree = QTreeWidget()
         self.devices_tree.setHeaderLabels([
@@ -1226,7 +1440,6 @@ class AdminWindow(QWidget):
         self.devices_tree.setColumnWidth(4, 220)
         self.devices_tree.setAlternatingRowColors(False)
         self.devices_tree.setRootIsDecorated(True)
-        # Стили дерева управляются централизованно через styles.py и apply_theme()
 
         self.devices_tree.itemDoubleClicked.connect(
             lambda item, col: self._devices_edit_item(item)
@@ -1243,24 +1456,25 @@ class AdminWindow(QWidget):
         actions = QHBoxLayout()
         actions.setSpacing(8)
 
-        btn_add_point = QPushButton("➕ Добавить точку")
+        btn_add_point = QPushButton("Добавить точку")
         btn_add_point.clicked.connect(self._devices_add_point)
         actions.addWidget(btn_add_point)
 
-        btn_delete_point = QPushButton("🗑 Удалить точку")
+        btn_delete_point = QPushButton("Удалить точку")
         btn_delete_point.clicked.connect(self._devices_delete_point)
         actions.addWidget(btn_delete_point)
+        self._devices_point_buttons = (btn_add_point, btn_delete_point)
 
-        btn_add_pc = QPushButton("➕ Добавить ПК")
+        btn_add_pc = QPushButton("Добавить ПК")
         btn_add_pc.setProperty("primary", True)
         btn_add_pc.clicked.connect(self._devices_add_computer)
         actions.addWidget(btn_add_pc)
 
-        btn_add_printer = QPushButton("🖨 Добавить принтер")
+        btn_add_printer = QPushButton("Добавить принтер")
         btn_add_printer.clicked.connect(self._devices_add_printer)
         actions.addWidget(btn_add_printer)
 
-        btn_add_scanner = QPushButton("📡 Добавить сканер")
+        btn_add_scanner = QPushButton("Добавить сканер")
         btn_add_scanner.clicked.connect(self._devices_add_scanner)
         actions.addWidget(btn_add_scanner)
 
@@ -1374,32 +1588,50 @@ class AdminWindow(QWidget):
                     real_ip = "127.0.0.1"
             self._cached_real_ip = real_ip
 
-        local_ips = {"127.0.0.1", "localhost", real_ip.lower()}
-        cur_pt_id = getattr(self.store, "current_point", "T-01") or "T-01"
-
         sync_folder = sync_mod.get_sync_folder(self.store)
         heartbeats = sync_mod.read_pc_heartbeats(sync_folder)
         if is_master and force_probe:
             sync_mod.register_worker_heartbeats(heartbeats.values())
         self.store.reload_points()
+        location = self._refresh_workstation_point()
+        cur_pt_id = location.point_id
         self.devices_tree.clear()
 
         remote_ips_to_probe = []
 
-        for point in self.store.points:
+        # The worker's local roster is not the Master's point directory. Join
+        # by point ID only, never by name or index; do not write assignments.
+        catalog = None if is_master else sync_mod.master_point_catalog(self.store)
+        local_by_id = {str(row["id"]).casefold(): row for row in self.store.points}
+        point_rows = catalog if catalog is not None else self.store.points
+        self.devices_points_status.setVisible(not is_master)
+        for btn in self._devices_point_buttons:
+            btn.setEnabled(catalog is None)
+            btn.setToolTip("Точки из общего справочника меняются на Мастер-ПК." if catalog is not None else "")
+        for entry in point_rows:
+            local = local_by_id.get(str(entry["id"]).casefold(), {})
+            point = {**local, **entry}
+            local_id = local.get("id")
             point_item = QTreeWidgetItem(self.devices_tree)
             point_item.setText(0, f"🏢  {point['id']} — {point['name']}")
             point_item.setText(1, point.get("address", "—"))
             point_item.setText(3, real_ip if point["id"] == cur_pt_id else point.get("ip", "—"))
-            point_item.setData(0, Qt.UserRole, ("point", point["id"]))
+            point_item.setData(0, Qt.UserRole, ("master_point" if catalog is not None else "point", local_id or point["id"]))
 
             f = point_item.font(0)
             f.setBold(True)
             f.setPointSize(f.pointSize() + 1)
             point_item.setFont(0, f)
 
-            computers = self.store.list_computers(point_id=point["id"])
+            computers = self.store.list_computers(point_id=local_id) if local_id else []
+            if (not is_master and point["id"] == cur_pt_id and not location.computer_id):
+                # This PC is assigned here even without a matching local roster
+                # row. Display live hardware, not another computer's bindings.
+                computers = [{"id": None, "name": my_node}, *computers]
 
+            if not computers and catalog is not None:
+                point_item.setText(2, "Нет данных с ПК")
+                continue
             if not computers:
                 point_item.setText(2, "🔴  офлайн")
                 point_item.setForeground(2, QBrush(QColor("#ef4444")))
@@ -1408,18 +1640,12 @@ class AdminWindow(QWidget):
                 empty.setForeground(0, QBrush(QColor("#64748b")))
                 continue
 
-            explicit_match_found = any(
-                ((c.get("ip") or "").strip().lower() in local_ips)
-                or ((c.get("name") or "").strip().lower() in (my_node.lower(), real_hostname.lower()))
-                or ((c.get("sync_node") or "").strip().lower() in (my_node.lower(), real_hostname.lower()))
-                for c in computers
-            )
-
             point_has_online_comp = False
 
-            for idx_c, comp in enumerate(computers):
+            for comp in computers:
                 c_item = QTreeWidgetItem(point_item)
-                c_item.setData(0, Qt.UserRole, ("computer", comp["id"]))
+                if comp["id"]:
+                    c_item.setData(0, Qt.UserRole, ("computer", comp["id"]))
                 cf = c_item.font(0)
                 cf.setBold(True)
                 c_item.setFont(0, cf)
@@ -1432,25 +1658,15 @@ class AdminWindow(QWidget):
                     or heartbeats.get(c_name.lower())
                     or heartbeats.get(c_ip.lower())
                 )
-                remote_worker = is_master and hb_match and hb_match.get("role") == "worker"
-
-                is_local = not remote_worker and (
-                    (c_ip.lower() in local_ips and c_ip != "")
-                    or (c_name.lower() in (my_node.lower(), real_hostname.lower()))
-                    or (c_node.lower() in (my_node.lower(), real_hostname.lower()))
-                    or (
-                        not explicit_match_found
-                        and point["id"] == cur_pt_id
-                        and (c_name.lower() in ("пк-01", "pc-01", "master") or idx_c == 0)
-                    )
-                )
+                is_local = comp["id"] is None or bool(location.computer_id and comp["id"] == location.computer_id)
 
                 c_online = False
 
                 if is_local:
                     c_online = True
                     point_has_online_comp = True
-                    display_pc = f"{c_name} ({real_hostname})" if real_hostname and real_hostname.lower() != c_name.lower() else c_name
+                    pc_name = (my_node if not is_master else c_name) or real_hostname
+                    display_pc = f"{pc_name} ({real_hostname})" if real_hostname and real_hostname.casefold() != pc_name.casefold() else pc_name
                     role_badge = f"👑 Мастер-ПК · {comp.get('role', 'Основной оператор')}" if is_master else f"💻 Рабочий пост · {comp.get('role', 'Рабочее место')}"
                     c_item.setText(0, f"    💻  {display_pc}")
                     c_item.setText(1, role_badge)
@@ -1506,7 +1722,7 @@ class AdminWindow(QWidget):
                     c_item.setText(4, " · ".join(extra_info))
 
                 # --- Принтеры ---
-                printers = self.store.list_printers_for_computer(comp["id"])
+                printers = self.store.list_printers_for_computer(comp["id"]) if comp["id"] else []
                 shown_pr_names = set()
                 for pr in printers:
                     p_item = QTreeWidgetItem(c_item)
@@ -1600,7 +1816,7 @@ class AdminWindow(QWidget):
                             p_item.setText(4, "подключён сейчас")
 
                 # --- Сканеры ---
-                scanners = self.store.list_scanners_for_computer(comp["id"])
+                scanners = self.store.list_scanners_for_computer(comp["id"]) if comp["id"] else []
                 shown_sc_names = set()
                 for sc in scanners:
                     s_item = QTreeWidgetItem(c_item)
@@ -1740,6 +1956,9 @@ class AdminWindow(QWidget):
 
         kind, obj_id = data
 
+        if kind == "master_point":
+            self.toast.show_message("Эта точка задаётся на Мастер-ПК. Выбрать точку для этого ПК можно в «Синхронизация».", "info")
+            return
         if kind == "point":
             point = self.store.get_point(obj_id)
             if not point:
@@ -1931,7 +2150,10 @@ class AdminWindow(QWidget):
     def _devices_add_computer(self):
         kind, obj_id = self._devices_get_selected()
 
-        if kind == "point":
+        if kind == "master_point" and not self.store.get_point(obj_id):
+            self.toast.show_message("Этот справочник пришёл с Мастер-ПК. ПК к этой точке добавляют на мастере.", "info")
+            return
+        if kind in ("point", "master_point"):
             point_id = obj_id
         elif kind == "computer":
             comp = self.store.get_computer(obj_id)
@@ -2077,15 +2299,20 @@ class AdminWindow(QWidget):
 
         head = QHBoxLayout()
         tt = QLabel("Шаблоны этикеток")
-        tt.setStyleSheet("font-size:18px; font-weight:600;")
+        tt.setObjectName("title")
         head.addWidget(tt)
         head.addStretch(1)
 
-        btn_new = QPushButton("➕ Новый шаблон")
+        btn_new = QPushButton("Новый шаблон")
         btn_new.clicked.connect(self._tpl_create)
         head.addWidget(btn_new)
 
-        btn_del = QPushButton("🗑 Удалить")
+        btn_copy = QPushButton("Копировать")
+        btn_copy.setToolTip("Скопировать текущий макет, включая несохранённые правки, без привязок к GTIN")
+        btn_copy.clicked.connect(self._tpl_copy)
+        head.addWidget(btn_copy)
+
+        btn_del = QPushButton("Удалить")
         btn_del.clicked.connect(self._tpl_delete)
         head.addWidget(btn_del)
 
@@ -2103,9 +2330,24 @@ class AdminWindow(QWidget):
         self.tpl_list.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tpl_list.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tpl_list.setShowGrid(False)
-        self.tpl_list.setFixedWidth(260)
+        self.tpl_list.setFixedWidth(216)
         self.tpl_list.itemSelectionChanged.connect(self._on_template_select)
-        row.addWidget(self.tpl_list)
+        template_list = QVBoxLayout()
+        template_list.setSpacing(8)
+        self.tpl_category_filter = QComboBox()
+        self.tpl_category_filter.setFixedWidth(216)
+        self.tpl_category_filter.setAccessibleName("Фильтр категорий шаблонов")
+        self.tpl_category_filter.currentIndexChanged.connect(self._filter_templates)
+        template_list.addWidget(self.tpl_category_filter)
+        self.tpl_search = QLineEdit()
+        self.tpl_search.setPlaceholderText("Поиск макетов")
+        self.tpl_search.setAccessibleName("Поиск макетов по названию или коду")
+        self.tpl_search.setClearButtonEnabled(True)
+        self.tpl_search.setFixedWidth(216)
+        self.tpl_search.textChanged.connect(self._filter_templates)
+        template_list.addWidget(self.tpl_search)
+        template_list.addWidget(self.tpl_list, stretch=1)
+        row.addLayout(template_list)
 
         center_col = QVBoxLayout()
         center_col.setSpacing(10)
@@ -2117,17 +2359,34 @@ class AdminWindow(QWidget):
         self.tpl_name_edit.setMinimumWidth(180)
         top_bar.addWidget(self.tpl_name_edit, stretch=1)
 
-        btn_save = QPushButton("💾 Сохранить шаблон")
+        btn_save = QPushButton("Сохранить шаблон")
         btn_save.setProperty("primary", True)
         btn_save.clicked.connect(self._tpl_save)
         top_bar.addWidget(btn_save)
 
-        btn_bind_pkg = QPushButton("📦 Привязать к партии")
-        btn_bind_pkg.setToolTip("Привязать текущий шаблон к конкретной партии заказов для отправки на Рабочий ПК")
+        btn_bind_pkg = self.tpl_bind_button = QPushButton("Привязать к заказу")
+        btn_bind_pkg.setToolTip("Привязать макет к заказу, в том числе уже назначенному рабочему ПК")
         btn_bind_pkg.clicked.connect(self._tpl_bind_to_package)
         top_bar.addWidget(btn_bind_pkg)
 
+        btn_bind_gtin = QPushButton("Привязки GTIN")
+        btn_bind_gtin.setToolTip("Назначить этот макет одному или нескольким полным GTIN")
+        btn_bind_gtin.clicked.connect(self._tpl_bind_gtin)
+        top_bar.addWidget(btn_bind_gtin)
         center_col.addLayout(top_bar)
+
+        category_bar = QHBoxLayout()
+        category_bar.setSpacing(10)
+        category_bar.addWidget(QLabel("Категория:"))
+        self.tpl_category_edit = QComboBox()
+        self.tpl_category_edit.setAccessibleName("Категория выбранного шаблона")
+        self.tpl_category_edit.setMinimumWidth(210)
+        self.tpl_category_edit.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.tpl_category_edit.setEnabled(False)
+        self.tpl_category_edit.activated.connect(self._tpl_set_category)
+        category_bar.addWidget(self.tpl_category_edit)
+        category_bar.addStretch(1)
+        center_col.addLayout(category_bar)
 
         center_col.addWidget(self._build_template_tab("combined"))
 
@@ -2177,8 +2436,9 @@ class AdminWindow(QWidget):
         size_row.addWidget(dpi_combo)
 
         size_row.addStretch(1)
-        hint_lbl = QLabel("Кликните по элементу на этикетке ниже для настройки шрифта, стиля и позиции")
-        hint_lbl.setStyleSheet("color:#64748b; font-size:12px;")
+        hint_lbl = QLabel("Выберите поле на этикетке, чтобы изменить шрифт и положение")
+        hint_lbl.setObjectName("caption")
+        hint_lbl.setWordWrap(True)
         size_row.addWidget(hint_lbl)
         v.addLayout(size_row)
 
@@ -2196,6 +2456,7 @@ class AdminWindow(QWidget):
         return tab
 
     def _refresh_templates(self):
+        category = self.tpl_category_filter.currentData()
         selected = getattr(self, "_current_tpl_code", "")
         self.tpl_list.blockSignals(True)
         try:
@@ -2206,36 +2467,144 @@ class AdminWindow(QWidget):
                 self.tpl_list.insertRow(r)
                 item = cell(tpl["name"])
                 item.setData(Qt.UserRole, tpl["code"])
+                item.setData(Qt.UserRole + 1, tpl["category"])
+                item.setToolTip(tpl["category"] or "Без категории")
                 self.tpl_list.setItem(r, 0, item)
+            if tpls:
+                row = next((i for i, tpl in enumerate(tpls) if tpl["code"] == selected), 0)
+                self.tpl_list.selectRow(row)
         finally:
             self.tpl_list.blockSignals(False)
 
-        if self.tpl_list.rowCount():
-            row = next((i for i, tpl in enumerate(tpls) if tpl["code"] == selected), 0)
-            self.tpl_list.selectRow(row)
+        if tpls:
             self._on_template_select()
         else:
-            self._current_tpl_code = ""
+            self._current_tpl_code = self._tpl_loaded_code = ""
+            self._tpl_baseline = None
+            self._tpl_source_config = {}
             self.tpl_name_edit.clear()
             self._fill_template_tab("combined", {})
 
+        self._refresh_template_categories(category)
+        self._filter_templates()
         self._tpl_refresh_catalog()
 
+    def _template_categories(self):
+        categories = {"одежда": "Одежда", "обувь": "Обувь"}
+        for row in range(self.tpl_list.rowCount()):
+            category = self.tpl_list.item(row, 0).data(Qt.UserRole + 1)
+            if category:
+                categories.setdefault(category.casefold(), category)
+        return sorted(categories.values(), key=str.casefold)
+
+    def _refresh_template_categories(self, selected):
+        combo = self.tpl_category_filter
+        previous = combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem("Все категории", None)
+            for category in self._template_categories():
+                combo.addItem(category, category)
+            combo.addItem("Без категории", "")
+            combo.setCurrentIndex(max(0, combo.findData(selected)) if selected is not None else 0)
+        finally:
+            combo.blockSignals(previous)
+
+        editor = self.tpl_category_edit
+        previous = editor.blockSignals(True)
+        try:
+            editor.clear()
+            editor.addItem("Без категории", "")
+            for category in self._template_categories():
+                editor.addItem(category, category)
+            editor.insertSeparator(editor.count())
+            editor.addItem("+ Новая категория…")
+            self._sync_template_category_editor()
+        finally:
+            editor.blockSignals(previous)
+
+    def _sync_template_category_editor(self):
+        rows = self.tpl_list.selectionModel().selectedRows()
+        item = self.tpl_list.item(rows[0].row(), 0) if rows else None
+        category = item.data(Qt.UserRole + 1) if item is not None else ""
+        self.tpl_category_edit.setCurrentIndex(max(0, self.tpl_category_edit.findData(category)))
+        self.tpl_category_edit.setEnabled(bool(item is not None and not self.tpl_list.isRowHidden(item.row())))
+
+    def _tpl_set_category(self, index):
+        rows = self.tpl_list.selectionModel().selectedRows()
+        if not rows or self.tpl_list.isRowHidden(rows[0].row()):
+            self._sync_template_category_editor()
+            return
+        item = self.tpl_list.item(rows[0].row(), 0)
+        current = item.data(Qt.UserRole + 1)
+        category = self.tpl_category_edit.itemData(index)
+        if category is None:
+            while True:
+                name, ok = QInputDialog.getText(self, "Новая категория", "Название категории:")
+                if not ok:
+                    self._sync_template_category_editor()
+                    return
+                name = name.strip()
+                if name and name.casefold() not in {"все категории", "без категории", "+ новая категория…"}:
+                    break
+                QMessageBox.warning(self, "Ввод данных", "Введите название новой категории.")
+            category = next((value for value in self._template_categories()
+                             if value.casefold() == name.casefold()), name)
+
+        if category == current:
+            self._sync_template_category_editor()
+            return
+        result = self.store.set_template_category(item.data(Qt.UserRole), category)
+        if not result["ok"]:
+            self.toast.show_message(result["info"], "err")
+            self._sync_template_category_editor()
+            return
+        item.setData(Qt.UserRole + 1, category)
+        item.setToolTip(category or "Без категории")
+        selected_filter = None if self.tpl_category_filter.currentData() is None else category
+        self._refresh_template_categories(selected_filter)
+        self._filter_templates()
+
+    def _filter_templates(self):
+        category = self.tpl_category_filter.currentData()
+        query = self.tpl_search.text().strip().casefold()
+        for row in range(self.tpl_list.rowCount()):
+            item = self.tpl_list.item(row, 0)
+            title = item.text().casefold()
+            code = str(item.data(Qt.UserRole)).casefold()
+            wrong_category = category is not None and item.data(Qt.UserRole + 1) != category
+            self.tpl_list.setRowHidden(row, wrong_category or (query not in title and query not in code))
+        self._sync_template_category_editor()
+
     def _on_template_select(self):
+        self._sync_template_category_editor()
         rows = self.tpl_list.selectionModel().selectedRows()
         if not rows:
             return
-        idx = rows[0].row()
-        tpls = self.store.list_templates()
-        if idx >= len(tpls):
+        code = self.tpl_list.item(rows[0].row(), 0).data(Qt.UserRole)
+        tpl = self.store.get_template(code)
+        if not tpl:
             return
+        loaded_code = getattr(self, "_tpl_loaded_code", "")
+        if self._tpl_has_draft():
+            if code == loaded_code:
+                return  # Refresh of the list must not reload the live editor.
+            self._tpl_drafts[loaded_code] = (
+                self.tpl_name_edit.text(), self._collect_all_config(), self._tpl_baseline,
+            )
 
-        self._current_tpl_code = tpls[idx]["code"]
-        tpl = tpls[idx]
-
-        self.tpl_name_edit.setText(tpl["name"])
-        self._fill_template_tab("combined", tpl.get("config", {}).get("combined", {}))
+        self._current_tpl_code = self._tpl_loaded_code = code
+        draft = self._tpl_drafts.pop(code, None)
+        name, config, baseline = draft if draft else (tpl["name"], tpl.get("config") or {}, None)
+        self._tpl_source_config = config
+        self.tpl_name_edit.setText(name)
+        self._fill_template_tab("combined", config.get("combined", {}))
+        self._tpl_baseline = baseline if draft else (name.strip(), self._collect_all_config())
         self._tpl_refresh_preview()
+
+    def _tpl_has_draft(self):
+        baseline = getattr(self, "_tpl_baseline", None)
+        return baseline is not None and (self.tpl_name_edit.text().strip(), self._collect_all_config()) != baseline
 
     def _fill_template_tab(self, tab_key: str, tab_cfg: dict):
         widgets = self._tpl_tab_widgets.get(tab_key)
@@ -2262,13 +2631,8 @@ class AdminWindow(QWidget):
 
                 item_name = QTableWidgetItem(name)
                 item_name.setFlags(item_name.flags() & ~Qt.ItemIsEditable)
-                item_name.setData(Qt.UserRole, {
-                    "bold": bool(f.get("bold", False)),
-                    "italic": bool(f.get("italic", False)),
-                    "line_spacing": float(f.get("line_spacing") or 1.15),
-                    "width": f.get("width"),
-                    "height": f.get("height"),
-                })
+                # Preserve fields not editable by this version when the layout is saved.
+                item_name.setData(Qt.UserRole, dict(f))
                 t.setItem(r, 0, item_name)
 
                 t.setItem(r, 1, QTableWidgetItem(f.get("label", "")))
@@ -2337,13 +2701,11 @@ class AdminWindow(QWidget):
         rows = self.tpl_list.selectionModel().selectedRows()
         if not rows:
             return None
-        idx = rows[0].row()
-        tpls = self.store.list_templates()
-        if idx >= len(tpls):
-            return None
-        return tpls[idx]
+        item = self.tpl_list.item(rows[0].row(), 0)
+        return self.store.get_template(item.data(Qt.UserRole)) if item else None
 
-    def _tpl_insert_field(self, tab_key: str, name: str, x: int = 0, y: int = 0, label: str = ""):
+    def _tpl_insert_field(self, tab_key: str, name: str, x: int = 0, y: int = 0,
+                          label: str = "", *, static_text: bool = False):
         widgets = self._tpl_tab_widgets.get(tab_key)
         if not widgets:
             return
@@ -2357,6 +2719,8 @@ class AdminWindow(QWidget):
         item_name = QTableWidgetItem(name)
         item_name.setFlags(item_name.flags() & ~Qt.ItemIsEditable)
         t.setItem(r, 0, item_name)
+        if static_text:
+            item_name.setData(Qt.UserRole, {"static_text": True})
         t.setItem(r, 1, QTableWidgetItem(label or name))
 
         chk = QCheckBox()
@@ -2434,103 +2798,10 @@ class AdminWindow(QWidget):
         if new_idx < 0 or new_idx >= t.rowCount():
             return
 
-        all_fields = []
-        for r in range(t.rowCount()):
-            name = t.item(r, 0).text() if t.item(r, 0) else ""
-            label = t.item(r, 1).text() if t.item(r, 1) else ""
-
-            wrap = t.cellWidget(r, 2)
-            chk = wrap.findChild(QCheckBox) if wrap else None
-            required = chk.isChecked() if chk else False
-
-            spin_font = t.cellWidget(r, 3)
-            font_size = spin_font.value() if spin_font else 12
-
-            spin_size = t.cellWidget(r, 4)
-            size = (float(spin_size.value()) if spin_size and spin_size.value() > 0
-                    else None)
-
-            xy_text = t.item(r, 5).text() if t.item(r, 5) else "X:0 Y:0"
-            x, y = 0, 0
-            try:
-                parts = xy_text.split()
-                x = int(parts[0].split(":")[1])
-                y = int(parts[1].split(":")[1])
-            except Exception:
-                pass
-
-            all_fields.append({
-                "name": name, "label": label,
-                "required": required, "font_size": font_size,
-                "size": size, "x": x, "y": y,
-            })
-
-        all_fields[idx], all_fields[new_idx] = all_fields[new_idx], all_fields[idx]
-
-        t.blockSignals(True)
-        t.setRowCount(0)
-        for f in all_fields:
-            r = t.rowCount()
-            t.insertRow(r)
-
-            is_dm = (f["name"] == "dataMatrix")
-
-            item_name = QTableWidgetItem(f["name"])
-            item_name.setFlags(item_name.flags() & ~Qt.ItemIsEditable)
-            t.setItem(r, 0, item_name)
-            t.setItem(r, 1, QTableWidgetItem(f["label"]))
-
-            chk = QCheckBox(); chk.setChecked(f["required"])
-            wrap_chk = QWidget()
-            wl = QHBoxLayout(wrap_chk)
-            wl.setContentsMargins(0, 0, 0, 0)
-            wl.addWidget(chk)
-            wl.setAlignment(Qt.AlignCenter)
-            t.setCellWidget(r, 2, wrap_chk)
-
-            spin_font = QSpinBox()
-            spin_font.setRange(6, 40)
-            spin_font.setValue(f["font_size"] if f["font_size"] else 12)
-            spin_font.setAlignment(Qt.AlignCenter)
-            if is_dm:
-                spin_font.setEnabled(False)
-                spin_font.setValue(0)
-            spin_font.valueChanged.connect(self._tpl_refresh_preview)
-            t.setCellWidget(r, 3, spin_font)
-
-            spin_size = QDoubleSpinBox()
-            spin_size.setRange(0, 200)
-            spin_size.setDecimals(0)
-            spin_size.setSuffix(" мм")
-            spin_size.setValue(f["size"] if f["size"] else (20 if is_dm else 0))
-            spin_size.setAlignment(Qt.AlignCenter)
-            if not is_dm:
-                spin_size.setEnabled(False)
-            spin_size.valueChanged.connect(self._tpl_refresh_preview)
-            t.setCellWidget(r, 4, spin_size)
-
-            item_xy = QTableWidgetItem(f"X:{f['x']} Y:{f['y']}")
-            item_xy.setFlags(item_xy.flags() & ~Qt.ItemIsEditable)
-            t.setItem(r, 5, item_xy)
-
-            btn_rm = QPushButton("×")
-            btn_rm.setFixedSize(28, 24)
-            btn_rm.setStyleSheet(
-                "color:#ef4444; border:none; font-weight:700; "
-                "font-size:16px; padding:0; background:transparent;"
-            )
-            btn_rm.setCursor(Qt.PointingHandCursor)
-            btn_rm.clicked.connect(
-                lambda _, k=tab_key, rr=r: self._tpl_remove_field(k, rr)
-            )
-            wrap_rm = QWidget()
-            wl2 = QHBoxLayout(wrap_rm)
-            wl2.setContentsMargins(0, 0, 0, 0)
-            wl2.addWidget(btn_rm)
-            wl2.setAlignment(Qt.AlignCenter)
-            t.setCellWidget(r, 6, wrap_rm)
-
-        t.blockSignals(False)
+        config = self._collect_all_config()[tab_key]
+        fields = config["fields"]
+        fields[idx], fields[new_idx] = fields[new_idx], fields[idx]
+        self._fill_template_tab(tab_key, config)
         t.selectRow(new_idx)
         self._tpl_refresh_preview()
 
@@ -2551,7 +2822,7 @@ class AdminWindow(QWidget):
             required = chk.isChecked() if chk else False
 
             spin_font = t.cellWidget(r, 3)
-            font_size = spin_font.value() if spin_font else 12
+            font_size = 0 if name == "dataMatrix" else spin_font.value() if spin_font else 12
 
             spin_size = t.cellWidget(r, 4)
             size = None
@@ -2562,8 +2833,9 @@ class AdminWindow(QWidget):
             x, y = 0, 0
             try:
                 parts = xy_text.split()
-                x = int(parts[0].split(":")[1])
-                y = int(parts[1].split(":")[1])
+                x, y = (float(part.split(":", 1)[1]) for part in parts[:2])
+                x = int(x) if x.is_integer() else x
+                y = int(y) if y.is_integer() else y
             except Exception:
                 pass
 
@@ -2576,6 +2848,7 @@ class AdminWindow(QWidget):
                 else {}
             )
             field = {
+                **extra,
                 "name": name,
                 "label": label,
                 "required": required,
@@ -2588,8 +2861,12 @@ class AdminWindow(QWidget):
                 "x": x,
                 "y": y,
             }
+            if extra.get("static_text"):
+                field["static_text"] = True
             if size is not None:
                 field["size"] = size
+            elif name == "dataMatrix":
+                field.pop("size", None)
             fields.append(field)
         return fields
 
@@ -2715,7 +2992,8 @@ class AdminWindow(QWidget):
 
     def _tpl_add_field_active_tab(self):
         tab_key = "combined"
-        existing = {f["name"].lower() for f in self._collect_fields_from_table(tab_key)}
+        existing = {f["name"].lower() for f in self._collect_fields_from_table(tab_key)
+                    if not f.get("static_text")}
         preview = self.label_preview
         common = {"name_ru": "Название товара", "article": "Артикул", "model": "Модель",
                   "size": "Размер", "color": "Цвет", "gtin": "GTIN", "shk": "Штрихкод",
@@ -2723,7 +3001,8 @@ class AdminWindow(QWidget):
         _code, sn, gtin, shk = preview._resolve_sample_dm()
         values = dict(gtin=gtin, shk=shk, sn=sn, qty="1 шт.")
         values.update(preview.product_fields)
-        options = {}
+        manual_choice = "Постоянный текст (ввести вручную)"
+        options = {manual_choice: ("static_text", "")}
         if "datamatrix" not in existing:
             options["DataMatrix"] = ("dataMatrix", "")
         for key, value in values.items():
@@ -2734,25 +3013,35 @@ class AdminWindow(QWidget):
             if caption in options:
                 caption = f"{caption} ({key})"
             options[caption] = (key, label)
-        if not options:
-            QMessageBox.information(self, "Поле шаблона", "Все доступные поля уже добавлены.")
-            return
         choice, ok = QInputDialog.getItem(
-            self, "Добавить поле", "Поле товара или кода:", list(options), editable=False
+            self, "Добавить поле", "Источник поля:", list(options), editable=False
         )
         if not ok:
             return
         field, label = options[choice]
+        static_text = choice == manual_choice
+        if static_text:
+            label, ok = QInputDialog.getMultiLineText(
+                self, "Постоянный текст", "Введите строку для всех этикеток этого шаблона:"
+            )
+            label = label.strip()
+            if not ok or not label:
+                return
+
         row = self._tpl_tab_widgets[tab_key]["fields"].rowCount()
-        self._tpl_insert_field(tab_key, field, x=16, y=min(220,16+row*28), label=label)
+        self._tpl_insert_field(
+            tab_key, field, x=16, y=min(220, 16 + row * 28), label=label, static_text=static_text
+        )
 
     def _collect_all_config(self) -> dict:
-        config = {"print_mode": "combined"}
+        config = dict(getattr(self, "_tpl_source_config", {}) or {})
+        config.setdefault("print_mode", "combined")
         for tab_key in self._tpl_tab_widgets:
             widgets = self._tpl_tab_widgets.get(tab_key)
             if not widgets:
                 continue
             config[tab_key] = {
+                **(config.get(tab_key) or {}),
                 "w": widgets["w"].value(),
                 "h": widgets["h"].value(),
                 "dpi": int(widgets["dpi"].currentText()),
@@ -2780,29 +3069,316 @@ class AdminWindow(QWidget):
         result = self.store.update_template(
             code=tpl["code"], name=name, config=config,
         )
-        if result["ok"]:
-            self.toast.show_message(result["info"], "ok")
-            self._refresh_templates()
-        else:
+        if not result["ok"]:
             self.toast.show_message(f"Ошибка: {result['info']}", "err")
+            return False
+        # Saving a local layout must not clear SQL preview data or trigger SQL.
+        self._tpl_source_config = config
+        self._tpl_baseline = (name, config)
+        self.tpl_name_edit.setText(name)
+        self.tpl_list.item(self.tpl_list.currentRow(), 0).setText(name)
+        self._filter_templates()
+        self.toast.show_message(result["info"], "ok")
+        return True
+
+    def _tpl_bind_gtin(self):
+        from product_catalog import normalize_gtin
+
+        template = self._current_template()
+        if not template:
+            self.toast.show_message("Выберите шаблон", "warn")
+            return
+        if not template["config"].get("combined", {}).get("fields"):
+            self.toast.show_message("Сначала сохраните макет", "warn")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Привязки шаблона к GTIN")
+        dialog.resize(520, 370)
+        layout = QVBoxLayout(dialog)
+        title = QLabel(template["name"])
+        title.setTextFormat(Qt.PlainText)
+        title.setObjectName("sectionTitle")
+        layout.addWidget(title)
+        entry = QLineEdit()
+        entry.setPlaceholderText("Полный GTIN из кода маркировки")
+        layout.addWidget(entry)
+        bindings_table = table(["GTIN"])
+        bindings_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        layout.addWidget(bindings_table, 1)
+        buttons = QHBoxLayout()
+        add = QPushButton("Привязать GTIN")
+        add.setProperty("primary", True)
+        remove = QPushButton("Снять привязку")
+        close = QPushButton("Закрыть")
+        buttons.addWidget(add)
+        buttons.addWidget(remove)
+        buttons.addStretch()
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+        def refresh():
+            bindings = [binding for binding in self.store.list_bindings()
+                        if binding["template_code"] == template["code"] and len(binding["gtin_prefix"]) == 14]
+            bindings_table.setRowCount(len(bindings))
+            for row, binding in enumerate(bindings):
+                item = QTableWidgetItem(binding["gtin_prefix"])
+                item.setData(Qt.UserRole, binding["id"])
+                bindings_table.setItem(row, 0, item)
+            remove.setEnabled(bool(bindings_table.selectedItems()))
+
+        def bind():
+            raw = entry.text().strip()
+            gtin = normalize_gtin(raw) if raw.isascii() else ""
+            if not gtin:
+                QMessageBox.warning(dialog, "GTIN", "Введите полный GTIN (8, 12, 13 или 14 цифр).")
+                return
+            existing = next((binding for binding in self.store.list_bindings()
+                             if binding["gtin_prefix"] == gtin), None)
+            if existing and existing["template_code"] != template["code"]:
+                previous = self.store.get_template(existing["template_code"])
+                name = previous["name"] if previous else existing["template_code"]
+                answer = QMessageBox.question(dialog, "Изменить привязку",
+                    f"GTIN {gtin} уже связан с макетом «{name}». Заменить привязку?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if answer != QMessageBox.Yes:
+                    return
+            result = self.store.create_binding(template["code"], gtin)
+            if result["ok"]:
+                entry.clear()
+                refresh()
+            else:
+                QMessageBox.warning(dialog, "Привязка GTIN", result["info"])
+
+        def unbind():
+            items = bindings_table.selectedItems()
+            if not items:
+                return
+            result = self.store.delete_binding(items[0].data(Qt.UserRole))
+            if result["ok"]:
+                refresh()
+            else:
+                QMessageBox.warning(dialog, "Привязка GTIN", result["info"])
+
+        bindings_table.itemSelectionChanged.connect(lambda: remove.setEnabled(bool(bindings_table.selectedItems())))
+        add.clicked.connect(bind)
+        entry.returnPressed.connect(bind)
+        remove.clicked.connect(unbind)
+        close.clicked.connect(dialog.accept)
+        refresh()
+        dialog.exec()
 
     def _tpl_bind_to_package(self):
-        template = self._current_template()
-        if template is None:
+        if self._tpl_binding is not None:
             return
+        template = self._current_template()
+        if not template:
+            self.toast.show_message("Выберите шаблон", "warn")
+            return
+        # A SQL order ID is meaningful only against the server that supplied it.
+        self._tpl_binding = (template["code"], template["name"], None)
+        self._tpl_binding_job("choices", self._tpl_binding_choices)
+
+    def _tpl_binding_choices(self):
+        folder = sync_mod.get_sync_folder(self.store)
+        packages = sync_mod.list_available_json_packages(
+            self.store, folder=folder, include_outbox=False, auto_query_server=False, include_server_batches=False
+        )
+        if not packages:
+            packages = sync_mod.list_available_json_packages(
+                self.store, folder=folder, auto_query_server=False, include_server_batches=False
+            )
+        groups = {"local": [], "sql": []}
+        seen = set()
+        for item in sorted(packages, key=lambda row: row.get("mtime") or 0, reverse=True):
+            key = (item["batch_title"], item["shk"])
+            if key in seen:
+                continue
+            seen.add(key)
+            groups["local"].append(item)
+        groups["local"].sort(key=lambda row: (row["batch_title"].casefold(), row["shk"]))
+        manager, sql_error = None, ""
         try:
-            rows = self._pool_stock_manager().supplier_batch_index()
-            batches = {f"{row['title']} · №{row['id']}": row["id"] for row in rows}
-            if not batches:
-                self.toast.show_message("Сначала загрузите партию", "warn")
-                return
-            choice, ok = QInputDialog.getItem(self, "Привязать шаблон", "Партия", list(batches), editable=False)
-            if not ok:
-                return
-            self._pool_stock_manager().bind_supplier_template(batches[choice], template["code"])
-            self.toast.show_message("Шаблон выбран для следующих назначений этой партии", "ok")
+            manager = self._pool_stock_manager()
+            groups["sql"] = manager.supplier_template_batch_choices()
         except Exception as exc:
-            QMessageBox.warning(self, "Привязка шаблона", str(exc))
+            sql_error = str(exc) or type(exc).__name__
+        return groups, manager, folder, sql_error
+
+    def _pick_template_binding_order(self, name, groups, sql_error):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Привязать к заказу")
+        dialog.resize(780, 490)
+        layout = QVBoxLayout(dialog)
+        title = QLabel(f"Шаблон «{name}»")
+        title.setTextFormat(Qt.PlainText)
+        title.setObjectName("sectionTitle")
+        layout.addWidget(title)
+
+        search = QLineEdit()
+        search.setPlaceholderText("Поиск по названию, номеру заказа или ШК")
+        search.setClearButtonEnabled(True)
+        layout.addWidget(search)
+
+        tabs = QTabWidget()
+        layout.addWidget(tabs, 1)
+        known_templates = {tpl["code"]: tpl["name"] for tpl in self.store.list_templates()}
+        lists = []
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = QPushButton("Отмена")
+        apply = QPushButton("Привязать")
+        apply.setProperty("primary", True)
+        apply.setEnabled(False)
+        buttons.addWidget(cancel)
+        buttons.addWidget(apply)
+        layout.addLayout(buttons)
+        selected = None
+
+        def current():
+            orders = lists[tabs.currentIndex()]
+            rows = orders.selectionModel().selectedRows()
+            return orders.item(rows[0].row(), 0) if rows and not orders.isRowHidden(rows[0].row()) else None
+
+        def update_button():
+            apply.setEnabled(current() is not None)
+
+        def submit():
+            nonlocal selected
+            item = current()
+            if item is not None:
+                selected = tuple(item.data(Qt.UserRole))
+                dialog.accept()
+
+        for kind, tab_label, description, id_column in (
+            ("local", "В «Операторе»", "Заказы, которые здесь открывают через «Сменить заказ».", "ШК товара"),
+            ("sql", "Для рабочих постов", "Заказы из SQL Server: Мастер-ПК назначает их через «Назначить посту».", "№ в SQL Server"),
+        ):
+            page = QWidget()
+            page_layout = QVBoxLayout(page)
+            help_text = QLabel(description)
+            help_text.setWordWrap(True)
+            page_layout.addWidget(help_text)
+            if kind == "sql" and sql_error:
+                message = QLabel("SQL Server недоступен. Список заказов для рабочих постов не загружен.")
+                message.setWordWrap(True)
+                message.setToolTip(str(sql_error))
+                page_layout.addWidget(message)
+            elif not groups[kind]:
+                page_layout.addWidget(QLabel("Нет доступных заказов."))
+            orders = table(["Заказ", id_column, "Текущий макет"])
+            orders.setSelectionMode(QAbstractItemView.SingleSelection)
+            orders.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+            for row in groups[kind]:
+                r = orders.rowCount()
+                orders.insertRow(r)
+                order_name = row["batch_title"] if kind == "local" else row["title"]
+                key = row["shk"] if kind == "local" else str(row["id"])
+                code = row.get("template_code")
+                current_name = known_templates.get(code) or ("Макет недоступен" if code else "Не привязан")
+                entry = cell(order_name)
+                entry.setData(Qt.UserRole, (kind, row if kind == "local" else row["id"]))
+                orders.setItem(r, 0, entry)
+                orders.setItem(r, 1, cell(key))
+                orders.setItem(r, 2, cell(current_name))
+            orders.itemSelectionChanged.connect(update_button)
+            orders.cellDoubleClicked.connect(submit)
+            page_layout.addWidget(orders, 1)
+            lists.append(orders)
+            tabs.addTab(page, tab_label)
+
+        def refresh_filter(text):
+            query = text.strip().casefold()
+            for orders in lists:
+                for r in range(orders.rowCount()):
+                    matches = any(query in orders.item(r, c).text().casefold() for c in (0, 1))
+                    orders.setRowHidden(r, not matches)
+                orders.clearSelection()
+            update_button()
+
+        def change_tab():
+            lists[tabs.currentIndex()].clearSelection()
+            update_button()
+
+        search.textChanged.connect(refresh_filter)
+        tabs.currentChanged.connect(change_tab)
+        cancel.clicked.connect(dialog.reject)
+        apply.clicked.connect(submit)
+        if not groups["local"] and groups["sql"]:
+            tabs.setCurrentIndex(1)
+        search.setFocus()
+        return selected if dialog.exec() == QDialog.Accepted else None
+
+    def _tpl_binding_job(self, stage, operation):
+        # A stopped SQL service (including its connection timeout) must not block
+        # the Qt event loop. Only the GUI thread opens the picker or changes widgets.
+        self.tpl_bind_button.setEnabled(False)
+        self.tpl_bind_button.setText("Загрузка партий…" if stage == "choices" else "Привязка…")
+
+        def run():
+            result, error = None, ""
+            try:
+                result = operation()
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+            try:
+                self.template_binding_ready.emit(stage, result, error)
+            except RuntimeError:
+                pass  # the editor was closed
+
+        Thread(target=run, name="dotmark-template-binding", daemon=True).start()
+
+    def _on_tpl_binding_ready(self, stage, result, error):
+        if self._tpl_binding is None:
+            return
+        code, name, manager = self._tpl_binding
+        submit = False
+        try:
+            if stage == "choices" and (self._current_tpl_code != code or self.stack.currentIndex() != 4):
+                return  # another template or screen was opened during loading
+            if error:
+                reason = ("Не удалось загрузить список партий." if stage == "choices" else
+                          "Не удалось подтвердить привязку. Проверьте её перед повторной попыткой.")
+                QMessageBox.warning(self, "Привязка шаблона",
+                                    f"«{name}»: {reason}\nЛокальный макет не изменён.\n\n{error}")
+                return
+            if stage == "write":
+                hint = ("Заново выберите этот заказ в «Операторе»." if result == "local" else
+                        "Проверьте название макета на рабочем ПК перед печатью.")
+                self.toast.show_message(f"Шаблон «{name}» привязан к заказу. {hint}", "ok")
+                return
+            groups, manager, folder, sql_error = result
+            choice = self._pick_template_binding_order(name, groups, sql_error)
+            if choice is None:
+                return
+            if self._tpl_has_draft():
+                answer = QMessageBox.question(
+                    self, "Изменения шаблона",
+                    "Есть несохранённые изменения. Сохранить макет перед привязкой?",
+                    QMessageBox.Save | QMessageBox.Cancel, QMessageBox.Cancel,
+                )
+                if answer != QMessageBox.Save or not self._tpl_save():
+                    return
+                self._tpl_binding = (code, self.tpl_name_edit.text(), manager)
+            kind, target = choice
+            if kind == "local":
+                def bind_local():
+                    outcome = sync_mod.bind_template_to_package(
+                        self.store, target["filename"], code, folder, package_path=Path(target["path"])
+                    )
+                    if not outcome["ok"]:
+                        raise ValueError(outcome["info"])
+                    return "local"
+
+                self._tpl_binding_job("write", bind_local)
+            else:
+                self._tpl_binding_job("write", lambda: manager.bind_supplier_template(target, code))
+            submit = True
+        finally:
+            if not submit:
+                self._tpl_binding = None
+                self.tpl_bind_button.setEnabled(True)
+                self.tpl_bind_button.setText("Привязать к заказу")
 
     def _tpl_create(self):
         """Удобное создание нового шаблона этикетки с выбором пресетов размеров и режима."""
@@ -2870,10 +3446,12 @@ class AdminWindow(QWidget):
         btn_box = QHBoxLayout()
         btn_box.setSpacing(10)
         btn_cancel = QPushButton("Отмена")
+        btn_cancel.setAutoDefault(False)
         btn_cancel.clicked.connect(dlg.reject)
         btn_box.addWidget(btn_cancel)
 
         btn_ok = QPushButton("Создать шаблон")
+        btn_ok.setDefault(True)
         btn_ok.setProperty("primary", True)
         btn_box.addWidget(btn_ok)
         lay.addLayout(btn_box)
@@ -2919,10 +3497,13 @@ class AdminWindow(QWidget):
                 },
             }
 
-            result = self.store.create_template(code=code, name=title, config=config)
+            result = self.store.create_template(
+                code=code, name=title, config=config, category=self.tpl_category_filter.currentData() or ""
+            )
             if result.get("ok"):
                 self.toast.show_message(f"Шаблон «{title}» успешно создан", "ok")
                 self._current_tpl_code = code
+                self.tpl_search.clear()
                 self._refresh_templates()
                 dlg.accept()
             else:
@@ -2930,6 +3511,51 @@ class AdminWindow(QWidget):
 
         btn_ok.clicked.connect(_on_ok)
         dlg.exec()
+
+    def _tpl_copy(self):
+        from uuid import uuid4
+
+        rows = self.tpl_list.selectionModel().selectedRows()
+        if not rows or self.tpl_list.isRowHidden(rows[0].row()):
+            self.toast.show_message("Выберите шаблон в списке", "warn")
+            return
+        code = self.tpl_list.item(rows[0].row(), 0).data(Qt.UserRole)
+        source = self.store.get_template(code)
+        if not source:
+            self.toast.show_message("Шаблон не найден", "warn")
+            return
+
+        has_draft = code == self._tpl_loaded_code and self._tpl_has_draft()
+        config = self._collect_all_config() if has_draft else source["config"]
+        if has_draft and not config["combined"]["fields"]:
+            self.toast.show_message("Добавьте хотя бы один элемент на этикетку", "warn")
+            return
+        source_name = (self.tpl_name_edit.text().strip() if has_draft else "") or source["name"]
+        default_name = f"{source_name} (копия)"
+        while True:
+            name, ok = QInputDialog.getText(
+                self, "Копировать шаблон", "Название нового шаблона:", text=default_name
+            )
+            if not ok:
+                return
+            name = name.strip()
+            if name:
+                break
+            QMessageBox.warning(self, "Ввод данных", "Введите название нового шаблона.")
+
+        new_code = f"copy_{uuid4().hex[:16]}"
+        result = self.store.create_template(
+            new_code, name, config=config, category=source["category"]
+        )
+        if not result["ok"]:
+            self.toast.show_message(f"Ошибка: {result['info']}", "err")
+            return
+
+        self._current_tpl_code = new_code
+        self.tpl_search.clear()
+        self._refresh_templates()
+        suffix = " Правки остались в редакторе, исходный шаблон не изменён." if has_draft else ""
+        self.toast.show_message(result["info"] + suffix, "ok")
 
     def _tpl_delete(self):
         tpl = self._current_template()
@@ -2948,13 +3574,16 @@ class AdminWindow(QWidget):
 
         result = self.store.delete_template(tpl["code"])
         if result["ok"]:
+            self._tpl_drafts.pop(tpl["code"], None)
+            if tpl["code"] == self._tpl_loaded_code:
+                self._tpl_baseline = None  # Explicit deletion also discards the draft.
             self.toast.show_message(result["info"], "ok")
             self._refresh_templates()
         else:
             self.toast.show_message(f"Ошибка: {result['info']}", "err")
 
     def _build_template_preview(self) -> QFrame:
-        from label_preview import LabelPreviewWidget, _is_light_theme
+        from label_preview import LabelPreviewWidget
 
         card = QFrame()
         card.setObjectName("card")
@@ -2968,22 +3597,26 @@ class AdminWindow(QWidget):
         top_hdr.setSpacing(10)
 
         title = QLabel("Предпросмотр этикетки")
-        title.setStyleSheet(
-            "color:#64748b; font-size:11px; font-weight:700; letter-spacing:1.2px;"
-        )
+        title.setObjectName("sectionTitle")
         top_hdr.addWidget(title)
         top_hdr.addStretch(1)
 
         self.tpl_linked_dm_label = QLabel("ДМ: автовыбор из загруженной базы кодов")
-        top_hdr.addWidget(self.tpl_linked_dm_label)
+        self.tpl_linked_dm_label.setObjectName("caption")
+        self.tpl_linked_dm_label.setWordWrap(True)
+        self.tpl_linked_dm_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        top_hdr.addWidget(self.tpl_linked_dm_label, stretch=3)
         v.addLayout(top_hdr)
 
         selection = QHBoxLayout()
         self.tpl_batch_combo = QComboBox()
         self.tpl_batch_combo.setMinimumWidth(210)
         self.tpl_batch_combo.addItem("Выберите партию", "")
-        self.tpl_product_combo = QComboBox()
+        self.tpl_product_combo = _ProductCombo()
         self.tpl_product_combo.addItem("Выберите товар", None)
+        for combo in (self.tpl_batch_combo, self.tpl_product_combo):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(12)
         self.tpl_batch_combo.currentIndexChanged.connect(self._tpl_batch_selected)
         self.tpl_product_combo.currentIndexChanged.connect(self._tpl_product_selected)
         refresh_catalog = QPushButton("Обновить партии")
@@ -2995,55 +3628,50 @@ class AdminWindow(QWidget):
         selection.addWidget(refresh_catalog)
         v.addLayout(selection)
 
-        shk_row = QHBoxLayout()
-        shk_row.setSpacing(8)
-        lbl_sample = QLabel("Образец текста:")
-        lbl_sample.setStyleSheet("color:#64748b; font-size:12px; font-weight:600;")
-        shk_row.addWidget(lbl_sample)
+        self.tpl_tools_panel = QFrame()
+        self.tpl_tools_panel.setObjectName("templateTools")
+        tools = QVBoxLayout(self.tpl_tools_panel)
+        tools.setContentsMargins(10, 8, 10, 8)
+        tools.setSpacing(8)
+        options = QHBoxLayout()
+        options.setSpacing(8)
+        options.addWidget(QLabel("Образец текста"))
 
         self.tpl_sample_combo = QComboBox()
         self.tpl_sample_combo.addItems(["Стандартный", "Короткий", "Длинный (тест)"])
         self.tpl_sample_combo.setFixedWidth(160)
         self.tpl_sample_combo.currentIndexChanged.connect(lambda idx: self.label_preview.set_sample_preset(idx))
-        shk_row.addWidget(self.tpl_sample_combo)
-
-        v.addLayout(shk_row)
-
-        # Панель настройки размеров шрифтов, стиля, полей и сетки прямо над предпросмотром
-        self.tpl_tools_panel = QFrame()
-        tools_panel = self.tpl_tools_panel
-        tp_lay = QHBoxLayout(tools_panel)
-        tp_lay.setContentsMargins(10, 8, 10, 8)
-        tp_lay.setSpacing(8)
-
-        lbl_grid = QLabel("Сетка:")
-        tp_lay.addWidget(lbl_grid)
+        options.addWidget(self.tpl_sample_combo)
+        options.addSpacing(8)
+        options.addWidget(QLabel("Сетка"))
 
         self.tpl_grid_combo = QComboBox()
         self.tpl_grid_combo.addItems(["1 мм", "2 мм", "5 мм", "Откл"])
         self.tpl_grid_combo.setFixedWidth(78)
         self.tpl_grid_combo.currentIndexChanged.connect(self._tpl_on_grid_changed)
-        tp_lay.addWidget(self.tpl_grid_combo)
+        options.addWidget(self.tpl_grid_combo)
 
-        btn_ruler = QPushButton("📏 Линейка")
+        btn_ruler = QPushButton("Линейка")
         btn_ruler.setToolTip("Включить / выключить миллиметровую линейку сверху и слева")
         btn_ruler.setCheckable(True)
         btn_ruler.setChecked(True)
         btn_ruler.setFixedHeight(28)
         btn_ruler.clicked.connect(lambda: self.label_preview.toggle_ruler())
-        tp_lay.addWidget(btn_ruler)
+        options.addWidget(btn_ruler)
 
-        btn_safe = QPushButton("🛡 Отступ 1.5 мм")
+        btn_safe = QPushButton("Отступ 1,5 мм")
         btn_safe.setToolTip("Включить / выключить пунктир зоны безопасности (1.5 мм от края)")
         btn_safe.setCheckable(True)
         btn_safe.setChecked(True)
         btn_safe.setFixedHeight(28)
         btn_safe.clicked.connect(lambda: self.label_preview.toggle_safety_margin())
-        tp_lay.addWidget(btn_safe)
+        options.addWidget(btn_safe)
+        options.addStretch(1)
+        tools.addLayout(options)
 
-        tp_lay.addSpacing(8)
-
-        lbl_font = QLabel("Шрифт / размер:")
+        tp_lay = QHBoxLayout()
+        tp_lay.setSpacing(6)
+        lbl_font = QLabel("Размер")
         tp_lay.addWidget(lbl_font)
 
         btn_font_minus = QPushButton("−")
@@ -3057,6 +3685,7 @@ class AdminWindow(QWidget):
         self.tpl_font_size_lbl.setAlignment(Qt.AlignCenter)
         self.tpl_font_size_lbl.setFixedWidth(64)
         self.tpl_font_size_lbl.setFixedHeight(28)
+        self.tpl_font_size_lbl.setObjectName("toolValue")
         tp_lay.addWidget(self.tpl_font_size_lbl)
 
         btn_font_plus = QPushButton("+")
@@ -3092,6 +3721,7 @@ class AdminWindow(QWidget):
         self.tpl_line_spacing_lbl.setAlignment(Qt.AlignCenter)
         self.tpl_line_spacing_lbl.setFixedWidth(46)
         self.tpl_line_spacing_lbl.setFixedHeight(28)
+        self.tpl_line_spacing_lbl.setObjectName("toolValue")
         tp_lay.addWidget(self.tpl_line_spacing_lbl)
 
         btn_ls_plus = QPushButton("↕+")
@@ -3100,100 +3730,41 @@ class AdminWindow(QWidget):
         btn_ls_plus.clicked.connect(lambda: self.label_preview.change_selected_line_spacing(+0.1))
         tp_lay.addWidget(btn_ls_plus)
 
-        tp_lay.addSpacing(8)
+        tp_lay.addStretch(1)
 
-        btn_add_f = QPushButton("➕ Поле")
-        btn_add_f.setToolTip("Добавить поле товара или DataMatrix на этикетку")
+        btn_add_f = QPushButton("＋ Поле")
+        btn_add_f.setToolTip("Добавить постоянный текст, поле товара или DataMatrix")
         btn_add_f.setFixedHeight(28)
         btn_add_f.clicked.connect(self._tpl_add_field_active_tab)
         tp_lay.addWidget(btn_add_f)
 
-        btn_del_f = QPushButton("🗑 Удалить поле")
+        self.tpl_edit_field_btn = QPushButton("Редактировать поле")
+        self.tpl_edit_field_btn.setToolTip("Изменить постоянный текст (F2 на предпросмотре)")
+        self.tpl_edit_field_btn.setFixedHeight(28)
+        self.tpl_edit_field_btn.setEnabled(False)
+        self.tpl_edit_field_btn.clicked.connect(
+            lambda: self.label_preview.edit_selected_field_label(static_only=True)
+        )
+        tp_lay.addWidget(self.tpl_edit_field_btn)
+
+        btn_del_f = QPushButton("Удалить поле")
         btn_del_f.setToolTip("Удалить выбранное текстовое поле с этикетки (Delete)")
         btn_del_f.setFixedHeight(28)
         btn_del_f.clicked.connect(lambda: self.label_preview.delete_selected_field())
         tp_lay.addWidget(btn_del_f)
 
-        tp_lay.addStretch(1)
-        v.addWidget(tools_panel)
+        tools.addLayout(tp_lay)
+        v.addWidget(self.tpl_tools_panel)
 
         self.label_preview = LabelPreviewWidget(self)
-        self.label_preview.setMinimumHeight(420)
         v.addWidget(self.label_preview, stretch=1)
 
         self.tpl_preview_size = QLabel("")
-        self.tpl_preview_size.setStyleSheet("color:#64748b; font-size:12px;")
+        self.tpl_preview_size.setObjectName("caption")
         self.tpl_preview_size.setAlignment(Qt.AlignCenter)
         v.addWidget(self.tpl_preview_size)
 
-        self._apply_template_preview_theme(_is_light_theme())
         return card
-
-    def _apply_template_preview_theme(self, is_lt: bool):
-        """Применяет цвета светлой или тёмной темы к панели инструментов над предпросмотром."""
-        if hasattr(self, "tpl_linked_dm_label"):
-            if is_lt:
-                self.tpl_linked_dm_label.setStyleSheet(
-                    "color:#166534; font-family:Consolas,monospace; font-size:11px; font-weight:600; "
-                    "background:#dcfce7; border:1px solid #bbf7d0; border-radius:6px; padding:4px 8px;"
-                )
-            else:
-                self.tpl_linked_dm_label.setStyleSheet(
-                    "color:#34d399; font-family:Consolas,monospace; font-size:11px; "
-                    "background:#0d1117; border:1px solid #1e293b; border-radius:6px; padding:4px 8px;"
-                )
-
-        if hasattr(self, "tpl_tools_panel"):
-            if is_lt:
-                self.tpl_tools_panel.setStyleSheet(
-                    "QFrame { background-color:#f1f5f9; border:1px solid #cbd5e1; border-radius:8px; } "
-                    "QLabel { color:#334155; font-size:11px; font-weight:600; border:none; background:transparent; } "
-                    "QComboBox { background-color:#ffffff; color:#0f172a; border:1px solid #cbd5e1; border-radius:6px; "
-                    "padding:3px 8px; font-size:11px; min-height:22px; } "
-                    "QComboBox:hover { border-color:#94a3b8; } "
-                    "QComboBox::drop-down { border:none; width:16px; } "
-                    "QPushButton { background-color:#ffffff; color:#1e293b; border:1px solid #cbd5e1; border-radius:6px; "
-                    "padding:3px 10px; font-size:11px; font-weight:600; min-height:22px; } "
-                    "QPushButton:hover { background-color:#e2e8f0; border-color:#94a3b8; color:#0f172a; } "
-                    "QPushButton:checked { background-color:#2563eb; border-color:#1d4ed8; color:#ffffff; font-weight:700; }"
-                )
-            else:
-                self.tpl_tools_panel.setStyleSheet(
-                    "QFrame { background-color:#0d1117; border:1px solid #1e293b; border-radius:8px; } "
-                    "QLabel { color:#94a3b8; font-size:11px; font-weight:600; border:none; background:transparent; } "
-                    "QComboBox { background-color:#1e293b; color:#f1f5f9; border:1px solid #334155; border-radius:6px; "
-                    "padding:3px 8px; font-size:11px; min-height:22px; } "
-                    "QComboBox:hover { border-color:#64748b; } "
-                    "QComboBox::drop-down { border:none; width:16px; } "
-                    "QPushButton { background-color:#1e293b; color:#f1f5f9; border:1px solid #334155; border-radius:6px; "
-                    "padding:3px 10px; font-size:11px; font-weight:600; min-height:22px; } "
-                    "QPushButton:hover { background-color:#334155; border-color:#64748b; color:#ffffff; } "
-                    "QPushButton:checked { background-color:#2563eb; border-color:#3b82f6; color:#ffffff; font-weight:700; }"
-                )
-
-        if hasattr(self, "tpl_font_size_lbl"):
-            if is_lt:
-                self.tpl_font_size_lbl.setStyleSheet(
-                    "QLabel { background-color:#eff6ff; border:1px solid #bfdbfe; border-radius:6px; "
-                    "color:#1d4ed8; font-weight:700; font-size:11px; font-family:Consolas,monospace; padding:0px; }"
-                )
-            else:
-                self.tpl_font_size_lbl.setStyleSheet(
-                    "QLabel { background-color:#111827; border:1px solid #374151; border-radius:6px; "
-                    "color:#38bdf8; font-weight:700; font-size:11px; font-family:Consolas,monospace; padding:0px; }"
-                )
-
-        if hasattr(self, "tpl_line_spacing_lbl"):
-            if is_lt:
-                self.tpl_line_spacing_lbl.setStyleSheet(
-                    "QLabel { background-color:#eff6ff; border:1px solid #bfdbfe; border-radius:6px; "
-                    "color:#1d4ed8; font-weight:700; font-size:11px; font-family:Consolas,monospace; padding:0px; }"
-                )
-            else:
-                self.tpl_line_spacing_lbl.setStyleSheet(
-                    "QLabel { background-color:#111827; border:1px solid #374151; border-radius:6px; "
-                    "color:#38bdf8; font-weight:700; font-size:11px; font-family:Consolas,monospace; padding:0px; }"
-                )
 
     def _tpl_on_grid_changed(self, idx: int):
         steps = [1.0, 2.0, 5.0, 0.0]
@@ -3207,7 +3778,9 @@ class AdminWindow(QWidget):
             self.tpl_font_size_lbl.setText(f"{font_size} pt")
 
     def _tpl_sync_selected_field_ui(self, f: Optional[ dict ]):
-        """Синхронизирует кнопки размера шрифта, жирности и курсива с выбранным на холсте полем."""
+        """Синхронизирует панель инструментов с выбранным полем."""
+        if hasattr(self, "tpl_edit_field_btn"):
+            self.tpl_edit_field_btn.setEnabled(bool(f and f.get("static_text") and f.get("name") != "dataMatrix"))
         if not f:
             if hasattr(self, "tpl_font_size_lbl"):
                 self.tpl_font_size_lbl.setText("-- pt")
@@ -3262,35 +3835,60 @@ class AdminWindow(QWidget):
         )
 
     def _tpl_refresh_catalog(self):
-        key = self.tpl_batch_combo.currentData() or ""
-        self._tpl_catalog_query("batches", key)
+        self._tpl_catalog_query("batches", self.tpl_batch_combo.currentData() or "")
 
     def _tpl_batch_selected(self):
-        self._tpl_catalog_request += 1
-        previous = self.tpl_product_combo.currentData() or {}
-        key = self.tpl_batch_combo.currentData()
-        if self._tpl_product_batch == key and previous:
-            self._tpl_selected_gtin = previous["gtin"]
-        elif self._tpl_product_batch != key:
-            self._tpl_selected_gtin = ""
-        self._tpl_product_batch = key
-        self.tpl_product_combo.blockSignals(True)
-        self.tpl_product_combo.clear()
-        self.tpl_product_combo.addItem("Выберите товар", None)
-        self.tpl_product_combo.blockSignals(False)
-        self._tpl_product_selected()
+        # Only a *different* batch invalidates the last good product. Refreshing
+        # the same batch must not erase its preview while SQL is unavailable.
+        key = self.tpl_batch_combo.currentData() or ""
+        if self._tpl_product_batch != key:
+            self._tpl_catalog_error = ""
+            self._tpl_catalog_request += 1
+            self._tpl_product_batch = key
+            self._tpl_set_products([], "")
         if key:
             self.tpl_linked_dm_label.setText("Загрузка товаров партии…")
+            self.tpl_linked_dm_label.setToolTip("")
             self._tpl_catalog_query("products", key)
+
+    def _tpl_set_products(self, records, wanted_gtin):
+        combo = self.tpl_product_combo
+        first_load = combo.count() <= 1
+        combo.hidePopup()
+        old = combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem("Выберите товар", None)
+            selected = 1 if records and first_load and not wanted_gtin else 0
+            for record in records:
+                fields = record.get("label_fields") or {}
+                name = fields.get("name_ru") or fields.get("name") or fields.get("test_name") or "Товар"
+                article = fields.get("article") or fields.get("model") or fields.get("test_model")
+                label = " · ".join(str(x) for x in (name, article, record["gtin"]) if x)
+                combo.addItem(label, record)
+                row = combo.count() - 1
+                words = (label, record.get("shk"), fields.get("barcode"), fields.get("model"),
+                         fields.get("article"), fields.get("size"), fields.get("color"))
+                combo.setItemData(row, " ".join(str(x) for x in words if x), combo.search_role)
+                if wanted_gtin and str(record["gtin"]) == wanted_gtin:
+                    selected = row
+            combo.setCurrentIndex(selected)
+        finally:
+            combo.blockSignals(old)
+        self._tpl_product_selected()
 
     def _tpl_product_selected(self):
         record = self.tpl_product_combo.currentData()
+        self.tpl_linked_dm_label.setToolTip("")
         if not record:
             self.label_preview.set_product_for_preview({"code": "", "gtin": ""})
             self.tpl_linked_dm_label.setText("Выберите партию и товар для предпросмотра")
             return
         self.label_preview.set_product_for_preview(record)
         self._tpl_update_linked_dm_status()
+        if self._tpl_catalog_error:
+            self.tpl_linked_dm_label.setText("Каталог недоступен. Показан последний загруженный образец этой партии.")
+            self.tpl_linked_dm_label.setToolTip(self._tpl_catalog_error)
 
     def _tpl_catalog_query(self, kind, key):
         self._tpl_catalog_request += 1
@@ -3316,40 +3914,45 @@ class AdminWindow(QWidget):
     def _on_tpl_catalog_ready(self, request, kind, result, error):
         if request != self._tpl_catalog_request:
             return
+        if error or result is None:
+            # An outage is not an empty catalog. Never replace the last good
+            # selection with an empty result or write a sample to the template.
+            cached = bool(self.tpl_product_combo.currentData())
+            self._tpl_catalog_error = error or "Ошибка загрузки каталога"
+            if not cached:
+                self.label_preview.set_product_for_preview({"code": "", "gtin": ""})
+            self.tpl_linked_dm_label.setText(
+                "Каталог недоступен. Показан последний загруженный образец этой партии."
+                if cached else "Каталог недоступен. Макет не изменён; обновите партии после подключения."
+            )
+            self.tpl_linked_dm_label.setToolTip(self._tpl_catalog_error)
+            return
+        self._tpl_catalog_error = ""
+        self.tpl_linked_dm_label.setToolTip("")
         if kind == "batches":
-            if result is not None:
-                combo = self.tpl_batch_combo
-                key = combo.currentData()
-                combo.blockSignals(True)
+            combo = self.tpl_batch_combo
+            key = combo.currentData() or ""
+            old = combo.blockSignals(True)
+            try:
                 combo.clear()
-                combo.addItem("Выберите партию" if result else "Нет доступных партий","")
-                for batch,caption in result.items():
-                    combo.addItem(caption,batch)
-                combo.setCurrentIndex(max(0,combo.findData(key)))
-                combo.blockSignals(False)
-                if combo.currentData():
-                    self._tpl_batch_selected()
-            if error:
-                self.tpl_linked_dm_label.setText("Часть партий недоступна · SQL Server")
-                self.tpl_linked_dm_label.setToolTip(error)
+                combo.addItem("Выберите партию" if result else "Нет доступных партий", "")
+                for batch, caption in result.items():
+                    combo.addItem(caption, batch)
+                combo.setCurrentIndex(max(0, combo.findData(key)))
+            finally:
+                combo.blockSignals(old)
+            self._tpl_batch_selected()
+            if not combo.currentData():
+                self.tpl_linked_dm_label.setText(
+                    "Выберите партию и товар для предпросмотра" if result else "Нет доступных партий для предпросмотра"
+                )
             return
-        if result is None:
-            self.tpl_linked_dm_label.setText("Не удалось загрузить товары партии")
-            self.tpl_linked_dm_label.setToolTip(error)
-            return
-        selected = 1
-        for record in result:
-            fields = record["label_fields"]
-            name = fields.get("name_ru") or fields.get("name") or fields.get("test_name") or "Товар"
-            article = fields.get("article") or fields.get("model") or fields.get("test_model")
-            label = " · ".join(filter(None,(name,article,record["gtin"])))
-            self.tpl_product_combo.addItem(label,record)
-            if record["gtin"] == self._tpl_selected_gtin:
-                selected = self.tpl_product_combo.count() - 1
-        if result:
-            self.tpl_product_combo.setCurrentIndex(selected)
-        else:
+        record = self.tpl_product_combo.currentData() or {}
+        self._tpl_set_products(result, str(record.get("gtin") or ""))
+        if not result:
             self.tpl_linked_dm_label.setText("В партии нет кодов для предпросмотра")
+        elif record and not self.tpl_product_combo.currentData():
+            self.tpl_linked_dm_label.setText("Ранее выбранного товара больше нет в партии. Выберите другой товар.")
 
     def _tpl_refresh_preview(self):
         if hasattr(self, "_tpl_preview_timer"):
@@ -3357,7 +3960,8 @@ class AdminWindow(QWidget):
 
     def _tpl_refresh_preview_now(self):
         if hasattr(self, "label_preview"):
-            self.label_preview._ensure_selected_field(prefer_text=True)
+            selected = self.label_preview._ensure_selected_field(prefer_text=not self.label_preview._selected)
+            self._tpl_sync_selected_field_ui(selected[2] if selected else None)
             self.label_preview.update()
         try:
             tab_key = "combined"
@@ -3381,23 +3985,36 @@ class AdminWindow(QWidget):
         layout.setContentsMargins(24, 20, 24, 20)
         top = QHBoxLayout()
         title = QLabel("Партии и маркировка")
-        title.setStyleSheet("font-size:18px; font-weight:600;")
+        title.setObjectName("title")
         top.addWidget(title)
         top.addStretch()
+        layout.setSpacing(12)
         self.pool_import_btn = QPushButton("Загрузить Excel")
         self.pool_import_btn.setProperty("primary", True)
         self.pool_import_btn.clicked.connect(self._import_codes_to_server)
         top.addWidget(self.pool_import_btn)
         refresh = QPushButton("Обновить")
-        refresh.clicked.connect(self._refresh_pool)
+        refresh.setToolTip("Перечитать партии и список рабочих ПК на связи")
+        refresh.clicked.connect(self._refresh_pool_from_button)
         top.addWidget(refresh)
         layout.addLayout(top)
 
         self.pool_message = QLabel()
+        self.pool_message.setObjectName("subtitle")
         self.pool_message.setWordWrap(True)
+        self.pool_message.setTextFormat(Qt.PlainText)
         layout.addWidget(self.pool_message)
-        self.pool_batch_table = table(["Партия", "Файл", "Точка", "Загружена", "Всего", "Свободно", "Напечатано"])
+        self.pool_assignment_note = QLabel()
+        self.pool_assignment_note.setTextFormat(Qt.PlainText)
+        self.pool_assignment_note.setWordWrap(True)
+        self.pool_assignment_note.hide()
+        layout.addWidget(self.pool_assignment_note)
+        self.pool_show_archived = QCheckBox("Показывать архив")
+        self.pool_show_archived.toggled.connect(self._refresh_pool)
+        layout.addWidget(self.pool_show_archived)
+        self.pool_batch_table = table(["Партия", "Файл", "Точка", "Загружена", "Всего", "Свободно", "Принято на печать"])
         self.pool_batch_table.doubleClicked.connect(self._open_batch_codes)
+        self.pool_batch_table.itemSelectionChanged.connect(self._update_pool_actions)
         layout.addWidget(self.pool_batch_table, 1)
         actions = QHBoxLayout()
         for title, callback in (
@@ -3409,11 +4026,55 @@ class AdminWindow(QWidget):
             button.clicked.connect(callback)
             actions.addWidget(button)
         self.pool_assign_btn = QPushButton("Назначить посту")
+        self.pool_assign_btn.setProperty("primary", True)
+        self.pool_assign_btn.setToolTip("Отправить рабочему ПК шаблон и коды выбранной партии")
         self.pool_assign_btn.clicked.connect(self._assign_batch_to_post)
         actions.addWidget(self.pool_assign_btn)
+        self.pool_archive_btn = QPushButton("В архив")
+        self.pool_archive_btn.setToolTip("Скрыть неиспользованную партию, сохранив коды и историю")
+        self.pool_archive_btn.clicked.connect(self._change_pool_archive)
+        actions.addWidget(self.pool_archive_btn)
         actions.addStretch()
         layout.addLayout(actions)
+        self._update_pool_actions()
         return w
+
+    def _update_pool_actions(self):
+        if not hasattr(self, "pool_archive_btn"):
+            return
+        table = self.pool_batch_table
+        item = table.item(table.currentRow(), 0) if table.selectedItems() else None
+        row = item.data(Qt.UserRole) if item is not None else None
+        archived = bool(row and row.get("archived_at"))
+        self.pool_assign_btn.setEnabled(bool(row) and not archived)
+        self.pool_archive_btn.setEnabled(bool(row))
+        self.pool_archive_btn.setText("Вернуть из архива" if archived else "В архив")
+        self.pool_archive_btn.setToolTip(
+            "Вернуть партию в рабочий список" if archived
+            else "Скрыть неиспользованную партию, сохранив коды и историю"
+        )
+
+    def _change_pool_archive(self):
+        if sync_mod.get_pc_role(self.store) != "master":
+            return
+        batch = self._selected_pool_batch()
+        if not batch:
+            return
+        archive = not batch.get("archived_at")
+        if archive and QMessageBox.question(
+            self, "Архив партии",
+            "Убрать выбранную партию из рабочего списка? Коды и история останутся. "
+            "Вернуть партию можно через «Показывать архив».",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        try:
+            self._pool_stock_manager().set_supplier_batch_archived(batch["id"], archived=archive)
+        except Exception as exc:
+            QMessageBox.warning(self, "Архив партии", str(exc))
+            return
+        self.toast.show_message("Партия в архиве" if archive else "Партия возвращена из архива", "ok")
+        self._refresh_pool()
 
     def _selected_pool_batch(self):
         item = self.pool_batch_table.item(self.pool_batch_table.currentRow(), 0)
@@ -3432,8 +4093,9 @@ class AdminWindow(QWidget):
         try:
             mgr = self._pool_stock_manager()
             rows = [
-                (row["imported_at"], "Партия КМ", row["title"], row["source_name"], row["total"])
-                for row in mgr.supplier_batch_index()
+                (row["imported_at"], "Партия КМ · архив" if row.get("archived_at") else "Партия КМ",
+                 row["title"], row["source_name"], row["total"])
+                for row in mgr.supplier_batch_index(include_archived=True)
             ]
             rows.extend((ts, "Данные товаров", "—", filename, count)
                         for ts, filename, count in mgr.supplier_catalog_imports())
@@ -3478,24 +4140,50 @@ class AdminWindow(QWidget):
         from mssql import MSSQLManager, load_mssql_config
         return MSSQLManager(load_mssql_config(self.store))
 
+    def _pool_workers(self):
+        heartbeats = sync_mod.read_pc_heartbeats(sync_mod.get_sync_folder(self.store))
+        return {hb["worker_id"]: hb for hb in heartbeats.values()
+                if hb.get("role") == "worker" and hb.get("worker_id") and hb.get("point_id")}
+
+    def _refresh_pool_from_button(self):
+        if not self._refresh_pool():
+            return
+        if sync_mod.get_pc_role(self.store) == "master":
+            self.store.reload_points()
+            count = len(self._pool_workers())
+            self.toast.show_message(f"Партии обновлены. Рабочих ПК на связи: {count}.", "ok")
+        else:
+            self.toast.show_message("Партии обновлены.", "ok")
+
     def _refresh_pool(self):
         master = sync_mod.get_pc_role(self.store) == "master"
         self.pool_import_btn.setVisible(master)
         self.pool_assign_btn.setVisible(master)
+        self.pool_archive_btn.setVisible(master)
         previous = self.pool_batch_table.item(self.pool_batch_table.currentRow(), 0)
-        previous_id = previous.data(Qt.UserRole)["id"] if previous else None
+        previous_row = previous.data(Qt.UserRole) if previous is not None else None
+        previous_id = previous_row["id"] if previous_row else None
         self.pool_batch_table.setRowCount(0)
+        self._update_pool_actions()
         try:
-            rows = self._pool_stock_manager().supplier_batch_index()
+            rows = self._pool_stock_manager().supplier_batch_index(
+                include_archived=self.pool_show_archived.isChecked()
+            )
         except Exception as exc:
             self.pool_message.setText(f"Не удалось загрузить партии: {exc}")
-            return
-        self.pool_message.setText("" if rows else "На сервере пока нет партий")
+            return False
+        self.pool_message.setText(
+            "Выберите партию: можно посмотреть коды, сканы и историю импорта."
+            if rows else "Нет партий в этом списке. Чтобы увидеть скрытые партии, включите «Показывать архив»."
+        )
         self.pool_batch_table.setRowCount(len(rows))
         selected = 0
         for index, row in enumerate(rows):
             for column, key in enumerate(("title", "source_name", "point", "imported_at", "total", "free", "printed")):
-                item = cell(row[key])
+                value = row[key]
+                if column == 0 and row.get("archived_at"):
+                    value = f"{value} · Архив"
+                item = cell(value)
                 if column == 0:
                     item.setData(Qt.UserRole, row)
                 self.pool_batch_table.setItem(index, column, item)
@@ -3503,6 +4191,8 @@ class AdminWindow(QWidget):
                 selected = index
         if rows:
             self.pool_batch_table.selectRow(selected)
+        self._update_pool_actions()
+        return True
 
     def _open_batch_codes(self):
         import print_jobs
@@ -3512,35 +4202,71 @@ class AdminWindow(QWidget):
             return
         dialog = QDialog(self)
         dialog.setWindowTitle(f"Коды партии «{batch['title']}»")
-        dialog.resize(1080,680)
+        dialog.resize(1160, 660)
         layout = QVBoxLayout(dialog)
         controls = QHBoxLayout()
         layout.addLayout(controls)
         search = QLineEdit()
-        search.setPlaceholderText("Серийный номер или код")
-        controls.addWidget(search,1)
+        search.setPlaceholderText("ШК товара, GTIN, серийный номер или код ЧЗ")
+        controls.addWidget(search, 1)
         state = QComboBox()
         state.addItem("Все статусы",None)
-        for key,label in print_jobs.STOCK_STATES.items():
-            state.addItem(label,key)
+        state_labels = {
+            **print_jobs.STOCK_STATES,
+            "free": "Свободен · не выдавался",
+            "failed": "Ошибка печати",
+            "uncertain": "Нужно проверить результат",
+            "printed": "Принято на печать",
+        }
+        for key, label in state_labels.items():
+            state.addItem(label, key)
         controls.addWidget(state)
-        refresh = QPushButton("Обновить")
+        refresh = QPushButton("Найти")
         controls.addWidget(refresh)
         note = QLabel("Выберите код, чтобы увидеть историю")
+        note.setTextFormat(Qt.PlainText)
+        note.setWordWrap(True)
         layout.addWidget(note)
-        codes = table(["Серийный номер","Точка","Состояние","Код ЧЗ"])
+        help_text = QLabel(
+            "Если этикетки нет, найдите товар по ШК. Для ошибки или неясного результата "
+            "проверьте очередь и сам принтер. Повторяйте то же задание в «Оператор → Задания печати», "
+            "только если этикетка точно не вышла."
+        )
+        help_text.setWordWrap(True)
+        layout.addWidget(help_text)
+        codes = table(["ШК товара", "GTIN", "Серийный номер", "Точка", "Состояние", "Код ЧЗ"])
+        codes.horizontalHeaderItem(2).setToolTip(
+            "Серийный номер из поля (21) DataMatrix. Может содержать буквы, цифры и знаки. "
+            "При поиске вводите его без изменений."
+        )
+        codes.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        codes.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
         history = table(["Время","Событие","Точка","ПК","Сканер","Принтер","Оператор","Подробности"])
-        layout.addWidget(codes,1)
+        layout.addWidget(codes, 1)
+        full_code = QLineEdit()
+        full_code.setReadOnly(True)
+        full_code.setPlaceholderText("Полный код ЧЗ выбранной строки")
+        full_code.setAccessibleName("Полный код ЧЗ выбранной строки")
+        layout.addWidget(full_code)
         layout.addWidget(QLabel("История выбранного кода"))
         layout.addWidget(history,1)
 
         def selected_code():
-            item = codes.item(codes.currentRow(),3) if codes.currentRow() >= 0 else None
+            item = codes.item(codes.currentRow(), 5) if codes.currentRow() >= 0 else None
             return item.data(Qt.UserRole) if item else None
+
+        def display_part(value):
+            # Показываем невидимые разделители отдельно; исходный КМ остаётся без изменений.
+            return "".join(
+                "[GS]" if ch == "\x1d" else f"[0x{ord(ch):02X}]"
+                if ord(ch) < 32 or ord(ch) == 127 else ch
+                for ch in str(value or "")
+            ) or "—"
 
         def show_history():
             history.setRowCount(0)
             code = selected_code()
+            full_code.setText(display_part(code) if code else "")
             if not code:
                 return
             try:
@@ -3572,23 +4298,32 @@ class AdminWindow(QWidget):
             except Exception as exc:
                 note.setText(f"Список кодов недоступен: {exc}")
                 return
-            note.setText("Первые 500 кодов. Уточните поиск, чтобы увидеть остальные."
-                         if len(rows)>500 else f"Кодов в списке: {len(rows)}")
+            note.setText(
+                "Показаны первые 500 кодов. Уточните ШК, серийник или статус."
+                if len(rows) > 500 else f"Найдено: {len(rows)}. Полный код виден при наведении; [GS] — разделитель."
+            )
             selected = 0
-            for index,row in enumerate(rows[:500]):
-                codes.insertRow(index)
-                visible_code = row["code"].replace("\x1d","[GS]")
-                values = (row["sn"],row["point"] or "—",print_jobs.STOCK_STATES.get(row["state"], row["state"]),
-                          visible_code[:65] + ("…" if len(visible_code)>65 else ""))
-                for col,value in enumerate(values):
-                    item = cell(value,mono=col in (0,3))
-                    if col==3:
+            shown = rows[:500]
+            codes.setRowCount(len(shown))
+            for index, row in enumerate(shown):
+                visible_code = display_part(row["code"])
+                values = (
+                    display_part(row.get("barcode")), display_part(row.get("gtin")),
+                    display_part(row.get("sn")), row.get("point") or "—",
+                    state_labels.get(row["state"], row["state"]),
+                    visible_code[:54] + ("…" if len(visible_code) > 54 else ""),
+                )
+                for col, value in enumerate(values):
+                    item = cell(value, mono=col in (0, 1, 2, 5))
+                    if col in (0, 1, 2):
+                        item.setToolTip(value)
+                    if col == 5:
                         item.setToolTip(visible_code)
-                        item.setData(Qt.UserRole,row["code"])
-                    codes.setItem(index,col,item)
-                if row["code"]==previous:
-                    selected=index
-            if rows:
+                        item.setData(Qt.UserRole, row["code"])
+                    codes.setItem(index, col, item)
+                if row["code"] == previous:
+                    selected = index
+            if shown:
                 codes.selectRow(selected)
 
         refresh.clicked.connect(load)
@@ -3599,8 +4334,10 @@ class AdminWindow(QWidget):
         dialog.exec()
 
     def _assign_batch_to_post(self):
+        if sync_mod.get_pc_role(self.store) != "master":
+            return
         batch = self._selected_pool_batch()
-        if batch is None:
+        if batch is None or batch.get("archived_at"):
             return
         templates = self.store.list_templates()
         if not templates:
@@ -3608,22 +4345,40 @@ class AdminWindow(QWidget):
             return
         options = {f"{tpl['name']} · {tpl['code']}": tpl["code"] for tpl in templates}
         choices = ["Выберите шаблон", *options]
-        selected = next((index for index, name in enumerate(choices)
-                         if options.get(name) == batch.get("template_code")), 0)
-        template, ok = QInputDialog.getItem(self, "Назначить партию", "Шаблон этикетки",
-                                            choices, selected, editable=False)
-        if not ok:
-            return
-        workers = {hb["worker_id"]: hb for hb in sync_mod.read_pc_heartbeats(
-            sync_mod.get_sync_folder(self.store)
-        ).values() if hb.get("role") == "worker" and hb.get("worker_id")}
+        bound_code = batch.get("template_code")
+        if bound_code:
+            template = next((name for name, code in options.items() if code == bound_code), "")
+            if not template:
+                QMessageBox.information(self, "Назначение партии",
+                                        "Привязанный макет недоступен. Сохраните другой шаблон и нажмите «Привязать к заказу».")
+                return
+        else:
+            while True:
+                template, ok = QInputDialog.getItem(
+                    self, "Назначить партию", "Общий шаблон для GTIN без отдельной привязки:",
+                    choices, 0, editable=False,
+                )
+                if not ok:
+                    return
+                if template in options:
+                    break
+                QMessageBox.information(self, "Назначение партии", "Выберите сохранённый шаблон этикетки.")
+        self.store.reload_points()
+        workers = self._pool_workers()
         if not workers:
-            QMessageBox.information(self, "Назначение партии",
-                                    "Загрузите партию на сервер и запустите Dotmark на рабочем ПК.")
+            QMessageBox.information(
+                self, "Рабочий ПК не найден",
+                "Запустите Dotmark на рабочем ПК и проверьте связь с мастер-ПК в разделе «Синхронизация».",
+            )
             return
-        posts = {f"{hb['node_name']} · {hb['point_id']} · {key[-6:]}": key for key, hb in workers.items()}
-        choice, ok = QInputDialog.getItem(self, "Назначить партию", "Рабочий ПК:", list(posts), editable=False)
-        if not ok:
+        posts = {}
+        for key, hb in workers.items():
+            point_id = hb["point_id"]
+            point = self.store.get_point(point_id) or {}
+            point_label = f"{point_id} — {point['name']}" if point.get("name") and point["name"] != point_id else point_id
+            posts[f"{hb.get('node_name') or 'Рабочий ПК'} · {point_label} · {key[-6:]}"] = key
+        choice, ok = QInputDialog.getItem(self, "Назначить партию", "Кому выдать коды?", list(posts), editable=False)
+        if not ok or choice not in posts:
             return
         count, ok = QInputDialog.getInt(
             self, "Назначить партию", "Сколько новых кодов выдать? 0 — вернуться к ранее выданным.",
@@ -3631,13 +4386,27 @@ class AdminWindow(QWidget):
         )
         if not ok:
             return
+        worker_id = posts[choice]
+        current = self._pool_workers().get(worker_id)
+        if current is None or current["point_id"] != workers[worker_id]["point_id"]:
+            QMessageBox.information(self, "Назначение партии",
+                                    "Рабочий ПК сменил точку или отключился. Выберите пост заново.")
+            return
         try:
-            ready = sync_mod.assign_supplier_batch(self.store, batch["id"], posts[choice], count,
-                                                   workers[posts[choice]]["node_name"], template_code=options[template])
+            ready = sync_mod.assign_supplier_batch(
+                self.store, batch["id"], worker_id, count,
+                current.get("node_name") or "", template_code=options[template],
+            )
         except Exception as exc:
             QMessageBox.warning(self, "Назначение партии", str(exc))
             return
-        self.toast.show_message(f"Партия назначена на {choice} · доступно кодов: {ready}", "ok")
+        self.pool_assignment_note.setText(
+            f"Назначение сохранено: партия №{batch['id']} → {choice}. Выдано новых кодов: {count}; "
+            f"неиспользованных у этого ПК: {ready}. Получение пока не подтверждено: "
+            "проверьте название активной партии на рабочем ПК."
+        )
+        self.pool_assignment_note.show()
+        self.toast.show_message("Назначение сохранено на мастер-ПК", "ok")
         self._refresh_pool()
 
     def _import_codes_to_server(self):
@@ -3650,104 +4419,106 @@ class AdminWindow(QWidget):
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(24, 20, 24, 20)
-        v.setSpacing(12)
+        v.setSpacing(14)
+
+        def label(text, role="integrationHelp"):
+            widget = QLabel(text)
+            widget.setTextFormat(Qt.PlainText)
+            widget.setWordWrap(True)
+            widget.setObjectName(role)
+            return widget
+
+        def card(title):
+            frame = QFrame()
+            frame.setObjectName("card")
+            layout = QVBoxLayout(frame)
+            layout.setContentsMargins(16, 14, 16, 14)
+            layout.setSpacing(8)
+            layout.addWidget(label(title, "integrationSubheading"))
+            v.addWidget(frame)
+            return layout
 
         head = QHBoxLayout()
-        tt = QLabel("Синхронизация: MS SQL Сервер ↔ Мастер-ПК (шлюз) ↔ Рабочие ПК")
-        tt.setStyleSheet("font-size:18px; font-weight:600;")
-        head.addWidget(tt)
-        head.addStretch(1)
-
-        btn_refresh = QPushButton("🔄 Обновить")
+        head.addWidget(label("Синхронизация", "integrationHeading"), stretch=1)
+        btn_refresh = QPushButton("Обновить статус")
         btn_refresh.clicked.connect(self._refresh_sync)
         head.addWidget(btn_refresh)
         v.addLayout(head)
+        v.addWidget(label("Настройка связи между рабочими ПК и Мастер-ПК. Подключение к базе проверяется в разделе SQL Server."))
 
-        # --- Карточка 1: Роль этого компьютера (Мастер-ПК или Обычный ПК) ---
-        role_card = QFrame(); role_card.setObjectName("card")
-        rc = QHBoxLayout(role_card)
-        rc.setContentsMargins(16, 12, 16, 12)
-        rc.setSpacing(10)
-
-        rc.addWidget(QLabel("Роль этого ПК:"))
+        role_layout = card("Роль и точка")
+        rc = QGridLayout()
+        rc.setHorizontalSpacing(12)
+        rc.setVerticalSpacing(8)
+        rc.addWidget(QLabel("Роль этого ПК"), 0, 0)
         self.sync_role_combo = QComboBox()
         self.sync_role_combo.addItem("Мастер-ПК", "master")
         self.sync_role_combo.addItem("Рабочий ПК", "worker")
-        self.sync_role_combo.setMinimumWidth(150)
-        rc.addWidget(self.sync_role_combo)
-
-        rc.addWidget(QLabel("Имя ПК:"))
+        rc.addWidget(self.sync_role_combo, 0, 1)
+        rc.addWidget(QLabel("Имя ПК"), 1, 0)
         self.sync_pc_name_edit = QLineEdit()
         self.sync_pc_name_edit.setPlaceholderText("Например: POST-01 или MASTER-PC")
-        self.sync_pc_name_edit.setFixedWidth(150)
-        rc.addWidget(self.sync_pc_name_edit)
-
-        rc.addWidget(QLabel("Целевая точка:"))
+        rc.addWidget(self.sync_pc_name_edit, 1, 1)
+        rc.addWidget(QLabel("Целевая точка"), 2, 0)
         self.sync_target_point_combo = QComboBox()
-        self.sync_target_point_combo.setMinimumWidth(210)
-        rc.addWidget(self.sync_target_point_combo)
-
-        btn_save_role = QPushButton("💾 Применить роль")
-        btn_save_role.setProperty("primary", True)
+        rc.addWidget(self.sync_target_point_combo, 2, 1)
+        self.sync_load_points_btn = QPushButton("Загрузить точки с Мастер-ПК")
+        self.sync_load_points_btn.clicked.connect(lambda: self._sync_load_master_points(show_feedback=True))
+        rc.addWidget(self.sync_load_points_btn, 3, 1)
+        self.sync_points_status = label("")
+        rc.addWidget(self.sync_points_status, 4, 1)
+        rc.setColumnStretch(1, 1)
+        role_layout.addLayout(rc)
+        btn_save_role = QPushButton("Применить роль")
         btn_save_role.clicked.connect(self._sync_save_pc_role)
-        rc.addWidget(btn_save_role)
-        rc.addStretch(1)
-        v.addWidget(role_card)
+        role_layout.addWidget(btn_save_role, alignment=Qt.AlignLeft)
 
-        # Адрес для связи между компьютерами
-        folder_card = QFrame(); folder_card.setObjectName("card")
-        fc_v = QVBoxLayout(folder_card)
-        fc_v.setContentsMargins(16, 10, 16, 10)
-        fc_v.setSpacing(8)
-
-        # Панель для Рабочего ПК: ввод IP Мастер-ПК и проверка связи
+        fc_v = card("Локальная связь")
         self.worker_net_widget = QWidget()
-        net_row = QHBoxLayout(self.worker_net_widget)
-        net_row.setContentsMargins(0, 0, 0, 0)
-        net_row.setSpacing(8)
-        net_row.addWidget(QLabel("IP-адрес Мастер-ПК (порт 8765):"))
+        net_layout = QVBoxLayout(self.worker_net_widget)
+        net_layout.setContentsMargins(0, 0, 0, 0)
+        net_layout.setSpacing(8)
+        self.lbl_sync_master_target = label("")
+        net_layout.addWidget(self.lbl_sync_master_target)
         self.sync_master_ip_edit = QLineEdit()
-        self.sync_master_ip_edit.setPlaceholderText("Например: 192.168.1.10 (введите IP компьютера с ролью Мастер-ПК)")
-        self.sync_master_ip_edit.setMinimumWidth(240)
-        net_row.addWidget(self.sync_master_ip_edit, stretch=1)
+        self.sync_master_ip_edit.setPlaceholderText("IPv4 или имя Мастер-ПК")
+        self.sync_master_ip_edit.textEdited.connect(self._sync_update_probe_label)
+        net_layout.addWidget(self.sync_master_ip_edit)
 
-        btn_save_master_ip = QPushButton("💾 Сохранить адрес")
+        net_row = QHBoxLayout()
+        btn_save_master_ip = QPushButton("Сохранить адрес")
         btn_save_master_ip.clicked.connect(self._sync_save_master_ip)
         net_row.addWidget(btn_save_master_ip)
-
-        self.btn_test_master = QPushButton("📡 Проверить связь с Мастер-ПК")
+        self.btn_test_master = QPushButton("Проверить связь с Мастер-ПК")
         self.btn_test_master.setProperty("primary", True)
         self.btn_test_master.clicked.connect(self._sync_test_master_connection)
         net_row.addWidget(self.btn_test_master)
-
-        self.lbl_http_status = QLabel("")
-        self.lbl_http_status.setStyleSheet("color:#8b97a6; font-size:12px; font-weight:600;")
-        net_row.addWidget(self.lbl_http_status)
+        net_row.addStretch()
+        net_layout.addLayout(net_row)
+        self.lbl_http_status = label("", "integrationStatus")
+        net_layout.addWidget(self.lbl_http_status)
+        net_layout.addWidget(label("Проверка не меняет настройки. Если Мастер-ПК не отвечает, убедитесь, что Dotmark там запущен и ПК находятся в одной рабочей сети."))
         fc_v.addWidget(self.worker_net_widget)
 
-        # Панель для Мастер-ПК: показывает собственный адрес сервера, куда подключаются Рабочие ПК
         self.master_net_widget = QWidget()
-        m_row = QHBoxLayout(self.master_net_widget)
-        m_row.setContentsMargins(0, 0, 0, 0)
-        m_row.setSpacing(10)
-        m_row.addWidget(QLabel("Адрес этого Мастер-ПК для подключения Рабочих ПК:"))
-        self.lbl_master_bind_addr = QLabel("127.0.0.1:8765")
-        self.lbl_master_bind_addr.setStyleSheet("color:#38bdf8; font-family:Consolas,monospace; font-size:14px; font-weight:700;")
-        m_row.addWidget(self.lbl_master_bind_addr)
-
-        btn_copy_master_ip = QPushButton("📋 Скопировать IP")
-        btn_copy_master_ip.clicked.connect(self._sync_copy_master_ip)
-        m_row.addWidget(btn_copy_master_ip)
-
-        self.lbl_master_srv_status = QLabel()
-        self.lbl_master_srv_status.setStyleSheet("color:#22c55e; font-size:12px; font-weight:600;")
-        m_row.addWidget(self.lbl_master_srv_status)
-        m_row.addStretch(1)
+        master_layout = QVBoxLayout(self.master_net_widget)
+        master_layout.setContentsMargins(0, 0, 0, 0)
+        master_layout.setSpacing(8)
+        master_layout.addWidget(label("Укажите этот адрес в Dotmark на рабочих ПК:"))
+        self.lbl_master_bind_addr = label("", "integrationStatus")
+        self.lbl_master_bind_addr.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        master_layout.addWidget(self.lbl_master_bind_addr)
+        self.btn_copy_master_ip = QPushButton("Скопировать IP")
+        self.btn_copy_master_ip.clicked.connect(self._sync_copy_master_ip)
+        master_layout.addWidget(self.btn_copy_master_ip, alignment=Qt.AlignLeft)
+        self.lbl_master_srv_status = label("", "integrationStatus")
+        master_layout.addWidget(self.lbl_master_srv_status)
+        self.lbl_master_workers = label("")
+        master_layout.addWidget(self.lbl_master_workers)
+        self.lbl_master_last_report = label("")
+        master_layout.addWidget(self.lbl_master_last_report)
+        master_layout.addWidget(label("Отметка на Мастер-ПК не подтверждает запись в SQL Server. Не открывайте порт синхронизации для Интернета."))
         fc_v.addWidget(self.master_net_widget)
-
-
-        v.addWidget(folder_card)
-
         v.addStretch()
         return w
 
@@ -3757,15 +4528,19 @@ class AdminWindow(QWidget):
     def _sync_save_pc_role(self):
         role = self.sync_role_combo.currentData() or "master"
         pc_name = self.sync_pc_name_edit.text().strip()
-        target_pt = self.sync_target_point_combo.currentData() or "T-01"
+        target_pt = self.sync_target_point_combo.currentData() or ""
         sync_mod.set_pc_role(self.store, role, pc_name)
         try:
             self.store.set_setting("worker_point_id", target_pt)
+            if role == "worker":
+                self.store.set_setting("worker_point_explicit", "1")
         except Exception:
-            pass
+            self.toast.show_message("Не удалось сохранить целевую точку", "err")
+            return
+        location = self._refresh_workstation_point(manual_point="")
         if role == "master":
             if not sync_mod.start_master_http_server(self.store, port=sync_mod.DEFAULT_SYNC_PORT):
-                self.toast.show_message("Не удалось запустить сервер синхронизации", "err")
+                self.toast.show_message("Роль сохранена, но сервер синхронизации не запустился", "err")
                 self._apply_pc_role_ui()
                 self._refresh_sync()
                 return
@@ -3773,137 +4548,308 @@ class AdminWindow(QWidget):
             sync_mod.stop_master_http_server()
         self._apply_pc_role_ui()
         self._refresh_sync()
-        role_title = "👑 Мастер-ПК (шлюз к серверу)" if role == "master" else "💻 Обычный ПК (Рабочий пост)"
-        self._sync_log_write(f"Установлена роль: {role_title} ({sync_mod.get_pc_node_name(self.store)}), точка: {target_pt}")
+        role_title = "Мастер-ПК" if role == "master" else "Рабочий ПК"
+        if role == "worker":
+            publish = getattr(self.window(), "_publish_heartbeat_async", None)
+            if publish is not None:
+                publish()
+        self._sync_log_write(f"Установлена роль: {role_title}; точка: {location.point_id or 'не настроена'}")
         self.toast.show_message(f"Режим сохранён: {role_title}", "ok")
 
     def _sync_copy_master_ip(self):
         from PySide6.QtGui import QGuiApplication
-        ip_txt = (getattr(self, "_cached_real_ip", None) or self.lbl_master_bind_addr.text().split(":")[0]).strip()
-        QGuiApplication.clipboard().setText(ip_txt)
-        self.toast.show_message(f"IP Мастер-ПК ({ip_txt}) скопирован — введите его на Рабочем ПК", "ok")
+        ip_txt = getattr(self, "_sync_master_display_ip", "")
+        if ip_txt:
+            QGuiApplication.clipboard().setText(ip_txt)
+            self.toast.show_message("IP Мастер-ПК скопирован", "ok")
+
+    @staticmethod
+    def _sync_valid_host(host):
+        # The HTTP client expects a bare IPv4 address or a hostname, not a URL.
+        if re.fullmatch(r"[0-9.]+", host):
+            from ipaddress import IPv4Address
+            try:
+                IPv4Address(host)
+                return True
+            except ValueError:
+                return False
+        return bool(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9._-]{0,251}[a-zA-Z0-9])?", host))
 
     def _sync_save_master_ip(self):
-        ip_val = self.sync_master_ip_edit.text().strip()
-        sync_mod.set_master_address(self.store, ip_val, sync_mod.DEFAULT_SYNC_PORT)
-        self._sync_log_write(f"Адрес Мастер-ПК сохранён: {ip_val or 'не задан'}:{sync_mod.DEFAULT_SYNC_PORT}")
+        host = self.sync_master_ip_edit.text().strip()
+        if host and not self._sync_valid_host(host):
+            self.toast.show_message("Введите IPv4 или имя Мастер-ПК без порта и http://", "warn")
+            return
+        _, port = sync_mod.get_master_address(self.store)
+        sync_mod.set_master_address(self.store, host, port)
+        saved_host, saved_port = sync_mod.get_master_address(self.store)
+        self._refresh_sync()
+        if saved_host != host or saved_port != port:
+            self.toast.show_message("Не удалось сохранить адрес Мастер-ПК", "err")
+            return
+        self._sync_log_write("Адрес Мастер-ПК сохранён")
         self.toast.show_message("Адрес Мастер-ПК сохранён", "ok")
-        if ip_val:
-            import threading
-            threading.Thread(target=lambda: sync_mod.publish_pc_heartbeat(self.store), daemon=True).start()
+        if host:
+            self._sync_load_master_points(show_feedback=True)
+            publish = getattr(self.window(), "_publish_heartbeat_async", None)
+            if publish is not None:
+                publish()
+
+    @staticmethod
+    def _sync_set_status(label, state, message):
+        label.setProperty("state", state)
+        label.setText(message)
+        label.style().unpolish(label)
+        label.style().polish(label)
+
+    def _sync_update_probe_label(self):
+        host = self.sync_master_ip_edit.text().strip()
+        _, port = sync_mod.get_master_address(self.store)
+        target = (host.casefold(), port)
+        pending = getattr(self, "_sync_probe_pending", None)
+        last = getattr(self, "_sync_probe_last", None)
+        if pending == target:
+            state, message = "neutral", "Проверяем доступность Мастер-ПК…"
+        elif last and last[0] == target:
+            _, ok, checked_at, latency = last
+            if ok:
+                state, message = "ok", f"Мастер-ПК ответил · {latency} мс · {checked_at}"
+            else:
+                state, message = "error", f"Связь не подтверждена · {checked_at}. Проверьте адрес, сеть и порт."
+        else:
+            state, message = "neutral", "Текущий адрес ещё не проверялся." if host else "Введите адрес Мастер-ПК."
+        self._sync_set_status(self.lbl_http_status, state, message)
 
     def _sync_test_master_connection(self):
-        import threading
+        from datetime import datetime
+        from queue import Empty, SimpleQueue
         from PySide6.QtCore import QTimer
+
         host = self.sync_master_ip_edit.text().strip()
-        if not host and sync_mod.get_pc_role(self.store) == "master":
-            host = "127.0.0.1"
-        if not host:
-            self.toast.show_message("Введите IP-адрес Мастер-ПК", "warn")
+        if not self._sync_valid_host(host):
+            self.toast.show_message("Введите IPv4 или имя Мастер-ПК без порта и http://", "warn")
             return
-        sync_mod.set_master_address(self.store, self.sync_master_ip_edit.text().strip(), sync_mod.DEFAULT_SYNC_PORT)
+        _, port = sync_mod.get_master_address(self.store)
+        target = (host.casefold(), port)
+        self._sync_probe_pending = target
         self.btn_test_master.setEnabled(False)
-        self.btn_test_master.setText("⏳ Проверка...")
-        self.lbl_http_status.setText("проверка...")
-        self.lbl_http_status.setStyleSheet("color:#8b97a6; font-size:12px; font-weight:600;")
+        self._sync_update_probe_label()
+        replies = SimpleQueue()
 
-        self._test_conn_res = None
-
-        def _bg():
+        def probe():
             try:
-                self._test_conn_res = sync_mod.test_master_connection(host, sync_mod.DEFAULT_SYNC_PORT, timeout=2.5)
-            except Exception as e:
-                self._test_conn_res = {"ok": False, "info": f"Ошибка проверки: {e}"}
+                data = sync_mod.test_master_connection(host, port, timeout=2.5)
+                ok = bool(data.get("ok"))
+                elapsed = max(0, round(float(data.get("latency_ms") or 0), 1)) if ok else 0
+            except Exception:
+                ok, elapsed = False, 0
+            replies.put((ok, elapsed))
 
-        def _poll():
-            res = self._test_conn_res
-            if res is None:
-                QTimer.singleShot(100, _poll)
+        timer = QTimer(self)
+        timer.setInterval(75)
+
+        def collect():
+            try:
+                ok, elapsed = replies.get_nowait()
+            except Empty:
                 return
+            timer.stop()
+            timer.deleteLater()
+            checked_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+            self._sync_probe_pending = None
+            self._sync_probe_last = (target, ok, checked_at, elapsed)
             self.btn_test_master.setEnabled(True)
-            self.btn_test_master.setText("📡 Проверить связь с Мастер-ПК")
-            info = res.get("info", "")
-            self._sync_log_write(info)
-            if res.get("ok"):
-                self.lbl_http_status.setText(f"🟢 {res.get('latency_ms', 1)} мс")
-                self.lbl_http_status.setStyleSheet("color:#22c55e; font-size:12px; font-weight:700;")
-                self.toast.show_message(info, "ok")
-                threading.Thread(target=lambda: sync_mod.publish_pc_heartbeat(self.store), daemon=True).start()
-            else:
-                self.lbl_http_status.setText("🔴 нет связи")
-                self.lbl_http_status.setStyleSheet("color:#ef4444; font-size:12px; font-weight:700;")
-                self.toast.show_message(info, "err")
+            self._sync_update_probe_label()
+            self._sync_log_write("Проверка связи: ответ получен" if ok else "Проверка связи: нет ответа")
 
-        threading.Thread(target=_bg, daemon=True).start()
-        QTimer.singleShot(100, _poll)
+        Thread(target=probe, daemon=True).start()
+        timer.timeout.connect(collect)
+        timer.start()
+
+    @staticmethod
+    def _sync_local_ipv4_addresses():
+        from PySide6.QtNetwork import QAbstractSocket, QNetworkInterface
+        return sorted({
+            address.toString()
+            for address in QNetworkInterface.allAddresses()
+            if address.protocol() == QAbstractSocket.IPv4Protocol and not address.isLoopback()
+            and not address.toString().startswith("169.254.")
+        })
+
+    def _sync_load_master_points(self, *, show_feedback=False):
+        import json
+        from queue import Empty, SimpleQueue
+        from PySide6.QtCore import QTimer
+
+        if sync_mod.get_pc_role(self.store) != "worker":
+            return
+        address = sync_mod.get_master_address(self.store)
+        def status(message):
+            for label in ("sync_points_status", "devices_points_status"):
+                if hasattr(self, label):
+                    getattr(self, label).setText(message)
+
+        if not address[0]:
+            status("Мастер-ПК не указан. Показаны точки из локального справочника.")
+            if show_feedback:
+                self.toast.show_message("Сначала сохраните адрес Мастер-ПК", "warn")
+            return
+        if getattr(self, "_sync_points_pending", None) == address:
+            self._sync_points_feedback |= show_feedback
+            status("Загружаем точки с Мастер-ПК…")
+            return
+        self._sync_points_pending = address
+        token = self._sync_points_token = getattr(self, "_sync_points_token", 0) + 1
+        self._sync_points_feedback = show_feedback
+        if hasattr(self, "sync_load_points_btn"):
+            self.sync_load_points_btn.setEnabled(False)
+        status("Загружаем точки с Мастер-ПК…")
+        replies = SimpleQueue()
+
+        def fetch():
+            try:
+                replies.put(sync_mod.download_master_points(address))
+            except Exception as exc:
+                log.info("Не удалось загрузить справочник точек: %s", exc)
+                replies.put(None)
+
+        timer = QTimer(self)
+
+        def collect():
+            try:
+                points = replies.get_nowait()
+            except Empty:
+                return
+            timer.stop()
+            timer.deleteLater()
+            if self._sync_points_token != token:
+                return
+            self._sync_points_pending = None
+            if hasattr(self, "sync_load_points_btn"):
+                self.sync_load_points_btn.setEnabled(True)
+            if sync_mod.get_pc_role(self.store) != "worker" or sync_mod.get_master_address(self.store) != address:
+                return
+            if points is None:
+                fallback = ("Показан последний полученный справочник."
+                            if sync_mod.master_point_catalog(self.store) is not None else "Показаны локальные точки.")
+                status("Справочник Мастер-ПК недоступен. " + fallback)
+                return
+            try:
+                self.store.set_setting("master_point_catalog", json.dumps({"address": address, "points": points}))
+            except Exception:
+                status("Не удалось сохранить справочник точек.")
+                return
+            if hasattr(self, "sync_target_point_combo"):
+                self._sync_fill_point_choices(points, self.sync_target_point_combo.currentData())
+            if hasattr(self, "devices_tree"):
+                self._refresh_devices()
+            else:
+                self._refresh_workstation_point()
+            status(f"Точек с Мастер-ПК: {len(points)}")
+            if self._sync_points_feedback:
+                self.toast.show_message("Справочник точек обновлён с Мастер-ПК", "ok")
+
+        timer.timeout.connect(collect)
+        timer.start(75)
+        Thread(target=fetch, daemon=True).start()
 
     def _refresh_sync(self):
-        try:
-            folder = sync_mod.get_sync_folder(self.store)
-        except Exception:
-            folder = sync_mod._default_folder()
-        if hasattr(self, "sync_folder_edit"):
-            self.sync_folder_edit.setText(str(folder))
+        from datetime import datetime
 
         role = sync_mod.get_pc_role(self.store)
         pc_name = sync_mod.get_pc_node_name(self.store)
-        if hasattr(self, "sync_role_combo"):
-            idx = self.sync_role_combo.findData(role)
-            if idx >= 0:
-                self.sync_role_combo.setCurrentIndex(idx)
-        if hasattr(self, "sync_pc_name_edit"):
-            self.sync_pc_name_edit.setText(pc_name)
-        if hasattr(self, "master_ops_widget"):
-            self.master_ops_widget.setVisible(role == "master")
-        if hasattr(self, "worker_ops_widget"):
-            self.worker_ops_widget.setVisible(role != "master")
-        if hasattr(self, "worker_net_widget") and hasattr(self, "master_net_widget"):
-            is_m = (role == "master")
-            self.master_net_widget.setVisible(is_m)
-            self.worker_net_widget.setVisible(not is_m)
+        idx = self.sync_role_combo.findData(role)
+        if idx >= 0:
+            self.sync_role_combo.setCurrentIndex(idx)
+        self.sync_pc_name_edit.setText(pc_name)
 
-            m_host, m_port = sync_mod.get_master_address(self.store)
-            if is_m:
-                real_ip = getattr(self, "_cached_real_ip", None)
-                if not real_ip:
-                    import socket
-                    try:
-                        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                        s.settimeout(0.05)
-                        s.connect(("8.8.8.8", 80))
-                        real_ip = s.getsockname()[0]
-                        s.close()
-                    except Exception:
-                        real_ip = "127.0.0.1"
-                    self._cached_real_ip = real_ip
-                self.lbl_master_bind_addr.setText(f"{real_ip}:{sync_mod.DEFAULT_SYNC_PORT}")
-                running = sync_mod.is_master_http_running()
-                self.lbl_master_srv_status.setText("Сервер запущен" if running else "Сервер остановлен")
-                self.lbl_master_srv_status.setStyleSheet("color:#22c55e;" if running else "color:#ef4444;")
-            else:
-                self.sync_master_ip_edit.setText(m_host)
-                self.lbl_http_status.setText(f"цель: {m_host}:{m_port}" if m_host else "IP не задан")
-                self.lbl_http_status.setStyleSheet("color:#8b97a6; font-size:12px; font-weight:600;")
+        is_master = role == "master"
+        self.master_net_widget.setVisible(is_master)
+        self.worker_net_widget.setVisible(not is_master)
+        points = getattr(self.store, "points", []) or []
 
-        if hasattr(self, "sync_target_point_combo"):
-            saved_pt = ""
+        if is_master:
+            addresses = self._sync_local_ipv4_addresses()
+            previous_ip = getattr(self, "_cached_real_ip", "")
+            self._sync_master_display_ip = previous_ip if previous_ip in addresses else next(iter(addresses), "")
+            addresses_display = [f"{ip}:{sync_mod.DEFAULT_SYNC_PORT}" for ip in addresses]
+            if self._sync_master_display_ip:
+                chosen = f"{self._sync_master_display_ip}:{sync_mod.DEFAULT_SYNC_PORT}"
+                addresses_display.remove(chosen)
+                addresses_display.insert(0, chosen)
+            self.lbl_master_bind_addr.setText(" · ".join(addresses_display) or "Локальный IPv4 не найден")
+            self.btn_copy_master_ip.setEnabled(bool(self._sync_master_display_ip))
+            running = sync_mod.is_master_http_running()
+            self._sync_set_status(
+                self.lbl_master_srv_status, "ok" if running else "warning",
+                "Служба синхронизации запущена" if running else
+                "Служба синхронизации остановлена. Проверьте, что роль Мастер-ПК применена.",
+            )
             try:
-                saved_pt = self.store.get_setting("worker_point_id") or ""
-            except Exception:
-                pass
-            self.sync_target_point_combo.blockSignals(True)
+                heartbeats = sync_mod.read_pc_heartbeats(sync_mod.get_sync_folder(self.store))
+                count = len({
+                    str(hb.get("worker_id") or hb.get("hostname") or hb.get("node_name") or hb.get("ip")).casefold()
+                    for hb in heartbeats.values()
+                    if hb.get("role") == "worker"
+                    and any(hb.get(key) for key in ("worker_id", "hostname", "node_name", "ip"))
+                })
+                self.lbl_master_workers.setText(f"Рабочих ПК на связи: {count} · за последние 90 секунд")
+            except (OSError, TypeError, ValueError):
+                self.lbl_master_workers.setText("Не удалось обновить список рабочих ПК.")
+            latest = None
+            for point in points:
+                point_id = point.get("id")
+                if not point_id:
+                    continue
+                try:
+                    stamp = datetime.fromisoformat(str(self.store.get_setting(f"last_import_{point_id}") or ""))
+                    if latest is None or stamp > latest[0]:
+                        latest = (stamp, str(point_id))
+                except (TypeError, ValueError):
+                    continue
+            self.lbl_master_last_report.setText(
+                f"Последняя отметка обработки отчёта: {latest[0]:%d.%m.%Y %H:%M:%S} · {latest[1]}"
+                if latest else "Отметок обработки отчётов пока нет."
+            )
+        else:
+            host, port = sync_mod.get_master_address(self.store)
+            if not self.sync_master_ip_edit.isModified() or self.sync_master_ip_edit.text().strip() == host:
+                self.sync_master_ip_edit.setText(host)
+                self.sync_master_ip_edit.setModified(False)
+            self.lbl_sync_master_target.setText(
+                f"Сохранённый адрес: {host}:{port}" if host else f"Адрес ещё не задан · порт {port}"
+            )
+            self._sync_update_probe_label()
+
+        try:
+            location = getattr(self.store, "local_point", None)
+            saved_point = location.point_id if location is not None else self.store.get_setting("worker_point_id") or ""
+        except (OSError, ValueError):
+            saved_point = ""
+        self.sync_load_points_btn.setVisible(not is_master)
+        self.sync_points_status.setVisible(not is_master)
+        catalog = sync_mod.master_point_catalog(self.store) if not is_master else None
+        if not getattr(self, "_sync_points_pending", None):
+            self.sync_points_status.setText(
+                f"Точек с Мастер-ПК: {len(catalog)}" if catalog is not None else "Показаны точки из локального справочника."
+            )
+        self._sync_fill_point_choices(catalog if catalog is not None else points, saved_point)
+
+    def _sync_fill_point_choices(self, points, selected):
+        self.sync_target_point_combo.blockSignals(True)
+        try:
             self.sync_target_point_combo.clear()
-            pts = getattr(self.store, "points", []) or []
-            for p in pts:
-                pid = p.get("id", "T-01")
-                pname = p.get("name", pid)
-                self.sync_target_point_combo.addItem(f"{pid} — {pname}", pid)
-            if self.sync_target_point_combo.count() == 0:
-                self.sync_target_point_combo.addItem("T-01 — Основной пост", "T-01")
-            if saved_pt:
-                pidx = self.sync_target_point_combo.findData(saved_pt)
-                if pidx >= 0:
-                    self.sync_target_point_combo.setCurrentIndex(pidx)
+            self.sync_target_point_combo.addItem("Точка не настроена", "")
+            for point in points:
+                point_id = point.get("id")
+                if point_id:
+                    self.sync_target_point_combo.addItem(
+                        f"{point_id} — {point.get('name', point_id)}", point_id,
+                    )
+            idx = self.sync_target_point_combo.findData(selected)
+            if idx >= 0:
+                self.sync_target_point_combo.setCurrentIndex(idx)
+        finally:
             self.sync_target_point_combo.blockSignals(False)
 
 
@@ -3911,139 +4857,175 @@ class AdminWindow(QWidget):
     # DISCREPANCIES (расхождения: сканы vs коды)
     # ==================================================================
     def _page_discrepancies(self) -> QWidget:
+        from PySide6.QtCore import QTimer
+
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(24, 20, 24, 20)
-        v.setSpacing(14)
+        v.setSpacing(12)
 
         head = QHBoxLayout()
-        tt = QLabel("Расхождения: сканы vs коды")
-        tt.setStyleSheet("font-size:18px; font-weight:600;")
-        head.addWidget(tt)
-        head.addStretch(1)
-
-        btn_export = QPushButton("⬇ Экспорт CSV")
-        btn_export.clicked.connect(self._export_discrepancies)
-        head.addWidget(btn_export)
-
-        btn_refresh = QPushButton("🔄 Обновить")
+        tt = QLabel("Расхождения")
+        tt.setObjectName("integrationHeading")
+        head.addWidget(tt, stretch=1)
+        btn_refresh = QPushButton("Обновить")
         btn_refresh.clicked.connect(self._refresh_discrepancies)
         head.addWidget(btn_refresh)
-
         v.addLayout(head)
 
-        sub = QLabel(
-            "Сравнение пула кодов и счётчика сканов по GTIN. "
-            "«Перебор» = оператор пикнул больше раз, чем было кодов."
-        )
-        sub.setStyleSheet("color:#8b97a6; font-size:12px;")
-        sub.setWordWrap(True)
-        v.addWidget(sub)
-
-        filter_row = QHBoxLayout()
-        filter_row.setSpacing(8)
-        filter_row.addWidget(QLabel("Точка:"))
-
+        scope = QHBoxLayout()
+        scope.setSpacing(8)
+        scope.addWidget(QLabel("Точка"))
         self.disc_point_filter = QComboBox()
-        self.disc_point_filter.setFixedWidth(220)
+        self.disc_point_filter.setMinimumWidth(180)
         self.disc_point_filter.addItem("Все точки", None)
-        for p in self.store.points:
-            self.disc_point_filter.addItem(
-                f"{p['id']} — {p['name']}", p["id"]
-            )
+        for point in self.store.points:
+            self.disc_point_filter.addItem(f"{point['id']} — {point['name']}", point["id"])
         idx = self.disc_point_filter.findData(self.store.current_point)
         if idx >= 0:
             self.disc_point_filter.setCurrentIndex(idx)
-        self.disc_point_filter.currentIndexChanged.connect(
-            self._refresh_discrepancies
+        scope.addWidget(self.disc_point_filter)
+        scope.addStretch()
+        v.addLayout(scope)
+
+        tabs = QTabWidget()
+        v.addWidget(tabs, stretch=1)
+
+        review = QWidget()
+        review_layout = QVBoxLayout(review)
+        review_layout.setContentsMargins(12, 12, 12, 12)
+        review_layout.setSpacing(8)
+        review_help = QLabel(
+            "Здесь выданные коды без отметки о печати в локальных данных. Если по коду есть задание, "
+            "сначала проверьте «Оператор → Задания печати» на рабочем ПК. Отсутствие отметки не доказывает, что этикетка не вышла."
         )
-        filter_row.addWidget(self.disc_point_filter)
-
-        self.disc_only_overflow = QCheckBox("Только перебор")
-        self.disc_only_overflow.stateChanged.connect(self._refresh_discrepancies)
-        filter_row.addWidget(self.disc_only_overflow)
-
-        self.disc_only_unprinted = QCheckBox("Только с ненапечатанными")
-        self.disc_only_unprinted.stateChanged.connect(self._refresh_discrepancies)
-        filter_row.addWidget(self.disc_only_unprinted)
-
-        filter_row.addStretch(1)
-
-        self.disc_summary = QLabel("")
-        self.disc_summary.setStyleSheet("color:#8b97a6; font-size:11px;")
-        filter_row.addWidget(self.disc_summary)
-
-        v.addLayout(filter_row)
-
-        self.disc_table = table([
-            "GTIN", "Точка", "Кодов", "Сканов",
-            "Использовано", "Свободно", "Статус"
-        ])
-        v.addWidget(self.disc_table, stretch=1)
-
-        unprinted_head = QHBoxLayout()
-        unprinted_head.setSpacing(8)
-
-        lbl_unp = QLabel("НЕНАПЕЧАТАННЫЕ КОДЫ")
-        lbl_unp.setStyleSheet(
-            "color:#8b97a6; font-size:11px; font-weight:600; letter-spacing:1.5px;"
-        )
-        unprinted_head.addWidget(lbl_unp)
-
-        unprinted_head.addStretch(1)
-
-        self.disc_unprinted_count = QLabel("")
-        self.disc_unprinted_count.setStyleSheet("color:#8b97a6; font-size:11px;")
-        unprinted_head.addWidget(self.disc_unprinted_count)
-
-        btn_reprint = QPushButton("🖨 Перепечатать")
-        btn_reprint.setProperty("primary", True)
-        btn_reprint.clicked.connect(self._disc_reprint_selected)
-        unprinted_head.addWidget(btn_reprint)
-
-        btn_mark = QPushButton("✅ Пометить напечатанным")
-        btn_mark.clicked.connect(self._disc_mark_selected_printed)
-        unprinted_head.addWidget(btn_mark)
-
-        btn_export_unp = QPushButton("⬇ Экспорт CSV")
+        review_help.setObjectName("integrationHelp")
+        review_help.setWordWrap(True)
+        review_layout.addWidget(review_help)
+        search_row = QHBoxLayout()
+        self.disc_print_search = QLineEdit()
+        self.disc_print_search.setPlaceholderText("Поиск по ШК товара, GTIN, серийному номеру или коду ЧЗ")
+        self.disc_print_search.setClearButtonEnabled(True)
+        search_row.addWidget(self.disc_print_search, stretch=1)
+        btn_export_unp = QPushButton("Экспорт списка CSV")
         btn_export_unp.clicked.connect(self._export_unprinted)
-        unprinted_head.addWidget(btn_export_unp)
-
-        v.addLayout(unprinted_head)
+        search_row.addWidget(btn_export_unp)
+        review_layout.addLayout(search_row)
+        self.disc_unprinted_count = QLabel("")
+        self.disc_unprinted_count.setObjectName("integrationHelp")
+        review_layout.addWidget(self.disc_unprinted_count)
 
         self.disc_unprinted_table = table([
-            "GTIN", "Код ЧЗ", "SN", "Точка", "Оператор", "Взят"
+            "ШК товара", "GTIN", "Серийный номер", "Точка", "Оператор", "Статус на этом ПК"
         ])
-        self.disc_unprinted_table.setMinimumHeight(150)
-        v.addWidget(self.disc_unprinted_table, stretch=1)
+        print_header = self.disc_unprinted_table.horizontalHeader()
+        for column, width in enumerate((120, 125, 140, 76, 131)):
+            print_header.setSectionResizeMode(column, QHeaderView.Interactive)
+            print_header.resizeSection(column, width)
+        print_header.setSectionResizeMode(5, QHeaderView.Stretch)
+        self.disc_unprinted_table.setMinimumHeight(130)
+        self.disc_unprinted_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        review_layout.addWidget(self.disc_unprinted_table, stretch=1)
+        self.disc_selected_code = QLabel("")
+        self.disc_selected_code.setTextFormat(Qt.PlainText)
+        self.disc_selected_code.setWordWrap(True)
+        self.disc_selected_code.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.disc_selected_code.setObjectName("integrationHelp")
+        review_layout.addWidget(self.disc_selected_code)
 
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.disc_retry_button = QPushButton("Повтор без задания")
+        self.disc_retry_button.clicked.connect(self._disc_reprint_selected)
+        actions.addWidget(self.disc_retry_button)
+        self.disc_mark_button = QPushButton("Подтвердить выход этикетки")
+        self.disc_mark_button.clicked.connect(self._disc_mark_selected_printed)
+        actions.addWidget(self.disc_mark_button)
+        actions.addStretch()
+        review_layout.addLayout(actions)
+        self.disc_unprinted_table.itemSelectionChanged.connect(self._disc_print_selection_changed)
+        self._disc_print_selection_changed()
+        tabs.addTab(review, "Проверка печати")
+
+        comparison = QWidget()
+        comp_layout = QVBoxLayout(comparison)
+        comp_layout.setContentsMargins(12, 12, 12, 12)
+        comp_layout.setSpacing(8)
+        comp_help = QLabel("Сравнение по GTIN и точке. Перебор означает, что сканов больше, чем кодов в пуле.")
+        comp_help.setObjectName("integrationHelp")
+        comp_help.setWordWrap(True)
+        comp_layout.addWidget(comp_help)
+        filters = QHBoxLayout()
+        filters.setSpacing(8)
+        self.disc_only_overflow = QCheckBox("Только перебор")
+        self.disc_only_overflow.stateChanged.connect(self._refresh_discrepancy_summary)
+        filters.addWidget(self.disc_only_overflow)
+        self.disc_only_unprinted = QCheckBox("Только без отметки печати")
+        self.disc_only_unprinted.stateChanged.connect(self._refresh_discrepancy_summary)
+        filters.addWidget(self.disc_only_unprinted)
+        filters.addStretch()
+        btn_export = QPushButton("Экспорт сверки CSV")
+        btn_export.clicked.connect(self._export_discrepancies)
+        filters.addWidget(btn_export)
+        comp_layout.addLayout(filters)
+        self.disc_summary = QLabel("")
+        self.disc_summary.setObjectName("integrationHelp")
+        comp_layout.addWidget(self.disc_summary)
+        self.disc_table = table(["GTIN", "Точка", "Кодов", "Сканов", "Использовано", "Свободно", "Статус"])
+        comp_layout.addWidget(self.disc_table, stretch=1)
+        tabs.addTab(comparison, "Сканы и остатки")
+
+        self._disc_print_search_timer = QTimer(w)
+        self._disc_print_search_timer.setSingleShot(True)
+        self._disc_print_search_timer.setInterval(180)
+        self._disc_print_search_timer.timeout.connect(self._refresh_discrepancy_print_review)
+        self.disc_print_search.textChanged.connect(lambda _: self._disc_print_search_timer.start())
+        self.disc_print_search.returnPressed.connect(self._refresh_discrepancy_print_review)
+        self.disc_point_filter.currentIndexChanged.connect(self._refresh_discrepancies)
         return w
 
+    def _disc_print_selection_changed(self):
+        selected = self.disc_unprinted_table.selectionModel().selectedRows()
+        rows = getattr(self, "_unprinted_rows", [])
+        row = rows[selected[0].row()] if selected and 0 <= selected[0].row() < len(rows) else None
+        self.disc_retry_button.setEnabled(bool(row) and not row.get("status"))
+        self.disc_mark_button.setEnabled(bool(row) and row.get("status") not in ("queued", "printing", "uncertain", "printed"))
+        if not row:
+            self.disc_selected_code.setText("Выберите строку, чтобы увидеть код ЧЗ и доступные действия.")
+        else:
+            code = self._disc_display_code(row.get("code"))
+            self.disc_selected_code.setText(f"Код ЧЗ: {code}")
+
+    @staticmethod
+    def _disc_display_code(value):
+        return "".join(
+            "[GS]" if ch == "\x1d" else f"[0x{ord(ch):02X}]"
+            if ord(ch) < 32 or ord(ch) == 127 else ch
+            for ch in str(value or "")
+        ) or "—"
 
     def _refresh_discrepancies(self):
-        point = (self.disc_point_filter.currentData()
-                 if hasattr(self, "disc_point_filter") else None)
-        only_overflow = (self.disc_only_overflow.isChecked()
-                         if hasattr(self, "disc_only_overflow") else False)
-        only_unprinted = (self.disc_only_unprinted.isChecked()
-                          if hasattr(self, "disc_only_unprinted") else False)
+        self._refresh_discrepancy_summary()
+        self._refresh_discrepancy_print_review()
 
-        try:
-            rows = self.store.get_discrepancies(point=point)
-        except Exception as e:
-            log.error("Ошибка get_discrepancies: %s", e)
-            rows = []
-
-        if only_unprinted:
-            try:
-                unprinted_by_gtin = self._count_unprinted_by_gtin(point)
-            except Exception:
-                unprinted_by_gtin = {}
-            rows = [r for r in rows
-                    if unprinted_by_gtin.get((r["gtin"], r["point"]), 0) > 0]
-
-        if only_overflow:
+    def _query_discrepancy_summary(self):
+        point = self.disc_point_filter.currentData()
+        rows = self.store.get_discrepancies(point=point)
+        if self.disc_only_unprinted.isChecked():
+            pending = self._count_unprinted_by_gtin(point)
+            rows = [r for r in rows if pending.get((r["gtin"], r["point"] or "—"), 0)]
+        if self.disc_only_overflow.isChecked():
             rows = [r for r in rows if r["overflow"]]
+        return rows
+
+    def _refresh_discrepancy_summary(self):
+        try:
+            rows = self._query_discrepancy_summary()
+        except Exception:
+            log.exception("Не удалось загрузить сверку сканов и остатков")
+            self.disc_table.setRowCount(0)
+            self.disc_summary.setText("Не удалось загрузить сверку.")
+            return
 
         t = self.disc_table
         t.setRowCount(0)
@@ -4064,17 +5046,17 @@ class AdminWindow(QWidget):
             t.setItem(i, 5, cell(r["free"], "#22c55e", mono=True))
 
             if r["overflow"]:
-                status = f"⚠ Перебор +{r['scans'] - r['total']}"
+                status = f"Перебор +{r['scans'] - r['total']}"
                 status_color = "#ef4444"
                 total_overflow += 1
             else:
-                status = "✅"
+                status = "В пределах пула"
                 status_color = "#22c55e"
 
             t.setItem(i, 6, cell(status, status_color))
 
         self.disc_summary.setText(
-            f"Всего GTIN: {len(rows)}   ·   "
+            f"Строк по GTIN и точке: {len(rows)} · "
             f"с перебором: {total_overflow}"
         )
         if total_overflow > 0:
@@ -4084,7 +5066,6 @@ class AdminWindow(QWidget):
         else:
             self.disc_summary.setStyleSheet("color:#8b97a6; font-size:11px;")
 
-        self._refresh_unprinted_codes(point)
 
 
     def _count_unprinted_by_gtin(self, point: str = None) -> dict:
@@ -4108,44 +5089,115 @@ class AdminWindow(QWidget):
         return {(r["gtin"], r["point"] or "—"): r["cnt"] for r in rows}
 
 
-    def _refresh_unprinted_codes(self, point: str = None):
-        try:
-            rows = self.store.list_unprinted_for_point(
-                point or self.store.current_point, limit=500
-            )
-        except Exception as e:
-            log.error("Ошибка list_unprinted_for_point: %s", e)
-            rows = []
+    def _refresh_discrepancy_print_review(self):
+        self._disc_print_search_timer.stop()
+        self._refresh_unprinted_codes(self.disc_point_filter.currentData())
 
+    @staticmethod
+    def _query_discrepancy_print_review(point, search):
+        # A master cannot infer a worker's print queue from the local pool.
+        import db
+        where = ["p.used=1 AND p.printed=0"]
+        params = []
+        if point:
+            where.append("p.used_point=?")
+            params.append(point)
+        if search:
+            search = re.sub(r"\[GS\]", "\x1d", search, flags=re.IGNORECASE)
+            where.append(
+                "(instr(lower(p.gtin),lower(?))>0 OR instr(lower(COALESCE(p.sn,'')),lower(?))>0 "
+                "OR instr(lower(p.code),lower(?))>0 OR instr(lower(COALESCE(NULLIF(j.barcode,''),s.foreign_code,'')),lower(?))>0)"
+            )
+            params.extend([search] * 4)
+        with db.get_conn() as conn:
+            rows = conn.execute(
+                "SELECT p.id,p.gtin,p.code,p.sn,p.used_point,p.created_at,j.status, "
+                "COALESCE(NULLIF(j.barcode,''),s.foreign_code) AS barcode, "
+                "COALESCE(NULLIF(j.operator,''),s.operator) AS operator "
+                "FROM pool_codes p LEFT JOIN scan_events j ON j.rowid=("
+                "SELECT rowid FROM scan_events WHERE cz_code=p.code AND is_copy=0 AND print_config IS NOT NULL "
+                "ORDER BY rowid DESC LIMIT 1) "
+                "LEFT JOIN scanned_shk s ON (NULLIF(j.barcode,'') IS NULL OR NULLIF(j.operator,'') IS NULL) "
+                "AND s.id=(SELECT id FROM scanned_shk WHERE cz_code=p.code "
+                "AND (p.used_point IS NULL OR point=p.used_point) ORDER BY id DESC LIMIT 1) "
+                "WHERE " + " AND ".join(where) + " ORDER BY p.id DESC LIMIT 501",
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _refresh_unprinted_codes(self, point: str = None):
+        term = self.disc_print_search.text().strip(" \r\n\t")
+        failed = False
+        try:
+            rows = self._query_discrepancy_print_review(point, term)
+        except Exception:
+            log.exception("Не удалось загрузить коды для проверки печати")
+            rows, failed = [], True
+
+        self._unprinted_rows = rows[:500]
         t = self.disc_unprinted_table
         t.setRowCount(0)
-
-        for r in rows:
-            i = t.rowCount(); t.insertRow(i)
-            t.setItem(i, 0, cell(r.get("gtin", ""), mono=True))
-
-            code = r.get("code") or ""
-            t.setItem(i, 1, cell(
-                code[:40] + "…" if len(code) > 40 else code, mono=True
-            ))
-            t.setItem(i, 2, cell(r.get("sn", "—"), mono=True))
-            t.setItem(i, 3, cell(r.get("used_point", "—"), mono=True))
-            t.setItem(i, 4, cell("—", "#8b97a6"))
-            t.setItem(i, 5, cell(r.get("created_at", "—"), mono=True))
-
-        n = len(rows)
-        self.disc_unprinted_count.setText(f"Всего: {n}")
-        if n > 0:
-            self.disc_unprinted_count.setStyleSheet(
-                "color:#f59e0b; font-size:11px; font-weight:600;"
+        for r in self._unprinted_rows:
+            idx = t.rowCount()
+            t.insertRow(idx)
+            status = r.get("status")
+            status_text = {
+                "queued": "В очереди",
+                "printing": "Отправляется",
+                "failed": "Ошибка печати",
+                "uncertain": "Нужно проверить выход",
+                "printed": "Передача зарегистрирована",
+            }.get(status, "Нет записи очереди на этом ПК")
+            status_color = (
+                "#f87171" if status == "failed"
+                else "#f59e0b" if status == "uncertain" else None
             )
+            values = (r.get("barcode"), r.get("gtin"), r.get("sn"), r.get("used_point"), r.get("operator"), status_text)
+            for col, value in enumerate(values):
+                item = cell(value or "—", color=status_color if col == 5 else None, mono=col < 3)
+                if col == 2:
+                    item.setToolTip(self._disc_display_code(r.get("code")))
+                elif col == 5:
+                    item.setToolTip(status_text)
+                t.setItem(idx, col, item)
+        if failed:
+            message = "Не удалось прочитать локальные данные. Нажмите «Обновить»."
+        elif not rows:
+            message = "По этому поиску ничего не найдено." if term else "Нет выданных кодов без отметки печати в этой выборке."
+        elif len(rows) > 500:
+            message = "Первые 500 записей. Уточните поиск или выберите точку."
         else:
-            self.disc_unprinted_count.setStyleSheet(
-                "color:#8b97a6; font-size:11px;"
-            )
+            message = f"На проверку: {len(rows)}"
+        self.disc_unprinted_count.setText(message)
+        self._disc_print_selection_changed()
 
-        self._unprinted_rows = rows
+    @staticmethod
+    def _disc_local_print_job_status(code):
+        # A direct-admin reprint is only for legacy codes with no known queue entry.
+        import db
+        with db.get_conn() as conn:
+            row = conn.execute(
+                "SELECT status FROM scan_events WHERE cz_code=? AND print_config IS NOT NULL "
+                "AND status IN ('queued','printing','failed','uncertain','printed') "
+                "ORDER BY CASE WHEN status='printed' THEN 1 ELSE 0 END, rowid DESC LIMIT 1",
+                (code,),
+            ).fetchone()
+        return row["status"] if row else None
 
+    def _disc_allow_legacy_reprint(self, code):
+        try:
+            status = self._disc_local_print_job_status(code)
+        except Exception:
+            log.exception("Не удалось проверить очередь перед повтором печати")
+            self.toast.show_message("Очередь не проверена. Повтор отменён.", "warn")
+            return False
+        if status == "printed":
+            self.toast.show_message("Код уже передавался принтеру. Проверьте этикетку на посту.", "warn")
+            return False
+        if status:
+            self.toast.show_message("По коду есть задание. Откройте «Оператор → Задания печати» на этом ПК.", "warn")
+            return False
+        return True
 
     def _disc_reprint_selected(self):
         rows = self.disc_unprinted_table.selectionModel().selectedRows()
@@ -4160,6 +5212,20 @@ class AdminWindow(QWidget):
         r = self._unprinted_rows[idx]
         code = r.get("code")
         point = r.get("used_point") or self.store.current_point
+        if not code:
+            self.toast.show_message("У выбранной строки нет кода маркировки", "warn")
+            return
+        if not self._disc_allow_legacy_reprint(code):
+            return
+        reply = QMessageBox.question(
+            self, "Повтор отправки кода",
+            "Убедитесь, что этикетка не вышла и задание не ждёт печати на рабочем ПК. "
+            "Если задание есть, используйте «Оператор → Задания печати» на рабочем ПК.\n\n"
+            "Этикетка точно не вышла и задания в очереди нет? Отправить тот же код ещё раз?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes or not self._disc_allow_legacy_reprint(code):
+            return
 
         from printer import print_code, load_config, get_printer_for_point
         cfg = load_config()
@@ -4174,8 +5240,8 @@ class AdminWindow(QWidget):
             self.store.mark_printed(code, point=point)
             self.store.increment_counter("prints")
             self.store.log("Перепечать (админ)", point=point,
-                           operator="админ", result="успех")
-            self.toast.show_message(f"Напечатано: {result['info']}", "ok")
+                           operator="админ", result="передано принтеру")
+            self.toast.show_message("Задание передано принтеру. Проверьте выход этикетки.", "ok")
             self._refresh_discrepancies()
         else:
             self.store.increment_counter("errors")
@@ -4230,11 +5296,12 @@ class AdminWindow(QWidget):
         if not path:
             return
 
-        rows = getattr(self, "_unprinted_rows", [])
+        self._refresh_discrepancy_print_review()
+        rows = self._unprinted_rows
         try:
             with open(path, "w", encoding="utf-8-sig", newline="") as f:
                 writer = csv.writer(f, delimiter=";")
-                writer.writerow(["GTIN", "Код ЧЗ", "SN", "Точка", "Взят"])
+                writer.writerow(["GTIN", "Код ЧЗ", "SN", "Точка", "Добавлен", "ШК товара", "Оператор", "Статус очереди"])
                 for r in rows:
                     writer.writerow([
                         r.get("gtin", ""),
@@ -4242,6 +5309,9 @@ class AdminWindow(QWidget):
                         r.get("sn", ""),
                         r.get("used_point", ""),
                         r.get("created_at", ""),
+                        r.get("barcode") or "",
+                        r.get("operator") or "",
+                        r.get("status") or "",
                     ])
             self.toast.show_message(f"Экспортировано: {len(rows)} строк", "ok")
         except Exception as e:
@@ -4263,10 +5333,7 @@ class AdminWindow(QWidget):
             return
 
         try:
-            rows = self.store.get_discrepancies(
-                point=(self.disc_point_filter.currentData()
-                       if hasattr(self, "disc_point_filter") else None)
-            )
+            rows = self._query_discrepancy_summary()
             with open(path, "w", encoding="utf-8-sig", newline="") as f:
                 writer = csv.writer(f, delimiter=";")
                 writer.writerow([
@@ -4293,14 +5360,14 @@ class AdminWindow(QWidget):
         v.setSpacing(14)
 
         tt = QLabel("Принтеры по точкам")
-        tt.setStyleSheet("font-size:18px; font-weight:600;")
+        tt.setObjectName("title")
         v.addWidget(tt)
 
         sub = QLabel(
             "Каждая точка использует свой принтер. "
             "Если для точки не задан — используется общий (fallback)."
         )
-        sub.setStyleSheet("color:#8b97a6; font-size:12px;")
+        sub.setObjectName("subtitle")
         sub.setWordWrap(True)
         v.addWidget(sub)
 
@@ -4579,149 +5646,137 @@ class AdminWindow(QWidget):
         v.setContentsMargins(24, 20, 24, 20)
         v.setSpacing(14)
 
-        tt = QLabel("Резервное копирование базы данных")
-        tt.setStyleSheet("font-size:18px; font-weight:600;")
-        v.addWidget(tt)
+        title = QLabel("Резервные копии")
+        title.setObjectName("integrationHeading")
+        v.addWidget(title)
+        scope = QLabel("Копии локальной базы этого ПК. Данные SQL Server и файлы проекта сюда не входят.")
+        scope.setObjectName("integrationHelp")
+        scope.setWordWrap(True)
+        v.addWidget(scope)
 
-        self.backup_sub_lbl = QLabel(
-            f"Папка: {BACKUP_DIR}  ·  "
-            f"Автоматическое создание бэкапа: раз в {AUTO_BACKUP_INTERVAL_DAYS} дней (2 недели)  ·  "
-            f"Автоматическое удаление старых копий: старше {BACKUP_RETENTION_DAYS} дней (6 месяцев)"
-        )
-        sub = self.backup_sub_lbl
-        bkp_col = "#216149" if _is_light_theme() else "#34d399"
-        sub.setStyleSheet(f"color:{bkp_col}; font-size:12px; font-weight:600;")
-        sub.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        sub.setWordWrap(True)
-        v.addWidget(sub)
+        self.backup_sub_lbl = QLabel(f"Папка: {BACKUP_DIR}")
+        self.backup_sub_lbl.setTextFormat(Qt.PlainText)
+        self.backup_sub_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.backup_sub_lbl.setWordWrap(True)
+        v.addWidget(self.backup_sub_lbl)
 
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
-
-        btn_create = QPushButton("💾 Создать бэкап сейчас")
-        btn_create.setProperty("primary", True)
-        btn_create.clicked.connect(self._backup_create)
-        toolbar.addWidget(btn_create)
-
-        btn_cleanup_6m = QPushButton(f"🧹 Удалить бэкапы старше 6 мес. ({BACKUP_RETENTION_DAYS} дн.)")
-        btn_cleanup_6m.clicked.connect(self._backup_cleanup_old_files)
-        toolbar.addWidget(btn_cleanup_6m)
-
-        btn_restore = QPushButton("♻ Восстановить выбранный")
-        btn_restore.clicked.connect(self._backup_restore)
-        toolbar.addWidget(btn_restore)
-
-        btn_folder = QPushButton("📁 Открыть папку")
-        btn_folder.clicked.connect(self._backup_open_folder)
-        toolbar.addWidget(btn_folder)
-
-        btn_refresh = QPushButton("🔄 Обновить")
-        btn_refresh.clicked.connect(self._refresh_backup)
-        toolbar.addWidget(btn_refresh)
-
+        create = QPushButton("Создать резервную копию")
+        create.setProperty("primary", True)
+        create.clicked.connect(self._backup_create)
+        toolbar.addWidget(create)
+        open_folder = QPushButton("Открыть папку")
+        open_folder.clicked.connect(self._backup_open_folder)
+        toolbar.addWidget(open_folder)
+        refresh = QPushButton("Обновить")
+        refresh.clicked.connect(self._refresh_backup)
+        toolbar.addWidget(refresh)
         toolbar.addStretch(1)
         v.addLayout(toolbar)
 
-        self.backup_table = QTableWidget(0, 5)
-        self.backup_table.setHorizontalHeaderLabels(
-            ["Имя файла", "Размер", "Дата создания", "Возраст", "Путь"]
-        )
+        self.backup_table = table(["Файл копии", "Размер", "Сохранена", "Возраст"])
         header = self.backup_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.Stretch)
-        self.backup_table.verticalHeader().setVisible(False)
-        self.backup_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.backup_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in (1, 2, 3):
+            header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
         self.backup_table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.backup_table.setShowGrid(False)
-        self.backup_table.setAlternatingRowColors(True)
-        self.backup_table.verticalHeader().setDefaultSectionSize(34)
         v.addWidget(self.backup_table, stretch=1)
 
-        self.backup_status = QLabel("")
-        self.backup_status.setStyleSheet("color:#8b97a6; font-size:11px;")
-        v.addWidget(self.backup_status)
-
-        card_cleanup = QFrame(); card_cleanup.setObjectName("card")
-        cvc = QVBoxLayout(card_cleanup)
-        cvc.setContentsMargins(18, 14, 18, 14)
-        cvc.setSpacing(10)
-
-        ttl = QLabel("ОЧИСТКА СТАРЫХ ЗАПИСЕЙ ЖУРНАЛА")
-        ttl.setStyleSheet(
-            "color:#8b97a6; font-size:11px; font-weight:600; letter-spacing:1.5px;"
+        maintenance = QHBoxLayout()
+        self.backup_restore_btn = QPushButton("Восстановить выбранную копию")
+        self.backup_restore_btn.setEnabled(False)
+        self.backup_restore_btn.clicked.connect(self._backup_restore)
+        self.backup_table.itemSelectionChanged.connect(
+            lambda: self.backup_restore_btn.setEnabled(self.backup_table.selectionModel().hasSelection())
         )
-        cvc.addWidget(ttl)
+        maintenance.addWidget(self.backup_restore_btn)
+        cleanup = QPushButton("Очистить старые копии…")
+        cleanup.clicked.connect(self._backup_cleanup_old_files)
+        maintenance.addWidget(cleanup)
+        maintenance.addStretch(1)
+        v.addLayout(maintenance)
 
+        self.backup_status = QLabel()
+        self.backup_status.setObjectName("integrationStatus")
+        self.backup_status.setTextFormat(Qt.PlainText)
+        self.backup_status.setWordWrap(True)
+        v.addWidget(self.backup_status)
+        policy = QLabel(
+            f"При запуске проверяется, пора ли сделать автокопию (интервал {AUTO_BACKUP_INTERVAL_DAYS} дней). "
+            f"Хранение: до {BACKUP_RETENTION_DAYS} дней, до {MAX_BACKUPS} копий; самая свежая сохраняется."
+        )
+        policy.setObjectName("integrationHelp")
+        policy.setWordWrap(True)
+        v.addWidget(policy)
+
+        disclosure = QPushButton("Обслуживание журнала действий")
+        disclosure.setCheckable(True)
+        disclosure.setChecked(False)
+        v.addWidget(disclosure, alignment=Qt.AlignLeft)
+        card = QFrame()
+        card.setObjectName("card")
+        details = QVBoxLayout(card)
+        details.setContentsMargins(18, 14, 18, 14)
+        explanation = QLabel("Срок хранения записей «Журнала». Это не срок хранения копий и не очистка технических логов.")
+        explanation.setObjectName("integrationHelp")
+        explanation.setWordWrap(True)
+        details.addWidget(explanation)
         row = QHBoxLayout()
-        row.setSpacing(8)
-
-        row.addWidget(QLabel("Хранить журнал:"))
+        row.addWidget(QLabel("Хранить записи, дней:"))
         self.cleanup_days = QLineEdit()
         self.cleanup_days.setFixedWidth(80)
         row.addWidget(self.cleanup_days)
-        row.addWidget(QLabel("дней"))
-
-        btn_save_ret = QPushButton("💾 Сохранить")
-        btn_save_ret.clicked.connect(self._cleanup_save_retention)
-        row.addWidget(btn_save_ret)
-
-        row.addSpacing(20)
-
-        btn_clean = QPushButton("🧹 Очистить сейчас")
-        btn_clean.setProperty("primary", True)
-        btn_clean.clicked.connect(self._cleanup_run)
-        row.addWidget(btn_clean)
-
+        save = QPushButton("Сохранить срок")
+        save.clicked.connect(self._cleanup_save_retention)
+        row.addWidget(save)
+        purge = QPushButton("Очистить записи сейчас…")
+        purge.clicked.connect(self._cleanup_run)
+        row.addWidget(purge)
         row.addStretch(1)
-        cvc.addLayout(row)
-
-        self.cleanup_status = QLabel("")
-        self.cleanup_status.setStyleSheet("color:#8b97a6; font-size:11px;")
-        cvc.addWidget(self.cleanup_status)
-
-        v.addWidget(card_cleanup)
+        details.addLayout(row)
+        self.cleanup_status = QLabel()
+        self.cleanup_status.setObjectName("integrationHelp")
+        self.cleanup_status.setTextFormat(Qt.PlainText)
+        self.cleanup_status.setWordWrap(True)
+        details.addWidget(self.cleanup_status)
+        card.hide()
+        disclosure.toggled.connect(card.setVisible)
+        v.addWidget(card)
         return w
+
 
     def _refresh_backup(self):
         files = list_backups()
         t = self.backup_table
-        t.setRowCount(0)
-        for f in files:
-            r = t.rowCount(); t.insertRow(r)
-            age_days = f.get("age_days", 0)
-            age_color = "#f59e0b" if age_days >= 150 else "#34d399"
-            t.setItem(r, 0, cell(f["name"], mono=True))
-            t.setItem(r, 1, cell(f"{f['size_kb']} КБ", mono=True))
-            t.setItem(r, 2, cell(f["mtime"].strftime("%Y-%m-%d %H:%M:%S"), mono=True))
-            t.setItem(r, 3, cell(f"{age_days} дн. (из {BACKUP_RETENTION_DAYS})", age_color, mono=True))
-            t.setItem(r, 4, cell(f["path"], mono=True))
-
-        self.backup_status.setText(
-            f"Всего бэкапов: {len(files)}  ·  Автобэкап: каждые {AUTO_BACKUP_INTERVAL_DAYS} дн. (2 недели)  ·  "
-            f"Автоудаление: старше {BACKUP_RETENTION_DAYS} дн. (6 месяцев)"
-        )
-
+        selected = t.item(t.currentRow(), 0) if t.selectedItems() else None
+        previous_path = selected.data(Qt.UserRole) if selected is not None else None
+        t.clearSelection()
+        t.setRowCount(len(files))
+        for index, entry in enumerate(files):
+            name = cell(entry["name"], mono=True)
+            name.setData(Qt.UserRole, entry["path"])
+            name.setToolTip(entry["path"])
+            t.setItem(index, 0, name)
+            t.setItem(index, 1, cell(f"{entry['size_kb']} КБ", mono=True))
+            t.setItem(index, 2, cell(entry["mtime"].strftime("%d.%m.%Y %H:%M"), mono=True))
+            t.setItem(index, 3, cell(f"{entry.get('age_days', 0)} дн.", mono=True))
+            if entry["path"] == previous_path:
+                t.selectRow(index)
+        self.backup_restore_btn.setEnabled(t.selectionModel().hasSelection())
+        if files:
+            self.backup_status.setText(f"Копий: {len(files)} · Последняя: {files[0]['mtime']:%d.%m.%Y %H:%M}")
+        else:
+            self.backup_status.setText("Копий пока нет. Создайте первую резервную копию.")
         try:
-            days = self.store.get_audit_retention_days()
-            self.cleanup_days.setText(str(days))
+            self.cleanup_days.setText(str(self.store.get_audit_retention_days()))
         except Exception:
             self.cleanup_days.setText("180")
-
         last_cleanup = self.store.get_setting("last_cleanup")
-        if last_cleanup:
-            self.cleanup_status.setText(
-                f"Последняя очистка: {last_cleanup}. "
-                f"Записи старше {self.cleanup_days.text()} дней удаляются автоматически."
-            )
-        else:
-            self.cleanup_status.setText(
-                "Очистка ещё не выполнялась. "
-                "Записи старше указанного срока удаляются автоматически."
-            )
+        self.cleanup_status.setText(
+            f"Последняя очистка: {last_cleanup}" if last_cleanup else "Очистка ещё не выполнялась."
+        )
+
 
     def _backup_create(self):
         result = create_backup()
@@ -4732,14 +5787,21 @@ class AdminWindow(QWidget):
         self._refresh_backup()
 
     def _backup_cleanup_old_files(self):
-        res = cleanup_old_backups(BACKUP_RETENTION_DAYS)
-        if res.get("deleted_count", 0) > 0:
-            self.toast.show_message(res["info"], "ok")
+        if QMessageBox.warning(
+            self, "Удалить старые копии?",
+            f"Удалятся копии старше {BACKUP_RETENTION_DAYS} дней и копии сверх лимита {MAX_BACKUPS}. "
+            "Самая свежая останется. Это действие нельзя отменить.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        result = cleanup_old_backups(BACKUP_RETENTION_DAYS)
+        count = result.get("deleted_count", 0)
+        if not result.get("ok", True):
+            self.toast.show_message(f"Ошибка: {result.get('info', '')}", "err")
         else:
-            self.toast.show_message(
-                f"Нет бэкапов старше {BACKUP_RETENTION_DAYS} дней (6 месяцев)", "ok"
-            )
+            self.toast.show_message(f"Удалено копий: {count}" if count else "Нет копий для удаления", "ok")
         self._refresh_backup()
+
 
     def _backup_restore(self):
         rows = self.backup_table.selectionModel().selectedRows()
@@ -4748,15 +5810,19 @@ class AdminWindow(QWidget):
             return
 
         idx = rows[0].row()
-        name = self.backup_table.item(idx, 0).text()
-        path_item = self.backup_table.item(idx, 4) or self.backup_table.item(idx, 3)
-        path = path_item.text()
+        item = self.backup_table.item(idx, 0)
+        name = item.text()
+        path = item.data(Qt.UserRole)
+        if not path:
+            self.toast.show_message("Копия недоступна. Обновите список.", "warn")
+            return
 
         reply = QMessageBox.warning(
             self, "Подтвердите восстановление",
             f"Восстановить БД из:\n{name}\n\n"
-            "Текущая база будет сохранена как резервная копия.\n"
-            "После восстановления потребуется ПЕРЕЗАПУСК приложения.",
+            "Остановите сканирование и печать на этом ПК. Восстановление заменит локальную базу; "
+            "изменения после даты копии не попадут в восстановленную базу.\n\n"
+            "Текущая база будет сохранена отдельно. После восстановления перезапустите Dotmark.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -4795,6 +5861,18 @@ class AdminWindow(QWidget):
         self._refresh_backup()
 
     def _cleanup_run(self):
+        try:
+            days = self.store.get_audit_retention_days()
+        except Exception as exc:
+            self.toast.show_message(f"Не удалось прочитать срок хранения: {exc}", "err")
+            return
+        if QMessageBox.warning(
+            self, "Очистить журнал действий?",
+            f"Записи старше сохранённого срока ({days} дней) будут удалены. "
+            "Резервные копии и технические логи останутся.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
         result = self.store.cleanup_old_audit()
         if result["ok"]:
             self.toast.show_message(result["info"], "ok")
@@ -4802,167 +5880,123 @@ class AdminWindow(QWidget):
             self.toast.show_message(f"Ошибка: {result['info']}", "err")
         self._refresh_backup()
 
+
     # ==================================================================
     # LOGS
     # ==================================================================
     def _page_logs(self) -> QWidget:
+        from PySide6.QtCore import QTimer
+
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(24, 20, 24, 20)
         v.setSpacing(14)
-
-        tt = QLabel("Логи приложения")
-        tt.setStyleSheet("font-size:18px; font-weight:600;")
-        v.addWidget(tt)
-
-        self.log_path_label = QLabel(f"Файл: {log_file_path()}")
-        self.log_path_label.setStyleSheet("color:#8b97a6; font-size:11px;")
+        title = QLabel("Технические логи")
+        title.setObjectName("integrationHeading")
+        v.addWidget(title)
+        self.log_path_label = QLabel(f"Активный файл: {log_file_path()}")
+        self.log_path_label.setObjectName("integrationHelp")
+        self.log_path_label.setTextFormat(Qt.PlainText)
         self.log_path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.log_path_label.setWordWrap(True)
         v.addWidget(self.log_path_label)
 
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
-
-        lbl_level = QLabel("Уровень:")
-        lbl_level.setStyleSheet("color:#8b97a6;")
-        toolbar.addWidget(lbl_level)
-
         self.log_level_combo = QComboBox()
-        self.log_level_combo.addItems(["ВСЕ", "INFO", "WARNING", "ERROR", "DEBUG"])
-        self.log_level_combo.setFixedWidth(120)
-        self.log_level_combo.currentTextChanged.connect(self._refresh_logs)
+        self.log_level_combo.setAccessibleName("Фильтр по уровню")
+        self.log_level_combo.addItem("Все уровни", "")
+        for level in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+            self.log_level_combo.addItem(level, level)
+        self.log_level_combo.currentIndexChanged.connect(self._refresh_logs)
         toolbar.addWidget(self.log_level_combo)
 
-        from PySide6.QtCore import QTimer
         self._log_search_timer = QTimer(self)
         self._log_search_timer.setSingleShot(True)
         self._log_search_timer.setInterval(180)
         self._log_search_timer.timeout.connect(self._refresh_logs)
-
         self.log_search = QLineEdit()
-        self.log_search.setPlaceholderText("Поиск по тексту...")
+        self.log_search.setPlaceholderText("Поиск по сообщению или модулю")
         self.log_search.textChanged.connect(lambda _: self._log_search_timer.start())
         toolbar.addWidget(self.log_search, stretch=1)
 
         self.log_limit_combo = QComboBox()
-        self.log_limit_combo.addItems(["100", "500", "1000", "5000"])
-        self.log_limit_combo.setCurrentText("500")
-        self.log_limit_combo.setFixedWidth(100)
-        self.log_limit_combo.currentTextChanged.connect(self._refresh_logs)
+        self.log_limit_combo.setAccessibleName("Максимальное число записей")
+        for count in (100, 500, 1000, 5000):
+            self.log_limit_combo.addItem(f"{count} строк", count)
+        self.log_limit_combo.setCurrentIndex(1)
+        self.log_limit_combo.currentIndexChanged.connect(self._refresh_logs)
         toolbar.addWidget(self.log_limit_combo)
-
-        btn_refresh = QPushButton("🔄 Обновить")
-        btn_refresh.clicked.connect(self._refresh_logs)
-        toolbar.addWidget(btn_refresh)
-
-        btn_folder = QPushButton("📁 Папка")
-        btn_folder.clicked.connect(self._open_logs_folder)
-        toolbar.addWidget(btn_folder)
-
-        btn_export = QPushButton("💾 Экспорт")
-        btn_export.clicked.connect(self._export_logs)
-        toolbar.addWidget(btn_export)
-
+        refresh = QPushButton("Обновить")
+        refresh.clicked.connect(self._refresh_logs)
+        toolbar.addWidget(refresh)
+        folder = QPushButton("Открыть архив логов")
+        folder.setToolTip("Открыть папку с текущим файлом и логами за предыдущие дни")
+        folder.clicked.connect(self._open_logs_folder)
+        toolbar.addWidget(folder)
+        export = QPushButton("Сохранить выборку CSV")
+        export.clicked.connect(self._export_logs)
+        toolbar.addWidget(export)
         v.addLayout(toolbar)
 
-        self.logs_table = QTableWidget(0, 4)
-        self.logs_table.setHorizontalHeaderLabels(["Время", "Уровень", "Модуль", "Сообщение"])
+        self.logs_table = table(["Время", "Уровень", "Модуль", "Сообщение"])
+        self.logs_table.setObjectName("technicalLogsTable")
         header = self.logs_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        for column, width in enumerate((168, 98, 170)):
+            header.setSectionResizeMode(column, QHeaderView.Interactive)
+            self.logs_table.setColumnWidth(column, width)
         header.setSectionResizeMode(3, QHeaderView.Stretch)
-        self.logs_table.verticalHeader().setVisible(False)
-        self.logs_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.logs_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.logs_table.setShowGrid(False)
+        header.setSortIndicator(0, Qt.DescendingOrder)
         self.logs_table.setWordWrap(False)
         v.addWidget(self.logs_table, stretch=1)
 
-        self.log_status = QLabel("")
-        self.log_status.setStyleSheet("color:#8b97a6; font-size:11px;")
+        self.log_status = QLabel()
+        self.log_status.setObjectName("integrationHelp")
+        self.log_status.setTextFormat(Qt.PlainText)
+        self.log_status.setWordWrap(True)
         v.addWidget(self.log_status)
         return w
 
+
     def _refresh_logs(self):
-        import re
-        from pathlib import Path
+        from logger import LOG_PREVIEW_BYTES, read_log_tail
 
-        path = Path(log_file_path())
-        if not path.exists():
-            self.logs_table.setRowCount(0)
-            self.log_status.setText("Файл логов ещё не создан")
-            return
-
-        level_filter = self.log_level_combo.currentText()
-        search_text = self.log_search.text().strip().lower()
-        limit = int(self.log_limit_combo.currentText())
-
-        pattern = re.compile(
-            r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+"
-            r"(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+"
-            r"\[([^\]]+)\]\s+"
-            r"(.*)$"
-        )
-
+        table_widget = self.logs_table
+        limit = self.log_limit_combo.currentData()
         try:
-            from collections import deque
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                all_lines = list(deque(f, maxlen=max(limit * 4, 2000)))
-        except Exception as e:
-            log.error("Не удалось прочитать лог: %s", e)
-            self.log_status.setText(f"Ошибка чтения: {e}")
+            entries, size, partial = read_log_tail(
+                log_file_path(), limit=limit, level=self.log_level_combo.currentData(),
+                search=self.log_search.text(),
+            )
+        except FileNotFoundError:
+            table_widget.setRowCount(0)
+            self.log_status.setText("Активный файл логов ещё не создан.")
+            return
+        except OSError as exc:
+            table_widget.setRowCount(0)
+            self.log_status.setText(f"Не удалось прочитать активный лог: {exc}")
             return
 
-        parsed = []
-        for line in reversed(all_lines):
-            m = pattern.match(line.rstrip("\n"))
-            if not m:
-                continue
-            time_s, level, module, message = m.groups()
-            parsed.append({
-                "time": time_s, "level": level,
-                "module": module, "message": message,
-            })
-            if len(parsed) >= limit * 3:
-                break
+        level_colors = {"WARNING": "#f59e0b", "ERROR": "#ef4444", "CRITICAL": "#ef4444"}
+        table_widget.setUpdatesEnabled(False)
+        table_widget.setSortingEnabled(False)
+        try:
+            table_widget.setRowCount(len(entries))
+            for row, (time_text, level, module, message) in enumerate(entries):
+                table_widget.setItem(row, 0, cell(time_text, mono=True))
+                table_widget.setItem(row, 1, cell(level, level_colors.get(level)))
+                table_widget.setItem(row, 2, cell(module, mono=True))
+                table_widget.setItem(row, 3, cell(message))
+        finally:
+            table_widget.setSortingEnabled(True)
+            table_widget.setUpdatesEnabled(True)
+        status = f"Показано: {len(entries)} записей · Активный файл: {size / 1024:,.0f} КБ."
+        if partial:
+            status += f" Просмотрены только последние {LOG_PREVIEW_BYTES // 1024} КБ; ранние записи не читались."
+        if len(entries) == limit:
+            status += f" Достигнут лимит {limit} строк."
+        self.log_status.setText(status)
 
-        if level_filter != "ВСЕ":
-            parsed = [r for r in parsed if r["level"] == level_filter]
-
-        if search_text:
-            parsed = [r for r in parsed
-                      if search_text in r["message"].lower()
-                      or search_text in r["module"].lower()]
-
-        parsed = parsed[:limit]
-
-        t = self.logs_table
-        t.setRowCount(0)
-        t.setSortingEnabled(False)
-
-        level_colors = {
-            "DEBUG": "#64748b", "INFO": "#e6edf3",
-            "WARNING": "#f59e0b", "ERROR": "#ef4444",
-            "CRITICAL": "#dc2626",
-        }
-
-        for entry in parsed:
-            r = t.rowCount(); t.insertRow(r)
-            t.setItem(r, 0, cell(entry["time"], mono=True))
-            t.setItem(r, 1, cell(entry["level"],
-                                 level_colors.get(entry["level"], "#e6edf3")))
-            t.setItem(r, 2, cell(entry["module"], mono=True))
-            t.setItem(r, 3, cell(entry["message"]))
-
-        t.setSortingEnabled(True)
-
-        shown = len(parsed)
-        total = len(all_lines)
-        self.log_status.setText(
-            f"Показано: {shown} из {total} строк "
-            f"(файл: {path.stat().st_size // 1024} КБ)"
-        )
 
     def _open_logs_folder(self):
         import os
@@ -5000,7 +6034,12 @@ class AdminWindow(QWidget):
                         t.item(r, 2).text() if t.item(r, 2) else "",
                         t.item(r, 3).text() if t.item(r, 3) else "",
                     ]
-                    writer.writerow(row)
+                    # Содержимое лога в Excel должно оставаться текстом.
+                    writer.writerow(
+                        "'" + value
+                        if value.startswith(("\t", "\r", "\n")) or value.lstrip()[:1] in ("=", "+", "-", "@")
+                        else value for value in row
+                    )
             log.info("Экспорт логов: %s (%s строк)", path, t.rowCount())
             self.toast.show_message(f"Экспортировано: {t.rowCount()} строк", "ok")
         except Exception as e:
@@ -5018,102 +6057,109 @@ class AdminWindow(QWidget):
 
         head = QHBoxLayout()
         tt = QLabel("Журнал операций")
-        tt.setStyleSheet("font-size:18px; font-weight:600;")
+        tt.setObjectName("integrationHeading")
         head.addWidget(tt)
         head.addStretch(1)
+        head.setSpacing(8)
 
-        btn_export_sc = QPushButton("📊 Экспорт по сканерам CSV")
-        btn_export_sc.clicked.connect(self._export_scanner_report)
-        head.addWidget(btn_export_sc)
-
-        btn_export = QPushButton("⬇ Экспорт CSV")
+        btn_export = QPushButton("Экспорт CSV")
         btn_export.clicked.connect(self._export_journal)
         head.addWidget(btn_export)
 
-        btn_refresh = QPushButton("🔄 Обновить")
+        btn_refresh = QPushButton("Обновить")
         btn_refresh.clicked.connect(self._refresh_journal)
+
+        btn_more = QPushButton("Ещё")
+        journal_menu = QMenu(btn_more)
+        journal_menu.addAction("Проверить целостность журнала", self._verify_audit_chain)
+        btn_more.setMenu(journal_menu)
+        head.addWidget(btn_more)
+        self.journal_scanners_toggle = QPushButton("История по сканерам")
+        self.journal_scanners_toggle.setCheckable(True)
+        self.journal_scanners_toggle.toggled.connect(self._toggle_journal_scanners)
+        head.addWidget(self.journal_scanners_toggle)
+
         head.addWidget(btn_refresh)
-
-        btn_verify = QPushButton("🔐 Проверить цепочку")
-        btn_verify.clicked.connect(self._verify_audit_chain)
-        head.addWidget(btn_verify)
-
         v.addLayout(head)
 
-        row1 = QHBoxLayout()
-        row1.setSpacing(8)
-
-        row1.addWidget(QLabel("С:"))
+        filters = QFrame()
+        filters.setObjectName("card")
+        fields = QGridLayout(filters)
+        fields.setContentsMargins(16, 14, 16, 14)
+        v.addWidget(filters)
+        fields.setHorizontalSpacing(10)
+        fields.setVerticalSpacing(10)
         self.j_date_from = QLineEdit()
-        self.j_date_from.setPlaceholderText("ГГГГ-ММ-ДД")
-        self.j_date_from.setFixedWidth(110)
-        row1.addWidget(self.j_date_from)
-
-        row1.addWidget(QLabel("По:"))
         self.j_date_to = QLineEdit()
-        self.j_date_to.setPlaceholderText("ГГГГ-ММ-ДД")
-        self.j_date_to.setFixedWidth(110)
-        row1.addWidget(self.j_date_to)
-
-        row1.addWidget(QLabel("Точка:"))
+        for edit in (self.j_date_from, self.j_date_to):
+            edit.setPlaceholderText("ГГГГ-ММ-ДД")
+            edit.setMinimumWidth(125)
         self.j_point = QComboBox()
-        self.j_point.setFixedWidth(140)
-        row1.addWidget(self.j_point)
-
-        row1.addWidget(QLabel("Оператор:"))
         self.j_operator = QComboBox()
-        self.j_operator.setFixedWidth(160)
-        row1.addWidget(self.j_operator)
-
-        row1.addWidget(QLabel("Результат:"))
         self.j_result = QComboBox()
-        self.j_result.setFixedWidth(140)
-        row1.addWidget(self.j_result)
-
-        row1.addStretch(1)
-
-        row1.addWidget(QLabel("Строк:"))
         self.j_page_size = QComboBox()
         self.j_page_size.addItems(["50", "100", "200", "500"])
         self.j_page_size.setCurrentText("100")
-        self.j_page_size.setFixedWidth(80)
         self.j_page_size.currentTextChanged.connect(self._journal_reset_page)
-        row1.addWidget(self.j_page_size)
-
-        v.addLayout(row1)
+        for i, (name, field) in enumerate((
+            ("Начало", self.j_date_from), ("Конец", self.j_date_to), ("Точка", self.j_point),
+            ("Оператор", self.j_operator), ("Результат", self.j_result), ("Строк", self.j_page_size),
+        )):
+            row, column = divmod(i, 3)
+            fields.addWidget(QLabel(name), row, column * 2)
+            fields.addWidget(field, row, column * 2 + 1)
+            fields.setColumnStretch(column * 2 + 1, 1)
 
         row2 = QHBoxLayout()
         row2.setSpacing(8)
 
-        row2.addWidget(QLabel("Поиск (GTIN/SN):"))
         self.j_search = QLineEdit()
         self.j_search.setPlaceholderText("Введите GTIN (14 цифр) или серийный номер (SN)…")
         self.j_search.returnPressed.connect(self._journal_reset_page)
         row2.addWidget(self.j_search, stretch=1)
 
-        btn_apply = QPushButton("🔍 Применить")
+        btn_apply = QPushButton("Применить")
         btn_apply.setProperty("primary", True)
         btn_apply.clicked.connect(self._journal_reset_page)
         row2.addWidget(btn_apply)
 
-        btn_clear = QPushButton("✖ Сбросить фильтры")
+        btn_clear = QPushButton("Сбросить фильтры")
         btn_clear.clicked.connect(self._journal_clear_filters)
         row2.addWidget(btn_clear)
 
-        v.addLayout(row2)
+        fields.addWidget(QLabel("Поиск"), 2, 0)
+        fields.addLayout(row2, 2, 1, 1, 5)
 
-        sc_rep_hdr = QLabel("Отчётность по сканерам (счётчик маркировки по каждому сканеру)")
-        sc_rep_hdr.setStyleSheet("font-size:14px; font-weight:600; margin-top:4px;")
-        v.addWidget(sc_rep_hdr)
-
+        self.journal_scanners_panel = QFrame()
+        self.journal_scanners_panel.setObjectName("card")
+        scanner_layout = QVBoxLayout(self.journal_scanners_panel)
+        scanner_layout.setContentsMargins(12, 12, 12, 12)
+        scanner_layout.setSpacing(8)
+        scanner_info = QLabel(
+            "Локальная история событий печати по устройствам. Учитывает период, точку и оператора. "
+            "Сводку смены и отчёт по сотрудникам смотрите на дашборде."
+        )
+        scanner_info.setObjectName("integrationHelp")
+        scanner_info.setWordWrap(True)
+        scanner_layout.addWidget(scanner_info)
+        scanner_actions = QHBoxLayout()
+        self.journal_scanner_status = QLabel("")
+        self.journal_scanner_status.setObjectName("integrationHelp")
+        scanner_actions.addWidget(self.journal_scanner_status, stretch=1)
+        btn_export_sc = QPushButton("Экспорт истории сканеров CSV")
+        btn_export_sc.clicked.connect(self._export_scanner_report)
+        scanner_actions.addWidget(btn_export_sc)
+        scanner_layout.addLayout(scanner_actions)
         self.scanner_report_table = table([
-            "Сканер / Пост", "Оператор (ФИО)", "Принтер", "Точка", "Напечатано (шт.)", "Ошибок", "Последний скан"
+            "Сканер", "Оператор", "Принтер", "Точка", "Успешных отправок", "Ошибок", "Последняя запись"
         ])
-        self.scanner_report_table.setMaximumHeight(180)
-        v.addWidget(self.scanner_report_table)
+        self.scanner_report_table.setMaximumHeight(160)
+        scanner_layout.addWidget(self.scanner_report_table)
+        self.journal_scanners_panel.hide()
+        v.addWidget(self.journal_scanners_panel)
 
-        self.journal_table = table(["Время", "Действие", "Точка", "Оператор",
-                                    "GTIN", "Серия", "Результат", "Создано"])
+        self.journal_table = table(["Дата и время", "Действие", "Точка", "Оператор",
+                                    "GTIN", "Серийный номер", "Результат"])
         v.addWidget(self.journal_table, stretch=1)
 
         pag = QHBoxLayout()
@@ -5129,12 +6175,12 @@ class AdminWindow(QWidget):
 
         pag.addSpacing(20)
         self.j_page_label = QLabel("Страница 1 из 1")
-        self.j_page_label.setStyleSheet("color:#8b97a6;")
+        self.j_page_label.setObjectName("caption")
         pag.addWidget(self.j_page_label)
 
         pag.addStretch(1)
         self.j_total_label = QLabel("Всего: 0")
-        self.j_total_label.setStyleSheet("color:#8b97a6;")
+        self.j_total_label.setObjectName("caption")
         pag.addWidget(self.j_total_label)
 
         v.addLayout(pag)
@@ -5207,88 +6253,75 @@ class AdminWindow(QWidget):
         _fill(self.j_result,   values["results"],   "Все")
 
     def _query_scanner_report_rows(self, filters: dict) -> list:
-        try:
-            import db
-            where = ["1=1"]
-            params = []
-            if filters.get("date_from"):
-                where.append("date_str >= ?")
-                params.append(filters["date_from"])
-            if filters.get("date_to"):
-                where.append("date_str <= ?")
-                params.append(filters["date_to"])
-            if filters.get("point"):
-                where.append("point_id = ?")
-                params.append(filters["point"])
-            sql = f"""
-                SELECT
-                    scanner_name,
-                    COALESCE(NULLIF(MAX(operator_name), ''), '—') AS operator_name,
-                    COALESCE(printer_name, '') AS printer_name,
-                    point_id,
-                    SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_cnt,
-                    SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS err_cnt,
-                    MAX(ts) AS last_ts
-                FROM scanner_stats
-                WHERE {' AND '.join(where)}
-                GROUP BY scanner_name, operator_name, point_id, COALESCE(printer_name, '')
-                ORDER BY ok_cnt DESC, scanner_name ASC, printer_name ASC
-            """
-            with db.get_conn() as conn:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS scanner_stats (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        ts TEXT NOT NULL,
-                        date_str TEXT NOT NULL,
-                        point_id TEXT NOT NULL,
-                        scanner_name TEXT NOT NULL,
-                        printer_name TEXT DEFAULT '',
-                        gtin TEXT DEFAULT '',
-                        sn TEXT DEFAULT '',
-                        status TEXT NOT NULL DEFAULT 'ok',
-                        operator_name TEXT DEFAULT ''
-                    )
-                    """
-                )
-                try:
-                    conn.execute("ALTER TABLE scanner_stats ADD COLUMN operator_name TEXT DEFAULT ''")
-                except Exception:
-                    pass
-                cur = conn.execute(sql, tuple(params))
-                return [dict(r) for r in cur.fetchall()]
-        except Exception as e:
-            log.debug("query_scanner_report_rows: %s", e)
-            return []
+        import db
+        with db.get_conn() as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(scanner_stats)")}
+            if not {"scanner_name", "printer_name", "point_id", "date_str", "status", "ts"} <= columns:
+                return []
+            has_operator = "operator_name" in columns
+            operator_col = "COALESCE(NULLIF(operator_name,''), '—')" if has_operator else "'—'"
+            where, params = [], []
+            for key, clause in (
+                ("date_from", "date_str>=?"), ("date_to", "date_str<=?"), ("point", "point_id=?")
+            ):
+                if filters.get(key):
+                    where.append(clause)
+                    params.append(filters[key])
+            if filters.get("operator"):
+                if not has_operator:
+                    return []
+                where.append("operator_name=?")
+                params.append(filters["operator"])
+            where_sql = " WHERE " + " AND ".join(where) if where else ""
+            rows = conn.execute(
+                f"SELECT scanner_name,{operator_col} AS operator_display,"
+                "COALESCE(printer_name,'') AS printer_name,point_id,"
+                "SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok_cnt,"
+                "SUM(CASE WHEN status<>'ok' THEN 1 ELSE 0 END) AS err_cnt,MAX(ts) AS last_ts "
+                f"FROM scanner_stats{where_sql} "
+                f"GROUP BY scanner_name,{operator_col},point_id,COALESCE(printer_name,'') "
+                "ORDER BY ok_cnt DESC,scanner_name ASC,printer_name ASC",
+                params,
+            ).fetchall()
+        return [dict(row, operator_name=row["operator_display"]) for row in rows]
+
+    def _toggle_journal_scanners(self, checked):
+        self.journal_scanners_panel.setVisible(checked)
+        self.journal_scanners_toggle.setText("Скрыть историю сканеров" if checked else "История по сканерам")
+        if checked:
+            self._refresh_scanner_report(self._journal_get_filters())
 
     def _refresh_scanner_report(self, filters: dict):
-        if not hasattr(self, "scanner_report_table"):
-            return
-        rows = self._query_scanner_report_rows(filters)
         st = self.scanner_report_table
         st.setRowCount(0)
-        if not rows:
-            st.insertRow(0)
-            st.setItem(0, 0, cell("Пока нет данных по сканерам за выбранный период", color="#8b97a6"))
+        try:
+            rows = self._query_scanner_report_rows(filters)
+        except Exception:
+            log.exception("Не удалось прочитать историю по сканерам")
+            self.journal_scanner_status.setText("Не удалось прочитать локальную историю.")
             return
+        self.journal_scanner_status.setText(
+            f"Групп записей: {len(rows)}" if rows else "За выбранный период нет локальных записей по сканерам."
+        )
         for r in rows:
-            i = st.rowCount()
-            st.insertRow(i)
-            st.setItem(i, 0, cell(r.get("scanner_name") or "—"))
-            st.setItem(i, 1, cell(r.get("operator_name") or "—"))
-            st.setItem(i, 2, cell(r.get("printer_name") or "—"))
-            st.setItem(i, 3, cell(r.get("point_id") or "—"))
-            st.setItem(i, 4, cell(str(r.get("ok_cnt") or 0), "#22c55e", mono=True))
-            err_c = int(r.get("err_cnt") or 0)
-            st.setItem(i, 5, cell(str(err_c), "#ef4444" if err_c > 0 else "#8b97a6", mono=True))
-            st.setItem(i, 6, cell(r.get("last_ts") or "—", mono=True, color="#8b97a6"))
+            idx = st.rowCount()
+            st.insertRow(idx)
+            values = (r.get("scanner_name"), r.get("operator_name"), r.get("printer_name"), r.get("point_id"),
+                      int(r.get("ok_cnt") or 0), int(r.get("err_cnt") or 0), r.get("last_ts"))
+            for col, value in enumerate(values):
+                st.setItem(idx, col, cell(value if value or col in (4, 5) else "—", mono=col >= 4))
 
     def _export_scanner_report(self):
         from PySide6.QtWidgets import QFileDialog
         import csv
         from datetime import datetime
         filters = self._journal_get_filters()
-        rows = self._query_scanner_report_rows(filters)
+        try:
+            rows = self._query_scanner_report_rows(filters)
+        except Exception:
+            log.exception("Не удалось загрузить историю сканеров для экспорта")
+            self.toast.show_message("Не удалось прочитать историю сканеров.", "err")
+            return
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
         path, _ = QFileDialog.getSaveFileName(
             self, "Экспорт отчёта по сканерам", f"dotmark_scanners_{stamp}.csv",
@@ -5296,37 +6329,50 @@ class AdminWindow(QWidget):
         )
         if not path:
             return
-        with open(path, "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.writer(f, delimiter=";")
-            w.writerow(["Сканер / Пост", "Оператор (ФИО)", "Принтер", "Точка", "Напечатано", "Ошибок", "Последний скан"])
-            for r in rows:
-                w.writerow([
-                    r.get("scanner_name", ""),
-                    r.get("operator_name", ""),
-                    r.get("printer_name", ""),
-                    r.get("point_id", ""),
-                    r.get("ok_cnt", 0),
-                    r.get("err_cnt", 0),
-                    r.get("last_ts", ""),
-                ])
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f, delimiter=";")
+                w.writerow(["Сканер / Пост", "Оператор (ФИО)", "Принтер", "Точка", "Напечатано", "Ошибок", "Последний скан"])
+                for r in rows:
+                    w.writerow([
+                        r.get("scanner_name", ""),
+                        r.get("operator_name", ""),
+                        r.get("printer_name", ""),
+                        r.get("point_id", ""),
+                        r.get("ok_cnt", 0),
+                        r.get("err_cnt", 0),
+                        r.get("last_ts", ""),
+                    ])
+        except OSError:
+            log.exception("Не удалось сохранить историю сканеров")
+            self.toast.show_message("Не удалось сохранить CSV. Проверьте папку или закройте открытый файл.", "err")
+            return
         if hasattr(self, "toast"):
             self.toast.show_message("Отчёт по сканерам сохранён", "ok")
 
     def _refresh_journal(self):
         self._journal_fill_filter_values()
-        self._refresh_scanner_report(self._journal_get_filters())
-
         filters = self._journal_get_filters()
+        if self.journal_scanners_toggle.isChecked():
+            self._refresh_scanner_report(filters)
         size = self._journal_page_size()
         offset = self._journal_page * size
 
-        rows, total = self.store.query_audit(filters, limit=size, offset=offset)
-        self._journal_total = total
-
-        if not rows and self._journal_page > 0:
-            self._journal_page = max(0, self._journal_total_pages() - 1)
-            offset = self._journal_page * size
+        try:
             rows, total = self.store.query_audit(filters, limit=size, offset=offset)
+            self._journal_total = total
+            if not rows and self._journal_page > 0:
+                self._journal_page = max(0, self._journal_total_pages() - 1)
+                offset = self._journal_page * size
+                rows, total = self.store.query_audit(filters, limit=size, offset=offset)
+                self._journal_total = total
+        except Exception:
+            log.exception("Не удалось прочитать журнал операций")
+            self.journal_table.setRowCount(0)
+            self.j_total_label.setText("Не удалось загрузить журнал")
+            self.j_btn_prev.setEnabled(False)
+            self.j_btn_next.setEnabled(False)
+            return
 
         t = self.journal_table
         t.setRowCount(0)
@@ -5342,7 +6388,7 @@ class AdminWindow(QWidget):
 
         for r in rows:
             i = t.rowCount(); t.insertRow(i)
-            t.setItem(i, 0, cell(r.get("time", ""), mono=True))
+            t.setItem(i, 0, cell(r.get("created_at") or r.get("time") or "—", mono=True))
             t.setItem(i, 1, cell(r.get("action", "")))
             t.setItem(i, 2, cell(r.get("point") or "—"))
             t.setItem(i, 3, cell(r.get("operator") or "—"))
@@ -5350,13 +6396,12 @@ class AdminWindow(QWidget):
             t.setItem(i, 5, cell(r.get("sn") or "—", mono=True))
             res = r.get("result") or "—"
             t.setItem(i, 6, cell(res, result_colors.get(res, "#f59e0b")))
-            t.setItem(i, 7, cell(r.get("created_at", ""), mono=True, color="#8b97a6"))
 
         pages = self._journal_total_pages()
         self.j_page_label.setText(
             f"Страница {self._journal_page + 1} из {pages}"
         )
-        self.j_total_label.setText(f"Всего: {total}")
+        self.j_total_label.setText(f"Записей: {total}" if total else "Нет записей по фильтрам")
         self.j_btn_prev.setEnabled(self._journal_page > 0)
         self.j_btn_next.setEnabled(self._journal_page < pages - 1)
 
@@ -5428,79 +6473,68 @@ class AdminWindow(QWidget):
         v = QVBoxLayout(w)
         v.setContentsMargins(24, 20, 24, 20)
         v.setSpacing(14)
+        title = QLabel("Безопасность")
+        title.setObjectName("integrationHeading")
+        v.addWidget(title)
+        scope = QLabel("Локальный вход администратора и восстановление доступа на этом ПК.")
+        scope.setObjectName("integrationHelp")
+        scope.setWordWrap(True)
+        v.addWidget(scope)
 
-        tt = QLabel("Безопасность")
-        tt.setStyleSheet("font-size:18px; font-weight:600;")
-        v.addWidget(tt)
-
-        sub = QLabel("Управление паролем и восстановлением доступа")
-        sub.setStyleSheet("color:#8b97a6; font-size:12px;")
-        v.addWidget(sub)
-
-        card1 = QFrame(); card1.setObjectName("card")
-        cv1 = QVBoxLayout(card1)
-        cv1.setContentsMargins(18, 14, 18, 14)
-        cv1.setSpacing(10)
-
+        password_card = QFrame()
+        password_card.setObjectName("card")
+        password = QVBoxLayout(password_card)
+        password.setContentsMargins(18, 14, 18, 14)
+        password.setSpacing(10)
         self.sec_title1 = QLabel("Пароль администратора")
-        title1 = self.sec_title1
-        title1.setStyleSheet("font-size:14px; font-weight:700;")
-        cv1.addWidget(title1)
+        self.sec_title1.setObjectName("integrationSubheading")
+        password.addWidget(self.sec_title1)
+        help_text = QLabel("Для смены понадобится текущий пароль.")
+        help_text.setObjectName("integrationHelp")
+        password.addWidget(help_text)
+        change = QPushButton("Сменить пароль")
+        change.setProperty("primary", True)
+        change.clicked.connect(self._on_change_password)
+        password.addWidget(change, alignment=Qt.AlignLeft)
+        v.addWidget(password_card)
 
-        desc1 = QLabel("Смените текущий пароль на новый. "
-                       "Понадобится ввод текущего пароля.")
-        desc1.setStyleSheet("color:#8b97a6; font-size:12px;")
-        desc1.setWordWrap(True)
-        cv1.addWidget(desc1)
-
-        btn_change_pwd = QPushButton("🔑 Сменить пароль администратора")
-        btn_change_pwd.setProperty("primary", True)
-        btn_change_pwd.setMinimumHeight(38)
-        btn_change_pwd.clicked.connect(self._on_change_password)
-        cv1.addWidget(btn_change_pwd)
-
-        v.addWidget(card1)
-
-        card2 = QFrame(); card2.setObjectName("card")
-        cv2 = QVBoxLayout(card2)
-        cv2.setContentsMargins(18, 14, 18, 14)
-        cv2.setSpacing(10)
-
-        self.sec_title2 = QLabel("Секретный вопрос (восстановление доступа)")
-        title2 = self.sec_title2
-        title2.setStyleSheet("font-size:14px; font-weight:700;")
-        cv2.addWidget(title2)
-
-        self.security_status = QLabel("")
+        recovery_card = QFrame()
+        recovery_card.setObjectName("card")
+        recovery = QVBoxLayout(recovery_card)
+        recovery.setContentsMargins(18, 14, 18, 14)
+        recovery.setSpacing(10)
+        self.sec_title2 = QLabel("Восстановление доступа")
+        self.sec_title2.setObjectName("integrationSubheading")
+        recovery.addWidget(self.sec_title2)
+        self.security_status = QLabel()
+        self.security_status.setObjectName("integrationStatus")
+        self.security_status.setTextFormat(Qt.PlainText)
         self.security_status.setWordWrap(True)
-        self.security_status.setStyleSheet("font-size:12px;")
-        cv2.addWidget(self.security_status)
-
-        self.btn_security = QPushButton("Изменить секретный вопрос")
-        self.btn_security.setMinimumHeight(38)
+        recovery.addWidget(self.security_status)
+        self.btn_security = QPushButton("Настроить контрольный вопрос")
         self.btn_security.clicked.connect(self._on_change_security)
-        cv2.addWidget(self.btn_security)
-
-        v.addWidget(card2)
+        recovery.addWidget(self.btn_security, alignment=Qt.AlignLeft)
+        v.addWidget(recovery_card)
         v.addStretch(1)
         return w
 
+
     def _refresh_security(self):
         login = "admin"
-        has_q = self.store.has_security_question(login)
-
-        if has_q:
-            q = self.store.get_security_question(login)
-            self.security_status.setText(f"✅ Вопрос настроен: <b>{q}</b>")
-            self.security_status.setStyleSheet("color:#22c55e; font-size:12px;")
-            self.btn_security.setText("🔒 Изменить секретный вопрос")
+        has_question = self.store.has_security_question(login)
+        if has_question:
+            question = self.store.get_security_question(login)
+            self.security_status.setText(f"Восстановление настроено. Вопрос: {question}")
+            self.security_status.setProperty("state", "ok")
+            self.btn_security.setText("Изменить контрольный вопрос")
         else:
-            self.security_status.setText(
-                "⚠ Вопрос <b>не настроен</b>. "
-                "Восстановление пароля будет недоступно."
-            )
-            self.security_status.setStyleSheet("color:#f59e0b; font-size:12px;")
-            self.btn_security.setText("🔒 Настроить секретный вопрос")
+            self.security_status.setText("Восстановление недоступно: контрольный вопрос не настроен.")
+            self.security_status.setProperty("state", "warning")
+            self.btn_security.setText("Настроить контрольный вопрос")
+        style = self.security_status.style()
+        style.unpolish(self.security_status)
+        style.polish(self.security_status)
+
 
     def _on_change_password(self):
         win = ChangePasswordWindow(self.store, "admin", self)
@@ -5550,82 +6584,7 @@ class AdminWindow(QWidget):
         except Exception:
             pass
 
-        # 2. Обновляем деревья Точки и ПК (points_tree и devices_tree) и локальные компоненты
-        if is_lt:
-            tree_qss = """
-                QTreeWidget {
-                    background-color: #e8ecf1;
-                    border: 1px solid #c2cbd6;
-                    border-radius: 10px;
-                    color: #1e293b;
-                    outline: none;
-                }
-                QTreeWidget::item {
-                    padding: 9px 6px;
-                    border-bottom: 1px solid #d4dce6;
-                    min-height: 26px;
-                    color: #1e293b;
-                }
-                QTreeWidget::item:selected {
-                    background-color: #d6e4f0;
-                    color: #1e3a5f;
-                    font-weight: 600;
-                }
-                QTreeWidget::item:hover:!selected {
-                    background-color: #dde3eb;
-                }
-                QTreeWidget::branch { background: transparent; }
-                QHeaderView::section {
-                    background-color: #dde3eb;
-                    color: #475569;
-                    padding: 10px 10px;
-                    border: none;
-                    border-bottom: 1px solid #c2cbd6;
-                    font-size: 11px;
-                    font-weight: 700;
-                    letter-spacing: .5px;
-                }
-            """
-        else:
-            tree_qss = """
-                QTreeWidget {
-                    background-color: #161c24;
-                    border: 1px solid #2a3542;
-                    border-radius: 10px;
-                    color: #e6edf3;
-                    outline: none;
-                }
-                QTreeWidget::item {
-                    padding: 9px 6px;
-                    border-bottom: 1px solid #2a3542;
-                    min-height: 26px;
-                    color: #e6edf3;
-                }
-                QTreeWidget::item:selected {
-                    background-color: rgba(59,130,246,.22);
-                    color: #ffffff;
-                }
-                QTreeWidget::item:hover:!selected {
-                    background-color: rgba(255,255,255,.03);
-                }
-                QTreeWidget::branch { background: transparent; }
-                QHeaderView::section {
-                    background-color: #161c24;
-                    color: #8b97a6;
-                    padding: 10px 10px;
-                    border: none;
-                    border-bottom: 1px solid #2a3542;
-                    font-size: 11px;
-                    font-weight: 600;
-                    letter-spacing: .5px;
-                }
-            """
-        for tree in (getattr(self, "points_tree", None), getattr(self, "devices_tree", None)):
-            if tree is not None:
-                tree.setStyleSheet(tree_qss)
-
-        if hasattr(self, "_apply_template_preview_theme"):
-            self._apply_template_preview_theme(is_lt)
+        # 2. Полотно редактора и локальные компоненты.
         if hasattr(self, "label_preview"):
             self.label_preview.update()
 
@@ -5645,9 +6604,6 @@ class AdminWindow(QWidget):
         if hasattr(self, "backup_sub_lbl"):
             bkp_col = "#216149" if is_lt else "#34d399"
             self.backup_sub_lbl.setStyleSheet(f"color:{bkp_col}; font-size:12px; font-weight:600;")
-        if hasattr(self, "dash_route_lbl"):
-            dr_col = "#216149" if is_lt else "#4ade80"
-            self.dash_route_lbl.setStyleSheet(f"color:{dr_col}; font-family:Consolas,monospace; font-size:12px; font-weight:600;")
 
         for lbl_s in (getattr(self, "sec_title1", None), getattr(self, "sec_title2", None)):
             if lbl_s is not None:
@@ -5679,12 +6635,3 @@ class AdminWindow(QWidget):
                 win.operator.apply_theme(t_str)
         except Exception:
             pass
-
-    def _toggle_theme(self):
-        """Мгновенное переключение светлой и тёмной темы оформления."""
-        from styles import is_light_theme, set_current_theme
-        new_theme = "dark" if is_light_theme() else "light"
-        set_current_theme(new_theme)
-        self.apply_theme(new_theme, refresh_data=True)
-        theme_ru = "Светлая" if new_theme == "light" else "Тёмная"
-        self.toast.show_message(f"Тема переключена: {theme_ru}", "ok")

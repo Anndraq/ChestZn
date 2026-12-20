@@ -45,10 +45,17 @@ for opt_mod in ('sqlcipher3', 'cryptography'):
     except ImportError:
         pass
 
-asset_files = []
+asset_files = [('ui_icons', 'ui_icons')]
 for asset in ('app.ico', 'logo.png', 'brand_header.png', 'installer_banner.png'):
     if os.path.exists(asset):
         asset_files.append((asset, '.'))
+
+# Embed only operator-facing manuals, never developer audits or local data.
+guide_names = ('README.md', 'requirements.md', 'install-gs.md', 'admin.md', 'operator.md', 'printer.md', 'problems.md', 'database.md', 'backup.md')
+for name in guide_names:
+    guide = Path('docs') / name
+    if guide.is_file():
+        asset_files.append((str(guide), 'docs'))
 
 datas = asset_files + pyside6_datas
 binaries = [] + pyside6_binaries

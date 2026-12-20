@@ -6,14 +6,14 @@ Dotmark — Окно оператора маркировки (operator_window.py
 3. Статус «Ожидание сканирования / ручного ввода» с цветовой индикацией готовности.
 4. Повтор печати: кнопка с выпадающим списком (1 последняя / 3 последних / 5 последних).
 5. Удалён лимит смены и кнопка «Полный журнал» (вместо неё — компактная лента последних 5 напечатанных марок).
-6. Живой мониторинг оборудования: блокировка сканирования при отключённом принтере и мгновенная авто-разблокировка при подключении.
+6. Состояние отдельных постов и фиксированный маршрут печати без подстановки соседнего принтера.
 7. Полная адаптивность под Светлую и Тёмную темы (базовый шрифт 15px, контрастные карточки без тёмных пятен в светлой теме).
 """
 
-import os
 import re
 import json
 import time
+from html import escape
 from threading import Thread
 from datetime import datetime
 from pathlib import Path
@@ -21,39 +21,53 @@ from typing import Optional, Dict, Any, List
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QFrame, QTableWidget, QTableWidgetItem,
+    QPushButton, QFrame, QTableWidget, QTableWidgetItem, QStyledItemDelegate,
     QHeaderView, QAbstractItemView, QMenu, QProgressBar,
     QDialog, QMessageBox, QApplication, QSizePolicy,
-    QGridLayout, QComboBox
+    QGridLayout, QComboBox, QScrollArea, QStyle
 )
-from PySide6.QtCore import Qt, QTimer, Slot, QSize, Signal
+from PySide6.QtCore import Qt, QTimer, Slot, QSize, Signal, QRect
 from PySide6.QtGui import QFont, QColor, QBrush, QAction, QCursor
 
 from store import Store
+from styles import get_current_theme, set_state
 from toast import Toast
 from logger import get_logger
 from barcode import render_datamatrix, parse_datamatrix_gs1, encode_gs1_datamatrix_svg
 import sync as sync_mod
 import print_jobs
 import aggregation
-from printer import (
-    load_config,
-    detect_language, default_printer
-)
 
 log = get_logger("operator")
 
 
-def get_current_theme() -> str:
-    """Возвращает текущую тему ('dark' или 'light') из config.json."""
-    try:
-        cfg_path = Path(os.environ.get("APPDATA", Path.home())) / "ChestZn" / "config.json"
-        if cfg_path.exists():
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            return data.get("app_theme", "dark")
-    except Exception:
-        pass
-    return "dark"
+class _PostStatusDelegate(QStyledItemDelegate):
+    """Рисует конфликт независимо от общих QSS-правил строк таблицы."""
+
+    def paint(self, painter, option, index):
+        if not index.data(Qt.UserRole):
+            super().paint(painter, option, index)
+            return
+
+        rect = option.rect
+        painter.save()
+        try:
+            painter.setClipRect(rect)
+            painter.fillRect(rect, index.data(Qt.BackgroundRole))
+            size = 16
+            icon_rect = QRect(rect.left() + 10, rect.center().y() - size // 2, size, size)
+            icon = index.data(Qt.DecorationRole)
+            if icon is not None:
+                icon.paint(painter, icon_rect)
+            font = QFont(option.font)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(index.data(Qt.ForegroundRole).color())
+            text_rect = rect.adjusted(32, 0, -10, 0)
+            text = painter.fontMetrics().elidedText(index.data(Qt.DisplayRole), Qt.ElideRight, text_rect.width())
+            painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, text)
+        finally:
+            painter.restore()
 
 
 class OperatorWindow(QWidget):
@@ -68,6 +82,11 @@ class OperatorWindow(QWidget):
         self._assignment_inflight = False
         self.assigned_order_received.connect(self._on_assigned_order_received)
         self._is_light = (get_current_theme() == "light")
+        self._post_operator_ids = {}
+        self._posts_render_timer = QTimer(self)
+        self._posts_render_timer.setSingleShot(True)
+        self._posts_render_timer.setInterval(100)
+        self._posts_render_timer.timeout.connect(self._refresh_posts_panel)
 
         self._init_ui()
 
@@ -76,6 +95,7 @@ class OperatorWindow(QWidget):
             from workstation_engine import WorkstationEngine
             self.engine = WorkstationEngine(store_instance=self.store, parent=self)
             self.engine.print_job_finished.connect(self._on_print_job_finished)
+            self.engine.pair_updated.connect(self._on_pair_updated)
             self.engine.start_all()
         except Exception as e:
             log.warning("WorkstationEngine инициализирован с предупреждением: %s", e)
@@ -101,109 +121,87 @@ class OperatorWindow(QWidget):
     # ИНТЕРФЕЙС (КОМПОНОВКА ПО СТАНДАРТУ КОНТУР.МАРКИРОВКИ)
     # ==========================================================================
     def _init_ui(self):
-        is_lt = self._is_light
-        bg_card = "#e8ecf1" if is_lt else "#0f172a"
-        border_card = "#c2cbd6" if is_lt else "#1e293b"
-        text_main = "#1e293b" if is_lt else "#f8fafc"
-        text_sub = "#475569" if is_lt else "#94a3b8"
-        bg_subtle = "#dde3eb" if is_lt else "#1e293b"
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(20, 16, 20, 16)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        content = QWidget()
+        root = QVBoxLayout(content)
+        root.setContentsMargins(20, 14, 20, 14)
         root.setSpacing(12)
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
 
         # ---------------- 1. ШАПКА (HEADER) ----------------
         self.header_card = QFrame()
         self.header_card.setObjectName("headerCard")
         self.header_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         header_card = self.header_card
-        header_card.setStyleSheet(
-            f"QFrame#headerCard {{ background:{bg_subtle}; border-radius:10px; "
-            f"border:1px solid {border_card}; padding:4px; }}"
-        )
         h_lay = QHBoxLayout(header_card)
-        h_lay.setContentsMargins(14, 8, 14, 8)
-        h_lay.setSpacing(12)
+        h_lay.setContentsMargins(0, 0, 0, 0)
+        h_lay.setSpacing(9)
 
         # Имя точки
-        cur_pt = self.store.current_point or "T-01"
-        pt_obj = self.store.get_point(cur_pt) or {}
-        self.lbl_point = QLabel(f"📍 Пост: {cur_pt} · {pt_obj.get('name', 'Линия упаковки')}")
-        self.lbl_point.setStyleSheet(f"font-size:15px; font-weight:700; color:{text_main};")
+        self.lbl_point = QLabel()
+        self.lbl_point.setObjectName("sectionTitle")
+        self.lbl_point.setTextFormat(Qt.PlainText)
+        self.refresh_point_label()
         h_lay.addWidget(self.lbl_point)
-
-        # Индикатор сканера
-        self.lbl_op = QLabel("📡 Сканер: Готов")
-        self.lbl_op.setFixedHeight(32)
-        self.lbl_op.setStyleSheet(
-            "background:#3b6ea5; color:#ffffff; font-size:13px; font-weight:600; "
-            "padding:4px 10px; border-radius:6px;"
-        )
-        h_lay.addWidget(self.lbl_op)
-
-        # Живой индикатор / кнопка выбора принтера
-        self._manual_printer_name = str(self.store.get_setting("operator_manual_printer") or "").strip()
-        self.lbl_printer = QPushButton("🖨 Принтер: Опрос... ▾")
-        self.lbl_printer.setFixedHeight(32)
-        self.lbl_printer.setCursor(QCursor(Qt.PointingHandCursor))
-        self.lbl_printer.setToolTip("Нажмите, чтобы выбрать принтер вручную или включить авто-маршрутизацию по сканеру")
-        self.lbl_printer.setStyleSheet(
-            f"QPushButton {{ background:{bg_card}; color:{text_sub}; font-size:13px; font-weight:600; "
-            f"padding:4px 10px; border-radius:6px; border:1px solid {border_card}; }}"
-        )
-        self.lbl_printer.clicked.connect(self._open_printer_select_menu)
-        h_lay.addWidget(self.lbl_printer)
+        h_lay.addSpacing(5)
 
         h_lay.addStretch(1)
 
-        # Кнопка привязки Сканер ↔ Принтер
-        self.btn_bind_hw = QPushButton("🔗 Привязка Сканер ↔ Принтер")
-        self.btn_bind_hw.setFixedHeight(32)
-        self.btn_bind_hw.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_bind_hw.setStyleSheet(
-            f"QPushButton {{ background:{bg_card}; color:{text_main}; border:1px solid {border_card}; "
-            f"border-radius:6px; padding:4px 12px; font-size:13px; font-weight:600; }} "
-            f"QPushButton:hover {{ border-color:#3b82f6; color:#3b82f6; }}"
-        )
-        self.btn_bind_hw.clicked.connect(self._open_quick_bind_dialog)
-        h_lay.addWidget(self.btn_bind_hw)
-
-        self.btn_posts_login = QPushButton("👥 Посты / PIN")
-        self.btn_posts_login.setFixedHeight(32)
+        self.btn_posts_login = QPushButton("Операторы постов")
+        self.btn_posts_login.setFixedHeight(34)
         self.btn_posts_login.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_posts_login.setToolTip("Закрепить операторов (ФИО + PIN) за сканерами и принтерами на этом ПК")
-        self.btn_posts_login.setStyleSheet(
-            f"QPushButton {{ background:{bg_card}; color:{text_main}; border:1px solid {border_card}; "
-            f"border-radius:6px; padding:4px 12px; font-size:13px; font-weight:600; }} "
-            f"QPushButton:hover {{ border-color:#3b82f6; color:#3b82f6; }}"
-        )
         self.btn_posts_login.clicked.connect(self._open_posts_operators_dialog)
         h_lay.addWidget(self.btn_posts_login)
 
         # Оператор смены
-        self.lbl_operator_name = QLabel("👤 Оператор")
-        self.lbl_operator_name.setStyleSheet(f"color:{text_sub}; font-size:14px; font-weight:500;")
+        self.lbl_operator_name = QLabel("Нет активного поста")
+        self.lbl_operator_name.setObjectName("caption")
         h_lay.addWidget(self.lbl_operator_name)
 
         root.addWidget(header_card)
+
+        self.post_operator_banner = QFrame()
+        self.post_operator_banner.setObjectName("warningBanner")
+        banner_layout = QHBoxLayout(self.post_operator_banner)
+        banner_layout.setContentsMargins(12, 7, 12, 7)
+        icon = QLabel("⚠")
+        icon.setObjectName("bannerIcon")
+        banner_layout.addWidget(icon)
+        self.lbl_post_operator_warning = QLabel()
+        self.lbl_post_operator_warning.setObjectName("bannerLabel")
+        self.lbl_post_operator_warning.setTextFormat(Qt.PlainText)
+        self.lbl_post_operator_warning.setWordWrap(True)
+        banner_layout.addWidget(self.lbl_post_operator_warning, stretch=1)
+        self.btn_post_operator_warning = QPushButton("Операторы постов")
+        self.btn_post_operator_warning.setObjectName("bannerButton")
+        # В верхней строке есть эта же кнопка для навигации с клавиатуры.
+        self.btn_post_operator_warning.setFocusPolicy(Qt.NoFocus)
+        self.btn_post_operator_warning.clicked.connect(self._open_posts_operators_dialog)
+        banner_layout.addWidget(self.btn_post_operator_warning)
+        self.post_operator_banner.hide()
+        root.addWidget(self.post_operator_banner)
 
         # ---------------- 2. ПАНЕЛЬ ВЫБОРА И ПРОГРЕССА ПАРТИИ (СИНХРОНИЗАЦИЯ) ----------------
         self.batch_card = QFrame()
         self.batch_card.setObjectName("batchCard")
         batch_card = self.batch_card
         batch_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        batch_card.setStyleSheet(
-            f"QFrame#batchCard {{ background:{bg_card}; border-radius:10px; border:1px solid {border_card}; }}"
-        )
-        b_lay = QHBoxLayout(batch_card)
-        b_lay.setContentsMargins(16, 12, 16, 12)
-        b_lay.setSpacing(14)
+        batch_layout = QVBoxLayout(batch_card)
+        batch_layout.setContentsMargins(16, 10, 16, 10)
+        batch_layout.setSpacing(8)
+        b_lay = QHBoxLayout()
+        batch_layout.addLayout(b_lay)
+        b_lay.setSpacing(16)
         b_lay.setAlignment(Qt.AlignVCenter)
 
         # Левый блок: статус-бейдж + название заказа + детали
         batch_info_w = QWidget()
-        batch_info_w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        batch_info_w.setStyleSheet("background:transparent;")
         batch_info_col = QVBoxLayout(batch_info_w)
         batch_info_col.setContentsMargins(0, 0, 0, 0)
         batch_info_col.setSpacing(5)
@@ -212,53 +210,47 @@ class OperatorWindow(QWidget):
         title_row.setContentsMargins(0, 0, 0, 0)
         title_row.setSpacing(8)
 
-        self.lbl_batch_badge = QLabel("НЕТ ЗАКАЗА")
-        self.lbl_batch_badge.setFixedHeight(22)
+        self.lbl_batch_badge = QLabel("Ожидание")
+        self.lbl_batch_badge.setObjectName("batchBadge")
+        self.lbl_batch_badge.setFixedHeight(23)
         self.lbl_batch_badge.setAlignment(Qt.AlignCenter)
-        self.lbl_batch_badge.setStyleSheet(
-            f"background:{bg_subtle}; color:{text_sub}; border:1px solid {border_card}; "
-            "border-radius:6px; font-size:10px; font-weight:700; padding:0 8px; letter-spacing:0.6px;"
-        )
         title_row.addWidget(self.lbl_batch_badge, alignment=Qt.AlignVCenter)
 
-        self.lbl_batch_title = QLabel("Заказ / партия не выбрана")
-        self.lbl_batch_title.setStyleSheet(f"color:{text_main}; font-size:15px; font-weight:700; background:transparent;")
+        self.lbl_batch_title = QLabel("Заказ не выбран")
+        self.lbl_batch_title.setObjectName("batchTitle")
+        self.lbl_batch_title.setWordWrap(True)
+        self.lbl_batch_title.setTextFormat(Qt.PlainText)
         title_row.addWidget(self.lbl_batch_title, stretch=1, alignment=Qt.AlignVCenter)
         batch_info_col.addLayout(title_row)
 
-        self.lbl_batch_sub = QLabel("Нажмите «Выбрать заказ», чтобы загрузить марки с сервера")
-        self.lbl_batch_sub.setStyleSheet(f"color:{text_sub}; font-size:12px; background:transparent;")
+        self.lbl_batch_sub = QLabel("Заказ не назначен")
+        self.lbl_batch_sub.setObjectName("caption")
+        self.lbl_batch_sub.setWordWrap(True)
+        self.lbl_batch_sub.setTextFormat(Qt.PlainText)
         batch_info_col.addWidget(self.lbl_batch_sub)
         batch_info_w.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        b_lay.addWidget(batch_info_w, alignment=Qt.AlignVCenter)
-        b_lay.addStretch(1)
+        b_lay.addWidget(batch_info_w, stretch=2, alignment=Qt.AlignVCenter)
 
-        # Средний блок: широкая капсула прогресса (видна только когда заказ выбран)
+        # Прогресс виден только для выбранного заказа.
         self.batch_progress_widget = QFrame()
         self.batch_progress_widget.setObjectName("batchProgressBox")
         self.batch_progress_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.batch_progress_widget.setMinimumWidth(360)
-        prog_bg = "#e1e7ef" if is_lt else "#131820"
-        self.batch_progress_widget.setStyleSheet(
-            f"QFrame#batchProgressBox {{ background:{prog_bg}; border:1px solid {border_card}; border-radius:10px; }}"
-        )
+        self.batch_progress_widget.setMinimumWidth(250)
         self.batch_progress_col = QVBoxLayout(self.batch_progress_widget)
-        self.batch_progress_col.setContentsMargins(16, 9, 16, 10)
+        self.batch_progress_col.setContentsMargins(0, 0, 0, 0)
         self.batch_progress_col.setSpacing(7)
 
         prog_top = QHBoxLayout()
         prog_top.setContentsMargins(0, 0, 0, 0)
         prog_top.setSpacing(8)
-        self.lbl_batch_prog_cap = QLabel("Прогресс партии")
-        self.lbl_batch_prog_cap.setStyleSheet(f"color:{text_sub}; font-size:11px; font-weight:600; border:none; background:transparent;")
+        self.lbl_batch_prog_cap = QLabel("Товарных этикеток принято на печать")
+        self.lbl_batch_prog_cap.setObjectName("caption")
         prog_top.addWidget(self.lbl_batch_prog_cap)
         prog_top.addStretch(1)
 
         self.lbl_batch_counter = QLabel("0 / 0 шт. (0%)")
         self.lbl_batch_counter.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.lbl_batch_counter.setStyleSheet(
-            "color:#3b6ea5; font-size:12px; font-weight:700; font-family:Consolas,monospace; border:none; background:transparent;"
-        )
+        self.lbl_batch_counter.setObjectName("batchCounter")
         prog_top.addWidget(self.lbl_batch_counter)
         self.batch_progress_col.addLayout(prog_top)
 
@@ -267,53 +259,36 @@ class OperatorWindow(QWidget):
         self.batch_progress_bar.setValue(0)
         self.batch_progress_bar.setTextVisible(False)
         self.batch_progress_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.batch_progress_bar.setMinimumWidth(320)
-        self.batch_progress_bar.setFixedHeight(10)
-        track_col = "#dce3ec" if is_lt else "#1e293b"
-        self.batch_progress_bar.setStyleSheet(
-            f"QProgressBar {{ background:{track_col}; border-radius:5px; border:none; }} "
-            f"QProgressBar::chunk {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b6ea5, stop:1 #5a94d6); border-radius:5px; }}"
-        )
+        self.batch_progress_bar.setFixedHeight(8)
+        self.batch_progress_bar.setObjectName("batchProgress")
         self.batch_progress_col.addWidget(self.batch_progress_bar)
         self.batch_progress_widget.setVisible(False)
-        b_lay.addWidget(self.batch_progress_widget, stretch=3, alignment=Qt.AlignVCenter)
-        b_lay.addStretch(1)
+        b_lay.addWidget(self.batch_progress_widget, stretch=2, alignment=Qt.AlignVCenter)
+        b_lay.addSpacing(12)
 
         # Правый блок: сгруппированные кнопки управления заказом
-        btn_group = QHBoxLayout()
-        btn_group.setContentsMargins(0, 0, 0, 0)
-        btn_group.setSpacing(8)
-
-        self.btn_select_batch = QPushButton("📦 Выбрать заказ")
-        self.btn_select_batch.setProperty("primary", True)
-        self.btn_select_batch.setFixedHeight(36)
+        self.btn_select_batch = QPushButton("Выбрать заказ")
         self.btn_select_batch.setCursor(Qt.PointingHandCursor)
-        self.btn_select_batch.setStyleSheet(
-            "QPushButton { background:#3b6ea5; color:#ffffff; font-weight:700; font-size:13px; "
-            "padding:0 16px; border-radius:8px; border:none; } "
-            "QPushButton:hover { background:#2e5988; }"
-        )
         self.btn_select_batch.clicked.connect(self._open_batch_picker)
-        btn_group.addWidget(self.btn_select_batch)
 
-        self.btn_clear_batch = QPushButton("✕ Снять")
-        self.btn_clear_batch.setFixedHeight(36)
+        self.btn_clear_batch = QPushButton("Снять")
+        self.btn_clear_batch.setObjectName("clearBatch")
         self.btn_clear_batch.setToolTip("Снять выбранную партию и очистить активный заказ")
         self.btn_clear_batch.setCursor(Qt.PointingHandCursor)
-        self.btn_clear_batch.setStyleSheet(
-            f"QPushButton {{ background:{bg_subtle}; color:{text_sub}; border:1px solid {border_card}; "
-            f"border-radius:8px; font-weight:600; font-size:12px; padding:0 12px; }} "
-            f"QPushButton:hover {{ background:#ef4444; color:#ffffff; border-color:#ef4444; }}"
-        )
         self.btn_clear_batch.clicked.connect(lambda: self._clear_active_batch())
         self.btn_clear_batch.setVisible(False)
-        btn_group.addWidget(self.btn_clear_batch)
 
-        b_lay.addLayout(btn_group)
+        order_actions = QGridLayout()
+        order_actions.setHorizontalSpacing(8)
+        order_actions.setVerticalSpacing(6)
+        order_actions.addWidget(self.btn_select_batch, 0, 0)
+        order_actions.addWidget(self.btn_clear_batch, 0, 1)
+        b_lay.addLayout(order_actions)
 
         root.addWidget(batch_card)
         pallet_row = QHBoxLayout()
         self.pallet_status = QLabel()
+        self.pallet_status.setObjectName("caption")
         self.pallet_status.setWordWrap(True)
         pallet_row.addWidget(self.pallet_status, stretch=1)
         self.btn_pallet_settings = QPushButton("Настроить палеты")
@@ -322,33 +297,52 @@ class OperatorWindow(QWidget):
         self.btn_finish_pallet.clicked.connect(lambda: self._finish_pallet())
         self.btn_close_order = QPushButton("Закрыть партию")
         self.btn_close_order.clicked.connect(lambda: self._finish_pallet(close_batch=True))
+        self.btn_reopen_order = QPushButton("Вернуть партию")
+        self.btn_reopen_order.setProperty("primary", True)
+        self.btn_reopen_order.clicked.connect(self._reopen_batch)
+        self.btn_reopen_order.hide()
         history = QPushButton("История палет")
         history.clicked.connect(self._open_pallet_history)
-        for button in (self.btn_pallet_settings, self.btn_finish_pallet, self.btn_close_order, history):
-            pallet_row.addWidget(button)
-        root.addLayout(pallet_row)
+        order_actions.addWidget(self.btn_pallet_settings, 1, 0)
+        order_actions.addWidget(history, 1, 1)
+        self.btn_pallet_label = QPushButton("Принтер и этикетка палет")
+        self.btn_pallet_label.clicked.connect(self._configure_pallet_label)
+        self.btn_pallet_label.setToolTip("Отдельный принтер и формат этикетки для всех заказов на этом ПК")
+        pallet_row.addWidget(self.btn_pallet_label)
+        pallet_row.addWidget(self.btn_finish_pallet)
+        pallet_row.addWidget(self.btn_close_order)
+        pallet_row.addWidget(self.btn_reopen_order)
+        batch_layout.addLayout(pallet_row)
 
         # ---------------- 3. СТАТУС-БАННЕР И ВВОД ШТРИХКОДА ----------------
         self.status_card = QFrame()
         self.status_card.setObjectName("statusCard")
         self.status_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.status_card.setStyleSheet(
-            f"QFrame#statusCard {{ background:{bg_card}; border-radius:12px; border:2px solid #3b6ea5; }}"
-        )
         st_lay = QVBoxLayout(self.status_card)
-        st_lay.setContentsMargins(20, 16, 20, 16)
+        st_lay.setContentsMargins(16, 13, 16, 15)
         st_lay.setSpacing(10)
 
-        # Крупная статусная плашка (Ожидание сканирования / Ошибка без модальных окон)
-        self.lbl_status = QLabel("🟢 Ожидание сканирования / ручного ввода")
-        self.lbl_status.setAlignment(Qt.AlignCenter)
-        self.lbl_status.setStyleSheet("color:#3b6ea5; font-size:18px; font-weight:800; letter-spacing:0.5px;")
-        st_lay.addWidget(self.lbl_status)
-
-        self.lbl_status_sub = QLabel("Поднесите штрихкод товара к сканеру или введите цифры вручную")
-        self.lbl_status_sub.setAlignment(Qt.AlignCenter)
-        self.lbl_status_sub.setStyleSheet(f"color:{text_sub}; font-size:13px;")
-        st_lay.addWidget(self.lbl_status_sub)
+        status_row = QHBoxLayout()
+        status_row.setSpacing(12)
+        self.status_icon = QLabel("\ue8fe")
+        self.status_icon.setObjectName("scanIcon")
+        self.status_icon.setFixedSize(40, 40)
+        self.status_icon.setAlignment(Qt.AlignCenter)
+        status_row.addWidget(self.status_icon)
+        messages = QVBoxLayout()
+        messages.setSpacing(1)
+        self.lbl_status = QLabel("Ожидание сканирования")
+        self.lbl_status.setObjectName("scanTitle")
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setTextFormat(Qt.PlainText)
+        messages.addWidget(self.lbl_status)
+        self.lbl_status_sub = QLabel("Поднесите штрихкод товара к сканеру или введите его вручную")
+        self.lbl_status_sub.setObjectName("caption")
+        self.lbl_status_sub.setWordWrap(True)
+        self.lbl_status_sub.setTextFormat(Qt.PlainText)
+        messages.addWidget(self.lbl_status_sub)
+        status_row.addLayout(messages, stretch=1)
+        st_lay.addLayout(status_row)
 
         # Поле ввода штрихкода
         input_row = QHBoxLayout()
@@ -358,35 +352,21 @@ class OperatorWindow(QWidget):
         self.scan_input.setObjectName("scanInput")
         self.scan_input.setPlaceholderText("Ожидание сканирования / ручного ввода...")
         self.scan_input.setMinimumHeight(46)
-        self.scan_input.setStyleSheet(
-            f"QLineEdit#scanInput {{ background:{bg_subtle}; color:{text_main}; font-size:16px; font-weight:600; "
-            f"padding:8px 14px; border:1px solid {border_card}; border-radius:8px; font-family:Consolas,monospace; }} "
-            f"QLineEdit#scanInput:focus {{ border:2px solid #3b6ea5; background:{bg_card}; }} "
-            f"QLineEdit#scanInput:disabled {{ background:#e2e8f0; color:#94a3b8; border:1px solid #cbd5e1; }}"
-        )
         self.scan_input.returnPressed.connect(self._on_manual_enter)
         input_row.addWidget(self.scan_input, stretch=1)
 
-        self.btn_scan = QPushButton("🖨 Напечатать")
+        self.btn_scan = QPushButton("Напечатать")
+        self.btn_scan.setObjectName("printLabel")
         self.btn_scan.setProperty("primary", True)
         self.btn_scan.setMinimumHeight(46)
         self.btn_scan.setMinimumWidth(160)
-        self.btn_scan.setStyleSheet(
-            "QPushButton { background:#2e856e; color:#ffffff; font-size:15px; font-weight:700; border-radius:8px; } "
-            "QPushButton:hover { background:#246e53; }"
-        )
         self.btn_scan.clicked.connect(lambda: self.do_scan(mode="manual"))
         input_row.addWidget(self.btn_scan)
 
         # КНОПКА ПОВТОРА ПЕЧАТИ С ВЫПАДАЮЩИМ СПИСКОМ (1 / 3 / 5)
-        self.btn_reprint = QPushButton("🔄 Повтор печати ▾")
+        self.btn_reprint = QPushButton("Повтор печати ▾")
         self.btn_reprint.setMinimumHeight(46)
         self.btn_reprint.setFixedWidth(170)
-        self.btn_reprint.setStyleSheet(
-            f"QPushButton {{ background:{bg_subtle}; color:{text_main}; font-size:14px; font-weight:600; "
-            f"padding:6px 14px; border-radius:8px; border:1px solid {border_card}; }} "
-            f"QPushButton:hover {{ background:#cbd5e1; }}"
-        )
         self.btn_reprint.clicked.connect(self._show_reprint_menu)
         input_row.addWidget(self.btn_reprint)
 
@@ -402,26 +382,28 @@ class OperatorWindow(QWidget):
         self.last_card.setObjectName("lastCard")
         self.last_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         last_card = self.last_card
-        last_card.setStyleSheet(f"QFrame#lastCard {{ background:{bg_card}; border-radius:10px; border:1px solid {border_card}; }}")
         lc_lay = QVBoxLayout(last_card)
-        lc_lay.setContentsMargins(14, 12, 14, 12)
-        lc_lay.setSpacing(6)
+        lc_lay.setContentsMargins(16, 10, 16, 10)
+        lc_lay.setSpacing(3)
 
-        self.lc_title = QLabel("ПОСЛЕДНЯЯ НАПЕЧАТАННАЯ ЭТИКЕТКА")
-        lc_title = self.lc_title
-        lc_title.setStyleSheet(f"color:{text_sub}; font-size:12px; font-weight:700; letter-spacing:1px;")
-        lc_lay.addWidget(lc_title)
+        self.lc_title = QLabel("Последняя этикетка, принятая на печать")
+        self.lc_title.setObjectName("caption")
+        lc_lay.addWidget(self.lc_title)
 
-        self.lbl_last_product = QLabel("— пока нет напечатанных кодов —")
-        self.lbl_last_product.setStyleSheet(f"font-size:15px; font-weight:700; color:{text_main};")
+        self.lbl_last_product = QLabel("В этом сеансе пока нет отправленных этикеток")
+        self.lbl_last_product.setObjectName("sectionTitle")
+        self.lbl_last_product.setWordWrap(True)
+        self.lbl_last_product.setTextFormat(Qt.PlainText)
         lc_lay.addWidget(self.lbl_last_product)
 
-        self.lbl_last_details = QLabel("ШК: —  |  GTIN ЧЗ: —  |  SN: —")
-        self.lbl_last_details.setStyleSheet(f"font-family:Consolas,monospace; color:{text_sub}; font-size:13px;")
+        self.lbl_last_details = QLabel("GTIN: —  ·  Серийный номер: —")
+        self.lbl_last_details.setObjectName("codeDetail")
+        self.lbl_last_details.setTextFormat(Qt.PlainText)
         lc_lay.addWidget(self.lbl_last_details)
 
         self.lbl_last_dm = QLabel("DataMatrix: —")
-        self.lbl_last_dm.setStyleSheet("font-family:Consolas,monospace; color:#2e856e; font-size:12px;")
+        self.lbl_last_dm.setObjectName("codeDetail")
+        self.lbl_last_dm.setTextFormat(Qt.PlainText)
         self.lbl_last_dm.setWordWrap(True)
         lc_lay.addWidget(self.lbl_last_dm)
 
@@ -432,8 +414,6 @@ class OperatorWindow(QWidget):
         self.kpi_card.setObjectName("kpiCard")
         self.kpi_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         kpi_card = self.kpi_card
-        self.kpi_lbls = []
-        kpi_card.setStyleSheet(f"QFrame#kpiCard {{ background:{bg_card}; border-radius:10px; border:1px solid {border_card}; }}")
         kc_lay = QHBoxLayout(kpi_card)
         kc_lay.setContentsMargins(18, 12, 18, 12)
         kc_lay.setSpacing(16)
@@ -443,10 +423,10 @@ class OperatorWindow(QWidget):
             box.setSpacing(2)
             box.setAlignment(Qt.AlignVCenter)
             lbl = QLabel(label_text)
-            self.kpi_lbls.append(lbl)
-            lbl.setStyleSheet(f"color:{text_sub}; font-size:12px; font-weight:600; background:transparent;")
+            lbl.setObjectName("metricLabel")
             val = QLabel("0")
-            val.setStyleSheet(f"color:{color}; font-size:24px; font-weight:800; font-family:Consolas,monospace; background:transparent;")
+            val.setObjectName("metric")
+            val.setProperty("state", color)
             box.addStretch(1)
             box.addWidget(lbl)
             box.addWidget(val)
@@ -454,9 +434,9 @@ class OperatorWindow(QWidget):
             kc_lay.addLayout(box)
             return val
 
-        self.kpi_prints = _make_kpi("Напечатано", "#2e856e")
-        self.kpi_scans = _make_kpi("Сканов", "#3b6ea5")
-        self.kpi_errors = _make_kpi("Ошибок", "#c04d53")
+        self.kpi_prints = _make_kpi("Принято на печать", "ok")
+        self.kpi_scans = _make_kpi("Сканов", "accent")
+        self.kpi_errors = _make_kpi("Ошибок", "err")
 
         mid_row.addWidget(kpi_card, stretch=1)
         root.addLayout(mid_row)
@@ -464,53 +444,65 @@ class OperatorWindow(QWidget):
         # ---------------- 4.5. ТАБЛО АКТИВНЫХ ПОСТОВ (МУЛЬТИПОСТОВЫЙ РЕЖИМ) ----------------
         self.posts_panel = QFrame()
         self.posts_panel.setObjectName("postsPanel")
-        self.posts_panel.setStyleSheet(
-            f"QFrame#postsPanel {{ background:{bg_card}; border-radius:10px; border:1px solid {border_card}; }}"
-        )
         pp_lay = QVBoxLayout(self.posts_panel)
-        pp_lay.setContentsMargins(14, 10, 14, 10)
-        pp_lay.setSpacing(6)
+        pp_lay.setContentsMargins(1, 10, 1, 5)
+        pp_lay.setSpacing(8)
 
-        pp_hdr = QHBoxLayout()
-        pp_title = QLabel("👥 АКТИВНЫЕ ПОСТЫ НА ЭТОМ ПК (1 СКАНЕР = 1 ПРИНТЕР = 1 ОПЕРАТОР)")
-        pp_title.setStyleSheet(f"color:{text_sub}; font-size:11px; font-weight:700; letter-spacing:0.8px; border:none; background:transparent;")
-        pp_hdr.addWidget(pp_title)
-        pp_hdr.addStretch(1)
-        pp_lay.addLayout(pp_hdr)
+        self.posts_title = QLabel("Рабочие посты на этом ПК")
+        self.posts_title.setObjectName("sectionTitle")
+        self.posts_title.setIndent(15)
+        pp_lay.addWidget(self.posts_title)
 
         self.posts_table = QTableWidget(0, 5)
-        self.posts_table.setHorizontalHeaderLabels(["Пост / Сканер", "Оператор (ФИО)", "Принтер", "Напечатано", "Статус"])
+        self.posts_table.setHorizontalHeaderLabels(["Пост / сканер", "Оператор", "Принтер", "Принято на печать", "Статус"])
         p_hdr = self.posts_table.horizontalHeader()
+        p_hdr.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        p_hdr.setMinimumSectionSize(155)
+        p_hdr.setFixedHeight(34)
         p_hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         p_hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         p_hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         p_hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         p_hdr.setSectionResizeMode(4, QHeaderView.Stretch)
         self.posts_table.verticalHeader().setVisible(False)
+        self.posts_table.verticalHeader().setDefaultSectionSize(32)
+        self.posts_table.setShowGrid(False)
+        self.posts_table.setAlternatingRowColors(True)
         self.posts_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.posts_table.setMaximumHeight(135)
-        self.posts_table.setStyleSheet("border:none;")
+        self.posts_table.setItemDelegateForColumn(4, _PostStatusDelegate(self.posts_table))
         pp_lay.addWidget(self.posts_table)
         self.posts_panel.setVisible(False)
         root.addWidget(self.posts_panel)
 
         # ---------------- 5. ЛЕНТА ПОСЛЕДНИХ 5 НАПЕЧАТАННЫХ МАРОК ----------------
-        hist_head = QHBoxLayout()
-        self.hist_title = QLabel("ИСТОРИЯ ПОСЛЕДНИХ НАПЕЧАТАННЫХ МАРОК СМЕНЫ")
-        hist_title = self.hist_title
-        hist_title.setStyleSheet(f"color:{text_sub}; font-size:12px; font-weight:700; letter-spacing:1px;")
-        hist_head.addWidget(hist_title)
-        hist_head.addStretch(1)
-        root.addLayout(hist_head)
+        history_panel = QFrame()
+        history_panel.setObjectName("historyPanel")
+        history_layout = QVBoxLayout(history_panel)
+        history_layout.setContentsMargins(1, 10, 1, 5)
+        history_layout.setSpacing(8)
+        self.hist_title = QLabel("Принято на печать")
+        history_caption = QLabel("Последние 5 заданий сеанса")
+        history_caption.setObjectName("caption")
+        history_header = QHBoxLayout()
+        self.hist_title.setObjectName("sectionTitle")
+        self.hist_title.setIndent(15)
+        history_header.addWidget(self.hist_title)
+        history_header.addSpacing(6)
+        history_header.addWidget(history_caption)
+        history_header.addStretch()
+        history_layout.addLayout(history_header)
 
         self.history_table = QTableWidget(0, 5)
         self.history_table.setHorizontalHeaderLabels([
             "Время", "Штрихкод (ШК)", "GTIN ЧЗ", "Серийный номер (SN)", "Статус"
         ])
         h_hdr = self.history_table.horizontalHeader()
+        h_hdr.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        h_hdr.setMinimumSectionSize(135)
+        h_hdr.setFixedHeight(34)
         h_hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        h_hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        h_hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        h_hdr.setSectionResizeMode(1, QHeaderView.Stretch)
+        h_hdr.setSectionResizeMode(2, QHeaderView.Stretch)
         h_hdr.setSectionResizeMode(3, QHeaderView.Stretch)
         h_hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         self.history_table.verticalHeader().setVisible(False)
@@ -519,89 +511,52 @@ class OperatorWindow(QWidget):
         self.history_table.setShowGrid(False)
         self.history_table.setAlternatingRowColors(True)
         self.history_table.verticalHeader().setDefaultSectionSize(34)
-        self.history_table.setMinimumHeight(170)
-        self.history_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.history_table.setStyleSheet(
-            f"QTableWidget {{ background:{bg_card}; border-radius:10px; border:1px solid {border_card}; color:{text_main}; font-size:13px; }} "
-            f"QHeaderView::section {{ background:{bg_subtle}; color:{text_sub}; font-weight:700; border:none; border-bottom:1px solid {border_card}; padding:7px 10px; }}"
-        )
-        root.addWidget(self.history_table, stretch=1)
+        self.history_table.setMinimumHeight(90)
+        self.history_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        history_layout.addWidget(self.history_table, stretch=1)
+        root.addWidget(history_panel, stretch=1)
         self.apply_theme()
 
     # ==========================================================================
     # ДИНАМИЧЕСКИЙ СТАТУС ПРИНТЕРА И АВТО-БЛОКИРОВКА
     # ==========================================================================
     def _refresh_header_route(self):
-        """Проверяет реальный статус принтера и сканера: если принтер отключён — блокирует сканирование."""
+        """Ручная печать через готовый пост; поле доступно и для служебных сканов."""
         try:
-            is_lt = self._is_light
-            ok_bg = "#dfece6" if is_lt else "#11241d"
-            ok_fg = "#246e53" if is_lt else "#6ee7b7"
-            ok_bd = "#b3d9c9" if is_lt else "#2b5c49"
+            key, route, error = self._print_readiness()
+            manual_allowed = bool(key and not error)
+            legacy = self._legacy_enter_is_scan()
+            hid_allowed = legacy and not self._print_readiness("USB-HID")[2]
+            connected = self._printer_online(route, self._local_printer_inventory()) if manual_allowed else None
+            previously_ready = getattr(self, "_header_print_ready", False)
+            self._header_print_ready = manual_allowed or hid_allowed
 
-            err_bg = "#eedee0" if is_lt else "#24171a"
-            err_fg = "#9f3a44" if is_lt else "#e5989b"
-            err_bd = "#d6b0b5" if is_lt else "#6b343b"
-
-            # 1. Проверка статуса сканера
-            live_scanners = []
-            try:
-                from device_discovery import detect_local_scanners
-                live_scanners = detect_local_scanners(connected_only=True, force_refresh=False) or []
-            except Exception:
-                live_scanners = []
-
-            if hasattr(self, "lbl_op"):
-                self.lbl_op.setVisible(True)
-                sc_sig = (bool(live_scanners), live_scanners[0].get("name") if live_scanners else "", is_lt)
-                if getattr(self, "_last_sc_sig", None) != sc_sig:
-                    self._last_sc_sig = sc_sig
-                    if live_scanners:
-                        sc_name = live_scanners[0].get("name") or "Сканер: Готов"
-                        self.lbl_op.setText(f"📡 {sc_name}")
-                        self.lbl_op.setStyleSheet(
-                            f"background:{ok_bg}; color:{ok_fg}; font-size:13px; font-weight:700; "
-                            f"padding:0 12px; border-radius:8px; border:1px solid {ok_bd};"
-                        )
-                    else:
-                        self.lbl_op.setText("Сканер отключён")
-                        self.lbl_op.setStyleSheet(
-                            f"background:{err_bg}; color:{err_fg}; font-size:13px; font-weight:700; "
-                            f"padding:0 12px; border:1px solid {err_bd}; border-radius:8px;"
-                        )
-
-            # Статус относится к этому полю ввода, а не к соседним постам.
-            manual_pr = self._manual_printer_name
-            current_route = self._printer_for_input()
-            is_conn = bool(current_route.get("online"))
-            pr_name = current_route.get("printer_name", "")
-
-            if is_conn:
-                mode_tag = " · ручной ввод" if manual_pr else ""
-                self.lbl_printer.setText(f"🖨 {pr_name}{mode_tag} ▾")
-                self.lbl_printer.setStyleSheet(
-                    f"QPushButton {{ background:{ok_bg}; color:{ok_fg}; font-size:13px; font-weight:700; "
-                    f"padding:0 12px; border-radius:8px; border:1px solid {ok_bd}; }}"
-                )
-                if not self.scan_input.isEnabled():
-                    self.scan_input.setEnabled(True)
-                    self.scan_input.setPlaceholderText("Ожидание сканирования / ручного ввода...")
-                    self._show_status("ready", "🟢 Ожидание сканирования / ручного ввода", sub="Поднесите штрихкод товара к сканеру или введите цифры вручную")
+            # Не блокируем ввод бэйджа и поиск палеты из-за отсутствия допуска к печати.
+            self.scan_input.setEnabled(self.engine is not None)
+            self.btn_scan.setEnabled(manual_allowed)
+            if manual_allowed:
+                name = self._route_printer_name(route)
+                detail = f"Ручная печать: {key} → {name}"
+                if connected is False:
+                    detail += " · принтер отключён, задание останется в его очереди."
+                placeholder = "Введите ШК и нажмите «Напечатать»" if legacy else "Введите ШК товара"
             else:
-                self.lbl_printer.setText(f"{pr_name} · отключён ▾" if pr_name else "Принтер отключён ▾")
-                self.lbl_printer.setStyleSheet(
-                    f"QPushButton {{ background:{err_bg}; color:{err_fg}; font-size:13px; font-weight:700; "
-                    f"padding:0 12px; border-radius:8px; border:1px solid {err_bd}; }}"
-                )
-                has_target = bool(print_jobs.printer_target(current_route))
-                self.scan_input.setEnabled(has_target)
-                self.scan_input.setPlaceholderText(
-                    "Задания сохранятся в очереди" if has_target else "Выберите принтер для начала работы"
-                )
-        except Exception as e:
-            log.debug("_refresh_header_route: %s", e)
+                detail = error
+                placeholder = "Сканируйте на своём посту" if hid_allowed else error
+            hint = (detail + "\nEnter использует привязку USB-HID. Ручная печать — кнопкой «Напечатать»."
+                    if legacy else detail)
+            self.scan_input.setPlaceholderText(placeholder)
+            self.scan_input.setToolTip(hint)
+            self.btn_scan.setToolTip(detail)
+            if self._header_print_ready and not previously_ready:
+                self._show_status("ready", "Готов к обработке")
+        except Exception as exc:
+            log.debug("_refresh_header_route: %s", exc)
+
     def _poll_assigned_order(self):
         if self._assignment_inflight or not sync_mod.uses_assigned_orders(self.store):
+            return
+        if not sync_mod.get_master_address(self.store)[0]:
             return
         self._assignment_inflight = True
 
@@ -634,69 +589,25 @@ class OperatorWindow(QWidget):
         self._refresh_counter()
         self._refresh_posts_panel()
 
-    def _open_printer_select_menu(self):
-        """Позволяет оператору быстро выбрать принтер вручную или включить авто-режим по сканеру."""
-        menu = QMenu(self)
-        act_auto = menu.addAction("Авто для поля ввода")
-        act_auto.setCheckable(True)
-        act_auto.setChecked(not bool(getattr(self, "_manual_printer_name", "")))
-        act_auto.triggered.connect(lambda: self._set_manual_printer(""))
-        menu.addSeparator()
-
-        try:
-            from device_discovery import detect_local_printers
-            printers = detect_local_printers(connected_only=False, force_refresh=False) or []
-        except Exception:
-            printers = []
-
-        if not printers:
-            act_empty = menu.addAction("Принтеры не найдены")
-            act_empty.setEnabled(False)
-        else:
-            cur_m = str(getattr(self, "_manual_printer_name", "") or "").strip()
-            for pr in printers:
-                p_name = str(pr.get("name") or "").strip()
-                if not p_name:
-                    continue
-                st = "🟢" if pr.get("online") else "⚪"
-                act = menu.addAction(f"{st} {p_name}")
-                act.setCheckable(True)
-                act.setChecked(p_name == cur_m)
-                act.triggered.connect(lambda checked=False, name=p_name: self._set_manual_printer(name))
-
-        menu.exec(self.lbl_printer.mapToGlobal(self.lbl_printer.rect().bottomLeft()))
-        self.scan_input.setFocus()
-
-    def _set_manual_printer(self, printer_name: str):
-        chosen_printer = str(printer_name or "").strip()
-        try:
-            self.store.set_setting("operator_manual_printer", chosen_printer)
-        except Exception as exc:
-            self.toast.show_message(f"Не удалось сохранить принтер: {exc}", "err")
-            return
-        self._manual_printer_name = chosen_printer
-        self._refresh_header_route()
-        if self._manual_printer_name:
-            self.toast.show_message(f"Принтер для поля ввода: {self._manual_printer_name}", "ok")
-        else:
-            self.toast.show_message("Для поля ввода включён автоматический выбор", "ok")
-        self.scan_input.setFocus()
-
     # ==========================================================================
     # СИНХРОНИЗАЦИЯ И ВЫБОР ПАРТИИ ПРЯМО В ОКНЕ ОПЕРАТОРА
     # ==========================================================================
     def _open_batch_picker(self):
-        """Открывает диалог выбора партии кодов с сервера (через Мастер-ПК) с живым поиском."""
+        """Выбирает только локальные JSON-партии вне рабочего поста."""
+        if sync_mod.uses_assigned_orders(self.store):
+            self.toast.show_message("Рабочий ПК получает партии, назначенные ему на Мастер-ПК", "warn")
+            return
         dlg = QDialog(self)
-        dlg.setWindowTitle("Выбор партии / заказа с сервера")
+        dlg.setWindowTitle("Выбор локальной партии")
         dlg.resize(880, 520)
 
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(10)
 
-        hdr = QLabel("Выберите заказ с сервера для текущего рабочего места")
-        hdr.setStyleSheet("font-size:16px; font-weight:700;")
+        hdr = QLabel("Выберите локальную партию. Серверные партии назначаются в разделе «Партии и маркировка».")
+        hdr.setWordWrap(True)
+        hdr.setObjectName("sectionTitle")
         lay.addWidget(hdr)
 
         # Поле живого поиска по заказам
@@ -719,18 +630,13 @@ class OperatorWindow(QWidget):
         lay.addWidget(t, stretch=1)
 
         import socket
-        m_host, _ = sync_mod.get_master_address(self.store) if hasattr(sync_mod, "get_master_address") else ("", 8765)
-        if m_host and sync_mod.get_pc_role(self.store) != "master" and hasattr(sync_mod, "fetch_packages_via_http"):
-            try:
-                all_pkgs = sync_mod.fetch_packages_via_http(self.store) or []
-            except Exception:
-                all_pkgs = []
-            if not all_pkgs:
-                all_pkgs = sync_mod.list_available_json_packages(self.store, include_outbox=True, auto_query_server=False)
-        else:
-            all_pkgs = sync_mod.list_available_json_packages(self.store, include_outbox=False, auto_query_server=False)
-            if not all_pkgs:
-                all_pkgs = sync_mod.list_available_json_packages(self.store, include_outbox=True, auto_query_server=False)
+        all_pkgs = sync_mod.list_available_json_packages(
+            self.store, include_outbox=False, auto_query_server=False, include_server_batches=False
+        )
+        if not all_pkgs:
+            all_pkgs = sync_mod.list_available_json_packages(
+                self.store, include_outbox=True, auto_query_server=False, include_server_batches=False
+            )
 
         # Убираем дубликаты по (название партии, ШК), отдавая приоритет свежим
         seen_keys = set()
@@ -808,7 +714,7 @@ class OperatorWindow(QWidget):
 
         btn_apply = QPushButton("Загрузить выбранную партию")
         btn_apply.setProperty("primary", True)
-        btn_apply.setStyleSheet("background:#3b6ea5; color:#ffffff; font-weight:700; padding:6px 16px; border-radius:6px;")
+        btn_apply.setProperty("primary", True)
         btn_row.addWidget(btn_apply)
         lay.addLayout(btn_row)
 
@@ -820,15 +726,17 @@ class OperatorWindow(QWidget):
             chosen = t.item(idx, 0).data(Qt.UserRole) if t.item(idx, 0) else None
             if not chosen:
                 return
-            pt = self.store.current_point or "T-01"
-            m_host, _ = sync_mod.get_master_address(self.store) if hasattr(sync_mod, "get_master_address") else ("", 8765)
-            if m_host and sync_mod.get_pc_role(self.store) != "master" and chosen.get("filename") and hasattr(sync_mod, "claim_package_via_http"):
-                res = sync_mod.claim_package_via_http(self.store, chosen.get("file_name") or chosen.get("filename"), point_id=pt)
-            else:
-                res = sync_mod.claim_and_import_json_package(self.store, Path(chosen["path"]), point_id=pt)
+            pt = self.store.current_point
+            if not pt:
+                self.toast.show_message("Сначала назначьте этому ПК точку.", "warn")
+                return
+            if sync_mod.uses_assigned_orders(self.store):
+                dlg.reject()
+                return
+            res = sync_mod.claim_and_import_json_package(self.store, Path(chosen["path"]), point_id=pt)
             if res.get("ok"):
-                tpl_code = str(res.get("template_code") or chosen.get("template_code") or "").strip()
-                tpl_name = str(res.get("template_name") or chosen.get("template_name") or "").strip()
+                tpl_code = str(res.get("template_code") or "").strip()
+                tpl_name = str(res.get("template_name") or "").strip()
                 msg_tpl = f" (шаблон: {tpl_name})" if tpl_name else ""
                 self.toast.show_message(f"Партия «{chosen['batch_title']}» загружена{msg_tpl}!", "ok")
                 self._active_batch_info = {
@@ -918,22 +826,24 @@ class OperatorWindow(QWidget):
 
         def _set_empty_state():
             self._refresh_pallet_status()
-            self.lbl_batch_title.setText("Заказ / партия не выбрана")
-            self.lbl_batch_sub.setText("Ожидание партии от старшего смены" if managed else
-                                       "Нажмите «Выбрать заказ», чтобы загрузить марки с сервера")
+            signature = ("empty", managed, self._is_light, bool(managed and sync_mod.get_master_address(self.store)[0]))
+            if getattr(self, "_batch_view_signature", None) == signature:
+                return
+            self._batch_view_signature = signature
+            self.lbl_batch_title.setText("Заказ не выбран")
+            if managed:
+                hint = ("Ожидание назначения с Мастер-ПК" if sync_mod.get_master_address(self.store)[0] else
+                        "Укажите адрес Мастер-ПК в разделе «Синхронизация»")
+            else:
+                hint = "Выберите локальную партию или назначьте серверную в разделе «Партии и маркировка»"
+            self.lbl_batch_sub.setText(hint)
             self.lbl_batch_counter.setText("0 / 0 шт. (0%)")
             self.batch_progress_bar.setValue(0)
             if hasattr(self, "lbl_batch_badge"):
-                self.lbl_batch_badge.setText("НЕТ ЗАКАЗА")
-                bg_s = "#e6eaef" if self._is_light else "#0f172a"
-                fg_s = "#5a6778" if self._is_light else "#8b97a6"
-                bd_s = "#cfd6e0" if self._is_light else "#2a3542"
-                self.lbl_batch_badge.setStyleSheet(
-                    f"background:{bg_s}; color:{fg_s}; border:1px solid {bd_s}; "
-                    "border-radius:6px; font-size:10px; font-weight:700; padding:0 8px; letter-spacing:0.6px;"
-                )
+                self.lbl_batch_badge.setText("Ожидание")
+                set_state(self.lbl_batch_badge, "empty")
             if hasattr(self, "btn_select_batch"):
-                self.btn_select_batch.setText("📦 Выбрать заказ")
+                self.btn_select_batch.setText("Выбрать заказ")
             if hasattr(self, "btn_clear_batch"):
                 self.btn_clear_batch.setVisible(False)
             if hasattr(self, "batch_progress_widget"):
@@ -947,25 +857,38 @@ class OperatorWindow(QWidget):
         shk = self._active_batch_info.get("shk", "")
         free_cnt = 0
         total_cnt = 0
+        printed_cnt = 0
 
         try:
             with db.get_conn() as conn:
-                package_id = self.store.get_setting("active_package_id")
+                saved = conn.execute("SELECT value FROM meta WHERE key='active_package_id'").fetchone()
+                package_id = (saved[0] or "") if saved else ""
                 gtin = self._active_batch_info.get("gtin") or ""
-                r = conn.execute(
-                    "SELECT COUNT(*) AS total, SUM(CASE WHEN used=0 THEN 1 ELSE 0 END) AS free "
-                    "FROM pool_codes WHERE ((? != '' AND package_id = ?) OR (? = '' AND import_batch = ?)) "
-                    "AND (? != '' OR ? = '' OR LTRIM(TRIM(gtin), '0') = ?)",
-                    (package_id or "", package_id, package_id or "", title,
-                     package_id or "", gtin, gtin.lstrip("0")),
-                ).fetchone()
+                # 'used' reserves a product code before dispatch; it does not mark it printed.
+                # Pallet labels and reprints are queue-only copies and never mark pool stock.
+                base = ("SELECT COUNT(*) AS total, SUM(used=0) AS free, "
+                        "SUM(printed=1) AS printed FROM pool_codes WHERE ")
+                if package_id:
+                    r = conn.execute(base + "package_id=?", (package_id,)).fetchone()
+                elif gtin:
+                    r = conn.execute(base + "import_batch=? AND LTRIM(TRIM(gtin),'0')=?",
+                                     (title, gtin.lstrip("0"))).fetchone()
+                else:
+                    r = conn.execute(base + "import_batch=?", (title,)).fetchone()
                 if r:
                     total_cnt = r["total"] or 0
                     free_cnt = r["free"] or 0
-        except Exception:
-            pass
+                    printed_cnt = r["printed"] or 0
+        except Exception as exc:
+            log.debug("Не удалось обновить остатки партии: %s", exc)
+            self._batch_view_signature = None
+            self.lbl_batch_sub.setText("Остатки временно недоступны. Назначение сохранено.")
+            return
 
-        if total_cnt == 0 and not managed:
+        current_key = aggregation.batch_key(self.store.current_point or "", title, package_id, gtin)
+        state = aggregation.batch_state(current_key)
+        closed = bool(state and state["closed_at"])
+        if total_cnt == 0 and not managed and not closed:
             self._active_batch_info = None
             try:
                 self.store.set_setting("active_batch_name", "")
@@ -977,34 +900,32 @@ class OperatorWindow(QWidget):
             _set_empty_state()
             return
 
-        used_cnt = total_cnt - free_cnt
-        percent = int((used_cnt / total_cnt) * 100) if total_cnt > 0 else 0
+        percent_tenths = printed_cnt * 1000 // total_cnt if total_cnt else 0
+        percent = percent_tenths // 10
+        progress_pct = f"{percent_tenths / 10:g}".replace(".", ",")
+        self._refresh_pallet_status(free_cnt, key=current_key, state=state)
+        template_name = self.store.get_setting("active_batch_template_name") or ""
+        template_error = self.store.get_setting("assigned_template_error") or "" if managed else ""
+        signature = (title, shk, free_cnt, total_cnt, printed_cnt, managed, closed, self._is_light,
+                     template_name, template_error)
+        if getattr(self, "_batch_view_signature", None) == signature:
+            return
+        self._batch_view_signature = signature
 
         if hasattr(self, "lbl_batch_badge"):
-            self.lbl_batch_badge.setText("● АКТИВНЫЙ ЗАКАЗ")
-            if self._is_light:
-                self.lbl_batch_badge.setStyleSheet(
-                    "background:#dbeafe; color:#1e40af; border:1px solid #93c5fd; "
-                    "border-radius:6px; font-size:10px; font-weight:700; padding:0 8px; letter-spacing:0.6px;"
-                )
-            else:
-                self.lbl_batch_badge.setStyleSheet(
-                    "background:#172554; color:#60a5fa; border:1px solid #1d4ed8; "
-                    "border-radius:6px; font-size:10px; font-weight:700; padding:0 8px; letter-spacing:0.6px;"
-                )
+            self.lbl_batch_badge.setText("Партия закрыта" if closed else "Активный заказ")
+            set_state(self.lbl_batch_badge, "empty" if closed else "active")
 
         pretty_title = title.replace("_", " ")
         self.lbl_batch_title.setText(pretty_title)
         shk_part = f"ШК: {shk}  ·  " if shk else ""
-        self.lbl_batch_sub.setText(
-            f"{shk_part}Осталось: {free_cnt} шт.  ·  Обработано: {used_cnt} шт."
-        )
-        self.lbl_batch_counter.setText(f"{used_cnt} / {total_cnt} шт. ({percent}%)")
+        template_part = f"  ·  Шаблон: {template_name}" if template_name else ""
+        self.lbl_batch_sub.setText(template_error or f"{shk_part}Свободно кодов: {free_cnt} шт.{template_part}")
+        self.lbl_batch_counter.setText(f"{printed_cnt} / {total_cnt} шт. ({progress_pct}%)")
         self.batch_progress_bar.setValue(percent)
-        self._refresh_pallet_status(free_cnt)
 
         if hasattr(self, "btn_select_batch"):
-            self.btn_select_batch.setText("📦 Сменить заказ")
+            self.btn_select_batch.setText("Сменить заказ")
         if hasattr(self, "btn_clear_batch"):
             self.btn_clear_batch.setVisible(not managed)
         if hasattr(self, "batch_progress_widget"):
@@ -1014,82 +935,199 @@ class OperatorWindow(QWidget):
     # ==========================================================================
     def _pallet_batch_key(self):
         name = self.store.get_setting("active_batch_name") or ""
-        if not name:
+        if not name or not self.store.current_point:
             return ""
         return aggregation.batch_key(
-            self.store.current_point or "T-01", name, self.store.get_setting("active_package_id") or "",
+            self.store.current_point, name, self.store.get_setting("active_package_id") or "",
             self.store.get_setting("active_batch_gtin") or "",
         )
 
-    def _refresh_pallet_status(self, free_codes=None):
-        key = self._pallet_batch_key() if self._active_batch_info else ""
-        state = aggregation.batch_state(key) if key else None
+    def _refresh_pallet_status(self, free_codes=None, *, key="", state=None):
+        can_close = bool(state and not state["closed_at"] and not state["pending"])
+        pallet_error = self._pallet_print_error(state) if can_close and state["quantity"] else ""
+        signature = (key, free_codes, pallet_error, () if state is None else (
+            state["closed_at"], state["quantity"], state["capacity"], state["pending"]
+        ))
+        if getattr(self, "_pallet_view_signature", None) == signature:
+            return
+        self._pallet_view_signature = signature
         active = bool(key and not (state and state["closed_at"]))
         self.btn_pallet_settings.setVisible(active)
         self.btn_finish_pallet.setVisible(bool(active and state))
         self.btn_close_order.setVisible(bool(active and state))
-        self.btn_finish_pallet.setEnabled(bool(state and state["quantity"] and not state["pending"]))
-        self.btn_close_order.setEnabled(bool(state and not state["pending"]))
-        suggestion = bool(state and free_codes == 0 and state["quantity"] and not state["pending"])
+        self.btn_reopen_order.setVisible(bool(state and state["closed_at"]))
+        self.btn_finish_pallet.setEnabled(bool(can_close and state["quantity"] and not pallet_error))
+        self.btn_close_order.setEnabled(can_close and not pallet_error)
+        self.btn_finish_pallet.setToolTip(pallet_error)
+        self.btn_close_order.setToolTip(pallet_error)
+        suggestion = bool(can_close and free_codes == 0 and state["quantity"] and not pallet_error)
         self.btn_finish_pallet.setText(f"Закончить паллет ({state['quantity']} шт.)" if suggestion else "Закончить паллет")
+        self.pallet_status.setVisible(bool(state))
         if not state:
             self.pallet_status.clear()
         elif state["closed_at"]:
-            self.pallet_status.setText("Партия закрыта.")
+            self.pallet_status.setText("Печать приостановлена. Закрытые палеты сохранены.")
         elif state["pending"]:
-            self.pallet_status.setText(f"На палете {state['quantity']} из {state['capacity']}. "
+            self.pallet_status.setText(f"Общая палета: {state['quantity']} из {state['capacity']}. "
                                        f"Товарных заданий в работе или с ошибкой: {state['pending']}.")
+        elif pallet_error:
+            self.pallet_status.setText(f"Общая палета: {state['quantity']} из {state['capacity']} шт. {pallet_error}")
         elif free_codes == 0 and state["quantity"]:
             self.pallet_status.setText(f"Коды партии закончились. Закончите паллет на {state['quantity']} шт.")
         else:
-            self.pallet_status.setText(f"На текущем палете {state['quantity']} из {state['capacity']} шт.")
+            self.pallet_status.setText(f"Общая палета: {state['quantity']} из {state['capacity']} шт.")
+
+    def _pallet_label_point(self):
+        return str(self.store.current_point or "").strip()
+
+    def _configure_pallet_label(self):
+        from PySide6.QtGui import QPixmap
+        from PySide6.QtWidgets import QCheckBox, QDialogButtonBox, QDoubleSpinBox, QFormLayout
+        from device_discovery import detect_local_printers
+
+        point = self._pallet_label_point()
+        if not point:
+            QMessageBox.warning(self, "Принтер палет", "Сначала назначьте точку для этого ПК.")
+            return
+        key = self._pallet_batch_key()
+        state = aggregation.batch_state(key) if key else None
+        previous = aggregation.label_profile(point) or (json.loads(state["printer_json"]) if state else {})
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Принтер и этикетка палет")
+        layout = QFormLayout(dialog)
+        hint = QLabel("Один принтер палетных этикеток для всех операторов на этом ПК. Настройки действуют на следующие этикетки.", dialog)
+        hint.setWordWrap(True)
+        layout.addRow(hint)
+        devices = QComboBox(dialog)
+        devices.addItem("Выберите отдельный принтер", None)
+        for printer in detect_local_printers(connected_only=False):
+            if printer.get("name"):
+                devices.addItem(printer["name"], printer)
+        saved = previous.get("printer_name") or ""
+        for index in range(1, devices.count()):
+            if devices.itemData(index)["name"].casefold() == saved.casefold():
+                devices.setCurrentIndex(index)
+                break
+        else:
+            if saved:
+                devices.addItem(f"{saved} (не найден в Windows)", {"name": saved, "lang": previous.get("printer_lang")})
+                devices.setCurrentIndex(devices.count() - 1)
+        layout.addRow("Принтер палетных этикеток", devices)
+
+        dimensions = []
+        for title, field, default, bounds in (
+            ("Ширина", "label_width_mm", 58, (30, 210)), ("Высота", "label_height_mm", 40, (20, 297)),
+        ):
+            spin = QDoubleSpinBox(dialog)
+            spin.setRange(*bounds)
+            spin.setSuffix(" мм")
+            spin.setValue(previous.get(field) or default)
+            layout.addRow(title, spin)
+            dimensions.append(spin)
+        dpi = QComboBox(dialog)
+        resolutions = sorted({203, 300, 600, int(previous.get("dpi") or 203)})
+        for resolution in resolutions:
+            dpi.addItem(str(resolution), resolution)
+        dpi.setCurrentIndex(dpi.findData(int(previous.get("dpi") or 203)))
+        layout.addRow("Разрешение (dpi)", dpi)
+        show_order = QCheckBox("Показывать название заказа", dialog)
+        show_order.setChecked(previous.get("show_order", True))
+        show_barcode = QCheckBox("Печатать штрихкод для поиска палеты", dialog)
+        show_barcode.setChecked(previous.get("show_barcode", True))
+        layout.addRow(show_order)
+        layout.addRow(show_barcode)
+        preview = QLabel(dialog)
+        preview.setWordWrap(True)
+        preview.setAlignment(Qt.AlignCenter)
+        preview.setMinimumSize(290, 145)
+        layout.addRow("Предпросмотр", preview)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("Сохранить")
+        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
+        layout.addRow(buttons)
+
+        def config():
+            device = devices.currentData() or {}
+            return {"printer_name": device.get("name", ""), "printer_lang": device.get("lang") or "auto",
+                    "label_width_mm": dimensions[0].value(), "label_height_mm": dimensions[1].value(),
+                    "dpi": dpi.currentData(), "show_order": show_order.isChecked(),
+                    "show_barcode": show_barcode.isChecked(), "dedicated": True}
+
+        def redraw(*_):
+            cfg = config()
+            try:
+                img = aggregation.label_image(
+                    "90000000000000000001",
+                    {"w": cfg["label_width_mm"], "h": cfg["label_height_mm"], "dpi": cfg["dpi"]},
+                    {"number": 12, "quantity": 48, "batch": state["name"] if state else "Пример заказа",
+                     "show_order": cfg["show_order"], "show_barcode": cfg["show_barcode"]},
+                )
+            except ValueError as exc:
+                preview.setText(str(exc))
+                buttons.button(QDialogButtonBox.Save).setEnabled(False)
+            else:
+                preview.setPixmap(QPixmap.fromImage(img).scaled(290, 145, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                buttons.button(QDialogButtonBox.Save).setEnabled(bool(cfg["printer_name"]))
+
+        def save():
+            cfg = config()
+            owners = self.engine.printer_binding_conflicts(cfg) if self.engine else []
+            if owners:
+                QMessageBox.warning(dialog, "Принтер занят", self._reserved_printer_message(cfg["printer_name"], owners))
+                return
+            if point != self._pallet_label_point():
+                QMessageBox.warning(dialog, "Точка изменилась", "Откройте настройки для новой точки.")
+                dialog.reject()
+                return
+            aggregation.save_label_profile(point, cfg)
+            dialog.accept()
+
+        for widget in dimensions:
+            widget.valueChanged.connect(redraw)
+        dpi.currentIndexChanged.connect(redraw)
+        devices.currentIndexChanged.connect(redraw)
+        show_order.toggled.connect(redraw)
+        show_barcode.toggled.connect(redraw)
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(save)
+        redraw()
+        if dialog.exec() == QDialog.Accepted:
+            self.toast.show_message("Принтер и этикетка палет сохранены", "ok")
+        dialog.deleteLater()
 
     def _configure_pallets(self):
         from PySide6.QtWidgets import QDialogButtonBox, QFormLayout, QSpinBox
-        from device_discovery import detect_local_printers
 
         key = self._pallet_batch_key()
         if not key:
             return
+        point = self._pallet_label_point()
         state = aggregation.batch_state(key)
+        profile = aggregation.label_profile(point)
+        if not profile and not state:
+            self._configure_pallet_label()
+            profile = aggregation.label_profile(point)
+            if not profile or self._pallet_batch_key() != key:
+                return
+        config = profile or json.loads(state["printer_json"])
         dialog = QDialog(self)
-        dialog.setWindowTitle("Настройки палет текущей партии")
+        dialog.setWindowTitle("Общая палета текущего заказа")
         layout = QFormLayout(dialog)
         capacity = QSpinBox(dialog)
         capacity.setRange(1, 999999)
         capacity.setValue(state["capacity"] if state else int(self.store.get_setting("last_pallet_capacity") or 100))
-        devices = QComboBox(dialog)
-        devices.addItem("Выберите принтер", None)
-        for printer in detect_local_printers(connected_only=False):
-            if printer.get("name"):
-                devices.addItem(printer["name"], printer)
-        if state:
-            previous = json.loads(state["printer_json"])
-            for index in range(1, devices.count()):
-                if devices.itemData(index).get("name") == previous.get("printer_name"):
-                    devices.setCurrentIndex(index)
-                    break
         layout.addRow("Товаров на палете", capacity)
-        layout.addRow("Принтер общей этикетки", devices)
-        layout.addRow(QLabel("Учёт начнётся со следующих принятых сканов."))
+        hint = QLabel("Все операторы этого заказа на данном ПК пополняют одну палету. "
+                      "В учёт идут следующие товарные этикетки, принятые на печать.", dialog)
+        hint.setWordWrap(True)
+        layout.addRow(hint)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
         layout.addRow(buttons)
         buttons.rejected.connect(dialog.reject)
         buttons.accepted.connect(dialog.accept)
-        if dialog.exec() != QDialog.Accepted:
+        if dialog.exec() != QDialog.Accepted or self._pallet_batch_key() != key:
             return
-        selected = devices.currentData()
-        if not selected:
-            QMessageBox.warning(self, "Настройки палет", "Выберите принтер.")
-            return
-        defaults = self._printer_for_input()
-        config = {
-            "printer_name": selected["name"],
-            "printer_lang": selected.get("lang") or "auto",
-        }
-        for key_name in ("label_width_mm", "label_height_mm", "dpi"):
-            if defaults.get(key_name):
-                config[key_name] = defaults[key_name]
         try:
             aggregation.configure(key, self.store.get_setting("active_batch_name"), capacity.value(), config)
             self.store.set_setting("last_pallet_capacity", capacity.value())
@@ -1097,7 +1135,17 @@ class OperatorWindow(QWidget):
             QMessageBox.warning(self, "Настройки палет", str(exc))
         self._refresh_batch_progress()
 
+    def _pallet_print_error(self, state):
+        if self.engine is None:
+            return "Очередь печати недоступна."
+        try:
+            config = aggregation.label_profile(self._pallet_label_point()) or json.loads(state["printer_json"])
+        except (ValueError, TypeError):
+            return "Не удалось загрузить настройки принтера палетных этикеток."
+        return self.engine.pallet_readiness(config)
+
     def _finish_pallet(self, *, close_batch=False):
+        point = self._pallet_label_point()
         key = self._pallet_batch_key()
         state = aggregation.batch_state(key) if key else None
         if not state:
@@ -1106,22 +1154,44 @@ class OperatorWindow(QWidget):
         quantity = state["quantity"]
         if not quantity and not close_batch:
             return
+        error = self._pallet_print_error(state) if quantity else ""
+        if error:
+            self.toast.show_message(error, "warn")
+            return
         message = f"Поставить общую этикетку на {quantity} шт. в очередь?" if quantity else "Закрыть текущую партию?"
         if quantity and close_batch:
             message = f"Поставить общую этикетку на {quantity} шт. в очередь и закрыть партию?"
         if QMessageBox.question(self, title, message, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
+        if point != self._pallet_label_point() or key != self._pallet_batch_key():
+            self.toast.show_message("Текущая партия изменилась. Проверьте её и повторите.", "warn")
+            return
+        error = self._pallet_print_error(state) if quantity else ""
+        if error:
+            self.toast.show_message(error, "warn")
+            self._refresh_batch_progress()
+            return
         try:
-            aggregation.finish_pallet(key, self.store.current_point, close_batch=close_batch,
+            aggregation.finish_pallet(key, point, close_batch=close_batch,
                                       expected=(state["pallet_code"], quantity))
         except ValueError as exc:
             QMessageBox.warning(self, title, str(exc))
             self._refresh_batch_progress()
             return
-        if close_batch:
-            self._clear_active_batch(release=False)
-        if self.engine:
+        if self.engine and quantity:
             self.engine.pump_print_queue()
+        self._refresh_batch_progress()
+
+    def _reopen_batch(self):
+        key = self._pallet_batch_key()
+        if not key:
+            return
+        try:
+            aggregation.reopen_batch(key)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Вернуть партию", str(exc))
+        else:
+            self.toast.show_message("Партия открыта для продолжения печати", "ok")
         self._refresh_batch_progress()
 
     def _open_pallet_history(self, initial_search=""):
@@ -1180,51 +1250,66 @@ class OperatorWindow(QWidget):
         dialog.exec()
         dialog.deleteLater()
 
-    def _printer_for_input(self, scanner_key=None):
-        import printer
-        from workstation_engine import find_windows_printer, resolve_bound_printer_for_scan
+    @staticmethod
+    def _local_printer_inventory():
+        from device_discovery import detect_local_printers
+        try:
+            printers = detect_local_printers(connected_only=False, force_refresh=False) or []
+            return {str(pr["name"]).strip().casefold(): pr for pr in printers if str(pr.get("name") or "").strip()}
+        except Exception as exc:
+            log.debug("Не удалось прочитать список принтеров: %s", exc)
+            return {}
 
-        pair = self.engine.get_scanner_pair(scanner_key) if scanner_key and self.engine else None
-        chosen = self._manual_printer_name if not scanner_key else ""
-        name = chosen or (pair.printer_name if pair else resolve_bound_printer_for_scan(scanner_key or "USB-HID"))
-        ip = pair.printer_ip if pair else ""
-        config = load_config()
-        point = self.store.current_point or "T-01"
-        if name or ip:
-            config.update((config.get("printers") or {}).get(point) or {})
-            device = find_windows_printer(name) if name and not ip else None
-            lang = (
-                pair.printer_lang if pair and pair.printer_lang != "auto"
-                else (device or {}).get("lang") or detect_language(name)
-            )
-            config.update(
-                printer_name=name, name=name, printer_ip=ip, ip=ip, printer_lang=lang, lang=lang,
-                connected=bool(ip or (device and device.get("online"))),
-                online=bool(ip or (device and device.get("online"))),
-            )
-            if pair:
-                config.update(printer_port=pair.printer_port, port=pair.printer_port)
-        elif scanner_key and (
-            scanner_key.upper() != "USB-HID" or (
-                self.engine and any(
-                    post.enabled and post.scanner_port.strip().upper() != "USB-HID"
-                    for post in self.engine.pairs.values()
-                )
-            )
-        ):
-            config.update(printer_name="", name="", printer_ip="", ip="", connected=False, online=False)
-        else:
-            get_point_printer = getattr(printer, "_orig_get_printer_for_point", printer.get_printer_for_point)
-            config = get_point_printer(config, point)
-        config["_fixed_printer"] = True
-        return config
+    @staticmethod
+    def _route_printer_name(route):
+        name = str(route.get("printer_name") or route.get("name") or "").strip()
+        ip = str(route.get("printer_ip") or route.get("ip") or "").strip()
+        if ip:
+            port = route.get("printer_port") or route.get("port") or 9100
+            return f"{name} ({ip}:{port})" if name else f"{ip}:{port}"
+        return name
+
+    @staticmethod
+    def _printer_online(route, inventory):
+        if route.get("_route_error"):
+            return False
+        if route.get("printer_ip") or route.get("ip"):
+            # Без подключения к TCP-принтеру известно только его назначение.
+            return None
+        name = str(route.get("printer_name") or route.get("name") or "").strip().casefold()
+        return bool((inventory.get(name) or {}).get("online"))
+
+    @staticmethod
+    def _reserved_printer_message(name, owners):
+        return f"Принтер «{name}» уже закреплён за постом: {', '.join(owners)}."
+
+    def _print_readiness(self, scanner_key=None):
+        if self.engine is None:
+            return "", {}, "Очередь печати недоступна."
+        return self.engine.print_readiness(scanner_key)
+
+    def _legacy_keyboard_input(self):
+        raw = getattr(self, "hid_scanners", None)
+        return not (raw and (raw.enrolled or raw.failed))
+
+    def _legacy_enter_is_scan(self):
+        return self._legacy_keyboard_input() and self.engine is not None and bool(self.engine.printer_routes())
+
+    def refresh_point_label(self):
+        name, tooltip = sync_mod.point_display(self.store)
+        self.lbl_point.setText(name)
+        self.lbl_point.setToolTip(f"<qt>{escape(tooltip)}</qt>")
 
     def _on_manual_enter(self):
         raw = getattr(self, "hid_scanners", None)
         if raw and raw.enrolled and raw.failed:
-            self._show_status("error", "Ввод по Enter недоступен", sub="Для ручного ввода используйте кнопку обработки.")
+            self._show_status("error", "Ввод по Enter недоступен", sub="Для ручного ввода нажмите «Напечатать».")
             return
-        self.do_scan(mode="manual")
+        if self._legacy_enter_is_scan():
+            # Даже медленный USB-HID в клавиатурном режиме нельзя считать ручной печатью.
+            self.do_scan(mode="auto", scanner_key="USB-HID")
+        else:
+            self.do_scan(mode="manual")
 
     def _submit_hid_barcode(self, barcode, scanner_key):
         if self.engine:
@@ -1232,17 +1317,41 @@ class OperatorWindow(QWidget):
             if pair:
                 self.engine.handle_incoming_scan(pair.pair_id, barcode)
 
+    def _restore_scan_focus(self, after=None):
+        """Возвращаем каретку в активном окне, не забирая фокус у другого ввода."""
+        if (not self.scan_input.isVisible() or not self.scan_input.isEnabled()
+                or QApplication.activeWindow() is not self.window()
+                or QApplication.activeModalWidget() is not None
+                or QApplication.activePopupWidget() is not None):
+            return
+        if QApplication.focusWidget() in (None, self, after):
+            self.scan_input.setFocus(Qt.OtherFocusReason)
+
     def do_scan(self, mode="auto", scanner_key=None):
         barcode = self.scan_input.text().strip()
         self.scan_input.clear()
+        self._restore_scan_focus(after=self.btn_scan)
         if not barcode:
             return
         if self.engine is None:
             self._show_status("error", "Очередь печати недоступна")
             return
 
-        key = scanner_key or ("Ручной ввод" if mode == "manual" else "USB-HID")
-        result = self.engine.submit_scan(barcode, key, self._printer_for_input(scanner_key))
+        physical_key = scanner_key or (None if mode == "manual" else "USB-HID")
+        from workstation_engine import clean_scanned_barcode
+        code = clean_scanned_barcode(barcode)
+        if re.fullmatch(r"OP-[0-9]+", code, re.IGNORECASE):
+            # Вход не должен зависеть от допуска к товарной печати.
+            pair = self.engine.get_scanner_pair(physical_key) if physical_key else None
+            if pair is not None:
+                self.engine.handle_incoming_scan(pair.pair_id, code)
+            else:
+                self._show_status("error", "Вход по бэйджу возможен только со сканера поста",
+                                  sub="Используйте сканер своего поста или войдите через «Операторы постов».")
+            return
+        # Движок проверяет конкретную пару, а палетный штрихкод ищет без печати.
+        key = physical_key or "Ручной ввод"
+        result = self.engine.submit_scan(barcode, key, {})
         if result.get("pallet"):
             self._open_pallet_history(result["pallet_code"])
             return
@@ -1257,10 +1366,19 @@ class OperatorWindow(QWidget):
 
     @Slot(dict)
     def _on_print_job_finished(self, job):
+        self._restore_scan_focus()
         self._refresh_counter()
-        self._refresh_posts_panel()
+        self._on_pair_updated(0, {})
+        if job["status"] == "uncertain":
+            self._show_status("error", "Результат печати неизвестен",
+                              sub="Проверьте этикетку и очередь принтера. Откройте «Задания печати».")
+            return
         if job["status"] != "printed":
-            self._show_status("error", "Сбой печати", sub="Откройте «Задания печати» для повтора.")
+            pallet = job["id"].startswith("pallet:")
+            self._show_status("error", "Сбой печати этикетки палеты" if pallet else "Сбой печати",
+                              sub="Откройте «Задания печати» для повтора.")
+            if pallet:
+                self.toast.show_message("Не удалось отправить этикетку палеты. См. «Задания печати».", "error")
             return
         if job["is_copy"]:
             message = "Этикетка палета отправлена на принтер" if job["id"].startswith("pallet:") else "Копия отправлена на принтер"
@@ -1271,13 +1389,15 @@ class OperatorWindow(QWidget):
         barcode, gtin, sn, code = job["barcode"], job["gtin"], job["sn"], job["cz_code"]
         item = dict(
             job, time=datetime.now().strftime("%H:%M:%S"), barcode=barcode, gtin=gtin, sn=sn,
-            code=code, template_code=config.get("template_code"), status="Напечатано",
+            code=code, template_code=config.get("template_code"), status="Принято на печать",
         )
         self._last_printed_codes.insert(0, item)
         self._last_printed_codes = self._last_printed_codes[:10]
         self.lbl_last_product.setText(f"ШК {barcode} (Заказ: {job['batch_name'] or '—'})")
-        self.lbl_last_details.setText(f"ШК: {barcode}  |  GTIN ЧЗ: {gtin}  |  SN: {sn}")
-        self.lbl_last_dm.setText(f"DataMatrix: {code[:38]}{'...' if len(code) > 38 else ''}")
+        self.lbl_last_details.setText(f"GTIN: {gtin}  ·  Серийный номер: {sn}")
+        visible_code = "".join("␝" if c == "\x1d" else c if c.isprintable() else f"\\x{ord(c):02X}"
+                               for c in code[:38])
+        self.lbl_last_dm.setText(f"Data Matrix: {visible_code}{'…' if len(code) > 38 else ''}")
         self._add_history_row(item)
         self._show_status("success", "Этикетка отправлена на принтер", sub=f"Серийный номер: {sn}")
         self._refresh_batch_progress()
@@ -1289,7 +1409,9 @@ class OperatorWindow(QWidget):
         def _bg():
             try:
                 role = sync_mod.get_pc_role(self.store)
-                pt = point_id or self.store.current_point or "T-01"
+                pt = point_id or self.store.current_point
+                if not pt:
+                    return
                 if role != "master":
                     m_host, _ = sync_mod.get_master_address(self.store) if hasattr(sync_mod, "get_master_address") else ("", 8765)
                     if m_host and hasattr(sync_mod, "send_report_via_http"):
@@ -1297,7 +1419,7 @@ class OperatorWindow(QWidget):
                 else:
                     from mssql import MSSQLManager, load_mssql_config
                     cfg = load_mssql_config(self.store)
-                    if not cfg.get("mock_mode") and cfg.get("server") not in ("", "MOCK"):
+                    if str(cfg.get("server") or "").strip().upper() not in ("", "MOCK", "DEMO"):
                         mapping = cfg.get("mapping", {}).get("status", {})
                         table_name = mapping.get("table", "dbo.ChestnyZnakCodes")
                         mgr = MSSQLManager(cfg)
@@ -1311,47 +1433,26 @@ class OperatorWindow(QWidget):
 
     def _show_status(self, kind: str, message: str, sub: str = ""):
         """Встроенный цветовой статус без блокирующих диалогов (мягкая палитра)."""
-        is_lt = self._is_light
         if kind == "error":
-            err_bg = "#eedee0" if is_lt else "#24171a"
-            err_bd = "#d6b0b5" if is_lt else "#6b343b"
-            err_fg = "#9f3a44" if is_lt else "#e5989b"
-            err_sub = "#b05b63" if is_lt else "#c9888c"
-            self.status_card.setStyleSheet(f"QFrame#statusCard {{ background:{err_bg}; border-radius:12px; border:1px solid {err_bd}; }}")
-            self.lbl_status.setText(message)
-            self.lbl_status.setStyleSheet(f"color:{err_fg}; font-size:17px; font-weight:700; background:transparent;")
-            self.lbl_status_sub.setText(sub or "Отсканируйте следующий штрихкод для сброса ошибки")
-            self.lbl_status_sub.setStyleSheet(f"color:{err_sub}; font-size:13px; background:transparent;")
+            self.status_icon.setText("\ue783")
+            sub = sub or "Отсканируйте следующий штрихкод для сброса ошибки"
         elif kind == "success":
-            ok_bg = "#dfece6" if is_lt else "#11241d"
-            ok_bd = "#b3d9c9" if is_lt else "#2b5c49"
-            ok_fg = "#246e53" if is_lt else "#6ee7b7"
-            ok_sub = "#3b8269" if is_lt else "#a7f3d0"
-            self.status_card.setStyleSheet(f"QFrame#statusCard {{ background:{ok_bg}; border-radius:12px; border:1px solid {ok_bd}; }}")
-            self.lbl_status.setText(message)
-            self.lbl_status.setStyleSheet(f"color:{ok_fg}; font-size:17px; font-weight:700; background:transparent;")
-            self.lbl_status_sub.setText(sub or "Готово к сканированию следующего товара")
-            self.lbl_status_sub.setStyleSheet(f"color:{ok_sub}; font-size:13px; background:transparent;")
+            self.status_icon.setText("\ue73e")
+            sub = sub or "Готово к сканированию следующего товара"
         else:
-            border_c = "#3b6ea5"
-            bg_c = "#e8ecf1" if is_lt else "#161b22"
-            text_s = "#5a6778" if is_lt else "#8b97a6"
-            self.status_card.setStyleSheet(f"QFrame#statusCard {{ background:{bg_c}; border-radius:12px; border:2px solid {border_c}; }}")
-            self.lbl_status.setText(message)
-            self.lbl_status.setStyleSheet("color:#3b6ea5; font-size:17px; font-weight:700; background:transparent;")
-            self.lbl_status_sub.setText(sub or "Поднесите штрихкод товара к сканеру")
-            self.lbl_status_sub.setStyleSheet(f"color:{text_s}; font-size:13px; background:transparent;")
+            self.status_icon.setText("\ue8fe")
+            sub = sub or "Поднесите штрихкод товара к сканеру"
+        self.lbl_status.setText(message)
+        self.lbl_status_sub.setText(sub)
+        for widget in (self.status_card, self.status_icon, self.lbl_status):
+            set_state(widget, kind)
+
     # ==========================================================================
     # ПОВТОР ПЕЧАТИ (1 / 3 / 5)
     # ==========================================================================
     def _show_reprint_menu(self):
         """Меню повтора последних напечатанных этикеток."""
         menu = QMenu(self)
-        menu.setStyleSheet(
-            "QMenu { background:#1e293b; color:#f8fafc; border:1px solid #475569; padding:4px; border-radius:6px; } "
-            "QMenu::item { padding:8px 18px; border-radius:4px; font-size:14px; font-weight:600; } "
-            "QMenu::item:selected { background:#3b6ea5; }"
-        )
         act1 = menu.addAction("🖨 1 последняя этикетка")
         act3 = menu.addAction("🖨 3 последних этикетки")
         act5 = menu.addAction("🖨 5 последних этикеток")
@@ -1365,17 +1466,30 @@ class OperatorWindow(QWidget):
         menu.exec(QCursor.pos())
 
     def _reprint_last_n(self, count: int):
-        if not self._last_printed_codes:
+        items = list(reversed(self._last_printed_codes[:count]))
+        if not items:
             self.toast.show_message("История печати пуста", "warn")
             return
-        if self.engine is None:
-            self.toast.show_message("Очередь печати недоступна", "err")
+        sources = {str(item.get("scanner_id") or "").strip().upper() for item in items}
+        source = next(iter(sources)) if len(sources) == 1 else ""
+        key, route, error = self._print_readiness(source if source not in ("", "РУЧНОЙ ВВОД") else None)
+        if error:
+            self.toast.show_message(error, "warn")
             return
-        count = self.engine.enqueue_reprints(
-            list(reversed(self._last_printed_codes[:count])), self._printer_for_input(),
-        )
+        if QMessageBox.question(
+            self, "Копии этикеток",
+            f"Копии уйдут на принтер «{self._route_printer_name(route)}» поста {key}. "
+            "Если этикетка не вышла, используйте «Задания печати» для повтора конкретного задания. Продолжить?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        _, current, error = self._print_readiness(key)
+        if error or print_jobs.printer_target(route) != print_jobs.printer_target(current):
+            self.toast.show_message(error or "Принтер поста изменился. Повторите операцию.", "warn")
+            return
+        count = self.engine.enqueue_reprints(items, current, scanner_key=key)
         self.toast.show_message(
-            f"Копий в очереди печати: {count}" if count else "Выберите принтер для повтора",
+            f"Копий в очереди печати: {count}" if count else "Пост больше не готов к печати.",
             "ok" if count else "warn",
         )
 
@@ -1386,8 +1500,17 @@ class OperatorWindow(QWidget):
         dialog.setWindowTitle("Задания печати")
         dialog.resize(980, 420)
         layout = QVBoxLayout(dialog)
-        jobs_table = QTableWidget(0, 6)
-        jobs_table.setHorizontalHeaderLabels(["Сканер", "Принтер", "Партия", "Серийный номер", "Статус", "Сообщение"])
+        hint = QLabel("Если этикетка не вышла, сначала проверьте очередь и сам принтер. Для ошибки "
+                      "повторите выбранное задание с тем же кодом; если этикетка уже вышла, подтвердите печать.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        retry_hint = QLabel()
+        retry_hint.setTextFormat(Qt.PlainText)
+        retry_hint.setWordWrap(True)
+        retry_hint.hide()
+        layout.addWidget(retry_hint)
+        jobs_table = QTableWidget(0, 7)
+        jobs_table.setHorizontalHeaderLabels(["Сканер", "Принтер", "Партия", "ШК товара", "Серийный номер", "Статус", "Сообщение"])
         jobs_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         jobs_table.setSelectionMode(QAbstractItemView.SingleSelection)
         jobs_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -1408,12 +1531,17 @@ class OperatorWindow(QWidget):
             jobs[:] = print_jobs.unfinished()
             jobs_table.setRowCount(len(jobs))
             for index, job in enumerate(jobs):
-                config = json.loads(job["print_config"])
+                try:
+                    config = json.loads(job["print_config"])
+                except (TypeError, ValueError):
+                    config = {}
+                if not isinstance(config, dict):
+                    config = {}
                 printer = config.get("printer_name") or config.get("printer_ip") or job["printer_id"]
                 status = {"queued": "В очереди", "printing": "Печать", "failed": "Ошибка",
                           "uncertain": "Требуется проверка"}[job["status"]]
                 for column, value in enumerate((job["scanner_id"], printer, job["batch_name"],
-                                                job["sn"], status, job["error"])):
+                                                job["barcode"], job["sn"], status, job["error"])):
                     jobs_table.setItem(index, column, QTableWidgetItem(str(value or "")))
             jobs_table.clearSelection()
 
@@ -1425,12 +1553,23 @@ class OperatorWindow(QWidget):
             job = selected_job()
             if not job or job["status"] not in ("failed", "uncertain"):
                 return
+            error = self.engine.job_print_error(job)
+            if error:
+                QMessageBox.warning(dialog, "Повтор печати недоступен", error)
+                update_actions()
+                return
             if QMessageBox.question(
-                dialog, "Повтор печати", "Убедитесь, что этикетка не вышла. Повторить печать того же кода?",
+                dialog, "Повтор печати",
+                "Проверьте принтер и очередь печати Windows. Если этикетка уже вышла или задание "
+                "ещё в очереди, нажмите «Нет».\\n\\nПодтверждаете, что этикетка не вышла и задания "
+                "нет в очереди? Повторить печать того же кода?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             ) == QMessageBox.Yes:
-                print_jobs.retry(job["id"])
-                self.engine.pump_print_queue()
+                error = self.engine.job_print_error(job)
+                if error:
+                    QMessageBox.warning(dialog, "Повтор печати недоступен", error)
+                elif print_jobs.retry(job["id"], confirmed_not_printed=job["status"] == "uncertain"):
+                    self.engine.pump_print_queue()
                 refresh_jobs()
 
         def confirm_printed():
@@ -1448,8 +1587,12 @@ class OperatorWindow(QWidget):
 
         def update_actions():
             job = selected_job()
-            retry.setEnabled(bool(job and job["status"] in ("failed", "uncertain")))
+            can_retry = bool(job and job["status"] in ("failed", "uncertain"))
+            error = self.engine.job_print_error(job) if can_retry else ""
+            retry.setEnabled(can_retry and not error)
             confirm.setEnabled(bool(job and job["status"] == "uncertain"))
+            retry_hint.setText(error)
+            retry_hint.setVisible(bool(error))
 
         refresh.clicked.connect(refresh_jobs)
         close.clicked.connect(dialog.reject)
@@ -1473,7 +1616,6 @@ class OperatorWindow(QWidget):
         t.setItem(r, 2, QTableWidgetItem(item.get("gtin", "")))
         t.setItem(r, 3, QTableWidgetItem(item.get("sn", "")))
         st = QTableWidgetItem(item.get("status", "Успех"))
-        st.setForeground(QBrush(QColor("#2e856e")))
         t.setItem(r, 4, st)
         if t.rowCount() > 5:
             t.removeRow(t.rowCount() - 1)
@@ -1490,9 +1632,10 @@ class OperatorWindow(QWidget):
     def _refresh_counter(self):
         self.store.counter.update(self.store._load_counter())
         c = self.store.counter
-        self.kpi_prints.setText(str(c.get("prints", 0)))
-        self.kpi_scans.setText(str(c.get("scans", 0)))
-        self.kpi_errors.setText(str(c.get("errors", 0)))
+        for label, key in ((self.kpi_prints, "prints"), (self.kpi_scans, "scans"), (self.kpi_errors, "errors")):
+            value = str(c.get(key, 0))
+            if label.text() != value:
+                label.setText(value)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1504,196 +1647,184 @@ class OperatorWindow(QWidget):
             pass
 
     def apply_theme(self, theme_name: str = ""):
-        """Динамически применяет светлую или тёмную тему ко всем карточкам и элементам окна оператора."""
-        is_lt = (theme_name == "light") if theme_name else (get_current_theme() == "light")
-        self._is_light = is_lt
+        """Перекрашивает статусы постов без пересборки таблицы и смены фокуса."""
+        is_light = (theme_name or get_current_theme()) == "light"
+        if is_light == self._is_light:
+            return
+        self._is_light = is_light
+        table = getattr(self, "posts_table", None)
+        if table is not None:
+            for row in range(table.rowCount()):
+                item = table.item(row, 4)
+                if item is not None and item.data(Qt.UserRole):
+                    self._set_post_conflict_style(item, True)
 
-        if is_lt:
-            bg_main = "#dce2ea"
-            bg_card = "#e8ecf1"
-            bg_subtle = "#dde3eb"
-            border_card = "#c2cbd6"
-            text_main = "#1e293b"
-            text_sub = "#475569"
-            disabled_bg = "#d4dbe4"
-            disabled_fg = "#94a3b8"
-            disabled_bd = "#cbd5e1"
-            reprint_hover = "#cbd5e1"
-            clear_bg = "#fef2f2"
-            clear_bd = "#fecaca"
+    def _set_post_conflict_style(self, item, blocked):
+        if blocked:
+            fg, bg = ("#9f2038", "#ffe8ec") if self._is_light else ("#ffabb6", "#492333")
+            item.setForeground(QColor(fg))
+            item.setBackground(QColor(bg))
+            item.setIcon(self.posts_table.style().standardIcon(QStyle.SP_MessageBoxCritical))
+            font = item.font()
+            font.setBold(True)
+            item.setFont(font)
+            # Синяя заливка выбранной ячейки не должна скрывать красный статус.
+            if item.isSelected():
+                item.setSelected(False)
+            item.setFlags(item.flags() & ~Qt.ItemIsSelectable)
+            item.setData(Qt.UserRole, True)
         else:
-            bg_main = "#0f1419"
-            bg_card = "#161b22"
-            bg_subtle = "#1c2129"
-            border_card = "#30363d"
-            text_main = "#e6edf3"
-            text_sub = "#8b949e"
-            disabled_bg = "#161b22"
-            disabled_fg = "#6e7681"
-            disabled_bd = "#30363d"
-            reprint_hover = "#30363d"
-            clear_bg = "#24171a"
-            clear_bd = "#6b343b"
-
-        self.setStyleSheet(f"OperatorWindow {{ background:{bg_main}; }}")
-
-        if hasattr(self, "header_card"):
-            self.header_card.setStyleSheet(
-                f"QFrame#headerCard {{ background:{bg_subtle}; border-radius:10px; border:1px solid {border_card}; padding:4px; }}"
-            )
-        if hasattr(self, "lbl_point"):
-            self.lbl_point.setStyleSheet(f"font-size:15px; font-weight:700; color:{text_main}; background:transparent;")
-        if hasattr(self, "btn_bind_hw"):
-            self.btn_bind_hw.setStyleSheet(
-                f"QPushButton {{ background:{bg_card}; color:{text_main}; border:1px solid {border_card}; "
-                f"border-radius:6px; padding:4px 12px; font-size:13px; font-weight:600; }} "
-                f"QPushButton:hover {{ border-color:#3b82f6; color:#3b82f6; }}"
-            )
-        if hasattr(self, "lbl_operator_name"):
-            self.lbl_operator_name.setStyleSheet(f"color:{text_sub}; font-size:14px; font-weight:500; background:transparent;")
-
-        if hasattr(self, "batch_card"):
-            self.batch_card.setStyleSheet(
-                f"QFrame#batchCard {{ background:{bg_card}; border-radius:10px; border:1px solid {border_card}; }}"
-            )
-        if hasattr(self, "lbl_batch_title"):
-            self.lbl_batch_title.setStyleSheet(f"color:{text_main}; font-size:15px; font-weight:700; background:transparent;")
-        if hasattr(self, "lbl_batch_sub"):
-            self.lbl_batch_sub.setStyleSheet(f"color:{text_sub}; font-size:12px; background:transparent;")
-        if hasattr(self, "batch_progress_widget"):
-            prog_bg = "#e1e7ef" if is_lt else "#131820"
-            self.batch_progress_widget.setStyleSheet(
-                f"QFrame#batchProgressBox {{ background:{prog_bg}; border:1px solid {border_card}; border-radius:10px; }}"
-            )
-        if hasattr(self, "lbl_batch_prog_cap"):
-            self.lbl_batch_prog_cap.setStyleSheet(f"color:{text_sub}; font-size:11px; font-weight:600; border:none; background:transparent;")
-        if hasattr(self, "lbl_batch_counter"):
-            counter_col = "#2e5988" if is_lt else "#60a5fa"
-            self.lbl_batch_counter.setStyleSheet(
-                f"color:{counter_col}; font-size:12px; font-weight:700; font-family:Consolas,monospace; border:none; background:transparent;"
-            )
-        if hasattr(self, "btn_clear_batch"):
-            self.btn_clear_batch.setStyleSheet(
-                f"QPushButton {{ background:{bg_subtle}; color:{text_sub}; border:1px solid {border_card}; "
-                f"border-radius:8px; font-weight:600; font-size:12px; padding:0 12px; }} "
-                f"QPushButton:hover {{ background:#c05b63; color:#ffffff; border-color:#c05b63; }}"
-            )
-        if hasattr(self, "batch_progress_bar"):
-            track_col = "#dce3ec" if is_lt else "#1e293b"
-            self.batch_progress_bar.setStyleSheet(
-                f"QProgressBar {{ background:{track_col}; border-radius:5px; border:none; }} "
-                f"QProgressBar::chunk {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b6ea5, stop:1 #5a94d6); border-radius:5px; }}"
-            )
-        if hasattr(self, "_refresh_header_route"):
-            self._refresh_header_route()
-        if hasattr(self, "_refresh_batch_progress"):
-            self._refresh_batch_progress()
-
-        if hasattr(self, "scan_input"):
-            self.scan_input.setStyleSheet(
-                f"QLineEdit#scanInput {{ background:{bg_subtle}; color:{text_main}; font-size:16px; font-weight:600; "
-                f"padding:8px 14px; border:1px solid {border_card}; border-radius:8px; font-family:Consolas,monospace; }} "
-                f"QLineEdit#scanInput:focus {{ border:2px solid #3b6ea5; background:{bg_card}; }} "
-                f"QLineEdit#scanInput:disabled {{ background:{disabled_bg}; color:{disabled_fg}; border:1px solid {disabled_bd}; }}"
-            )
-        if hasattr(self, "btn_reprint"):
-            self.btn_reprint.setStyleSheet(
-                f"QPushButton {{ background:{bg_subtle}; color:{text_main}; font-size:14px; font-weight:600; "
-                f"padding:6px 14px; border-radius:8px; border:1px solid {border_card}; }} "
-                f"QPushButton:hover {{ background:{reprint_hover}; }}"
-            )
-
-        if hasattr(self, "last_card"):
-            self.last_card.setStyleSheet(f"QFrame#lastCard {{ background:{bg_card}; border-radius:10px; border:1px solid {border_card}; }}")
-        if hasattr(self, "lc_title"):
-            self.lc_title.setStyleSheet(f"color:{text_sub}; font-size:12px; font-weight:700; letter-spacing:1px; background:transparent;")
-        if hasattr(self, "lbl_last_product"):
-            self.lbl_last_product.setStyleSheet(f"font-size:15px; font-weight:700; color:{text_main}; background:transparent;")
-        if hasattr(self, "lbl_last_details"):
-            self.lbl_last_details.setStyleSheet(f"font-family:Consolas,monospace; color:{text_sub}; font-size:13px; background:transparent;")
-        if hasattr(self, "lbl_last_dm"):
-            self.lbl_last_dm.setStyleSheet("font-family:Consolas,monospace; color:#2e856e; font-size:12px; background:transparent;")
-
-        if hasattr(self, "kpi_card"):
-            self.kpi_card.setStyleSheet(f"QFrame#kpiCard {{ background:{bg_card}; border-radius:10px; border:1px solid {border_card}; }}")
-        for lbl in getattr(self, "kpi_lbls", []):
-            lbl.setStyleSheet(f"color:{text_sub}; font-size:12px; font-weight:600; background:transparent;")
-
-        if hasattr(self, "hist_title"):
-            self.hist_title.setStyleSheet(f"color:{text_sub}; font-size:12px; font-weight:700; letter-spacing:1px; background:transparent;")
-        if hasattr(self, "history_table"):
-            alt_bg = "#e1e6ed" if is_lt else "#131922"
-            self.history_table.setStyleSheet(
-                f"QTableWidget {{ background:{bg_card}; alternate-background-color:{alt_bg}; border-radius:10px; border:1px solid {border_card}; color:{text_main}; font-size:13px; }} "
-                f"QHeaderView::section {{ background:{bg_subtle}; color:{text_sub}; font-weight:700; border:none; border-bottom:1px solid {border_card}; padding:7px 10px; }}"
-            )
-
-        if hasattr(self, "scan_input") and self.scan_input.isEnabled():
-            self._show_status(
-                "ready",
-                self.lbl_status.text() if hasattr(self, "lbl_status") else "🟢 Ожидание сканирования / ручного ввода",
-                sub=self.lbl_status_sub.text() if hasattr(self, "lbl_status_sub") else "Поднесите штрихкод товара к сканеру"
-            )
-    def _open_quick_bind_dialog(self):
-        from master_devices_window import AssignPrinterDialog
-
-        dialog = AssignPrinterDialog(self, engine=self.engine)
-        dialog.binding_changed.connect(self._on_printer_binding_changed)
-        try:
-            dialog.exec()
-        finally:
-            dialog.deleteLater()
-            self.scan_input.setFocus()
+            for role in (Qt.UserRole, Qt.ForegroundRole, Qt.BackgroundRole, Qt.DecorationRole, Qt.FontRole):
+                item.setData(role, None)
+            item.setFlags(item.flags() | Qt.ItemIsSelectable)
 
     @Slot(str, str)
     def _on_printer_binding_changed(self, scanner_key, printer_name):
+        self._refresh_post_access()
+
+    def _refresh_post_access(self):
         self._refresh_header_route()
         self._refresh_posts_panel()
+        self._refresh_batch_progress()
+
+    @Slot(int, dict)
+    def _on_pair_updated(self, pair_id, _details):
+        """Изменение допуска сразу; серии обычных сканов склеиваем."""
+        pair = self.engine.pairs.get(pair_id) if self.engine else None
+        operator_id = getattr(pair, "operator_id", None)
+        if self._post_operator_ids.get(pair_id) != operator_id:
+            self._post_operator_ids[pair_id] = operator_id
+            self._posts_render_timer.stop()
+            self._refresh_post_access()
+            return
+        if self.isVisible() and not self._posts_render_timer.isActive():
+            self._posts_render_timer.start()
+
+    def _cached_post_bindings(self):
+        import workstation_engine
+
+        path = workstation_engine._resolve_config_path("devices_config.json")
+        try:
+            stamp = path.stat()
+            key = (path, stamp.st_mtime_ns, stamp.st_size)
+        except FileNotFoundError:
+            self._post_bindings_file_cache = None
+            return {}, {}
+        cached = getattr(self, "_post_bindings_file_cache", None)
+        if cached and cached[0] == key:
+            return cached[1]
+        config = json.loads(path.read_text(encoding="utf-8"))
+        pair = (dict(config.get("bindings") or {}), dict(config.get("bindings_operators") or {}))
+        self._post_bindings_file_cache = (key, pair)
+        return pair
 
     def _refresh_posts_panel(self):
         if not hasattr(self, "posts_panel") or not hasattr(self, "posts_table"):
             return
         try:
-            from workstation_engine import _resolve_config_path
-            cfg_p = _resolve_config_path("devices_config.json")
-            cfg_d = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.exists() else {}
-            bindings = dict(cfg_d.get("bindings") or {})
-            b_ops = dict(cfg_d.get("bindings_operators") or {})
-            eng_pairs = list(getattr(getattr(self, "engine", None), "pairs", {}).values())
+            engine = self.engine
+            eng_pairs = {p.scanner_port.strip().upper(): p for p in engine.pairs.values()} if engine else {}
+            routes = engine.printer_routes() if engine else {}
+            b_ops = {}
+            if not engine or any(key not in eng_pairs for key in routes):
+                bindings, b_ops = self._cached_post_bindings()
+                if not engine:
+                    routes = {key: {"printer_name": name} for key, name in bindings.items()}
 
+            inventory = self._local_printer_inventory()
             rows_data = []
-            if eng_pairs:
-                for p in eng_pairs:
-                    op_nm = getattr(p, "operator_name", "") or b_ops.get(p.scanner_port, {}).get("operator_name", "") or "Не назначен"
-                    rows_data.append((
-                        f"{p.name} ({p.scanner_port})",
-                        op_nm,
-                        p.printer_name or "—",
-                        str(getattr(p, "prints_count", 0)),
-                        getattr(p, "last_status", "Ожидание"),
-                    ))
-            elif bindings:
-                for sc_k, pr_v in bindings.items():
-                    op_nm = b_ops.get(sc_k, {}).get("operator_name", "") or "Не назначен"
-                    rows_data.append((sc_k, op_nm, pr_v, "0", "Готов"))
+            missing_operators = []
+            for key, raw_route in routes.items():
+                pair = eng_pairs.get(key)
+                route = engine.printer_route(key) if engine else raw_route
+                name = self._route_printer_name(raw_route) or "—"
+                checked_key, checked_route, status = self._print_readiness(key)
+                # Ненастроенный/отключённый маршрут объясняется отдельным статусом.
+                needs_operator = bool(checked_key == key and status and not checked_route.get("_route_error")
+                                      and print_jobs.printer_target(checked_route)
+                                      and not checked_route.get("_operator_id"))
+                saved_name = (getattr(pair, "operator_name", "") if pair else
+                              (b_ops.get(key) or {}).get("operator_name"))
+                op_nm = (checked_route.get("_operator_name")
+                         or (saved_name if route.get("_route_error") or not engine else "")
+                         or "Не назначен")
+                if not status:
+                    if not engine:
+                        status = "Очередь печати недоступна"
+                    elif self._printer_online(route, inventory) is False:
+                        status = "Принтер отключён"
+                    else:
+                        status = getattr(pair, "last_status", "Ожидание сканирования")
+                status_tip = status
+                conflicts = engine.printer_binding_conflicts(raw_route, key) if engine and route.get("_route_error") else []
+                if conflicts:
+                    status = "Принтер занят"
+                    status_tip = (
+                        f"<qt>Принтер «{escape(name)}» также назначен посту: {escape(', '.join(conflicts))}."
+                        "<br>Печать заблокирована. Назначьте разные принтеры в «Админ → Точки и ПК».</qt>"
+                    )
+                name_post = str(getattr(pair, "name", "") or key).strip() or key
+                # У старого автоматически созданного заголовка принтер был зашит в имя.
+                generated = re.fullmatch(rf"(Пост #\d+) \({re.escape(key)} → .+\)", name_post, re.IGNORECASE)
+                if generated:
+                    name_post = generated.group(1)
+                label = f"{name_post} ({key})" if name_post != key else key
+                if needs_operator:
+                    assignment = f"{key} → {self._route_printer_name(checked_route)}"
+                    if name_post != key:
+                        assignment += f" · {name_post}"
+                    missing_operators.append(assignment)
+                rows_data.append((label, op_nm, name, str(getattr(pair, "prints_count", 0)),
+                                  status, status_tip, bool(conflicts)))
 
-            show_panel = len(rows_data) >= 2 or any(r[1] != "Не назначен" for r in rows_data)
-            self.posts_panel.setVisible(show_panel)
-            if not show_panel:
+            if len(missing_operators) == 1:
+                warning = "Назначьте оператора: " + missing_operators[0] + "\nПечать на этом посту заблокирована."
+            elif missing_operators:
+                warning = "Назначьте операторов:\n" + "\n".join(missing_operators)
+                warning += "\nПечать на этих постах заблокирована."
+            else:
+                warning = ""
+            if self.lbl_post_operator_warning.text() != warning:
+                self.lbl_post_operator_warning.setText(warning)
+            self.post_operator_banner.setVisible(bool(warning))
+
+            operator_label = ("Нет настроенных постов" if not rows_data else
+                              f"С оператором: {sum(r[1] != 'Не назначен' for r in rows_data)} из {len(rows_data)}")
+            if self.lbl_operator_name.text() != operator_label:
+                self.lbl_operator_name.setText(operator_label)
+            signature = tuple(rows_data)
+            if getattr(self, "_posts_render_signature", None) == signature:
                 return
-
+            self._posts_render_signature = signature
+            self.posts_panel.setVisible(bool(rows_data))
             t = self.posts_table
-            t.setRowCount(0)
-            for sc_s, op_s, pr_s, cnt_s, st_s in rows_data:
-                r = t.rowCount()
-                t.insertRow(r)
-                t.setItem(r, 0, QTableWidgetItem(str(sc_s)))
-                t.setItem(r, 1, QTableWidgetItem(str(op_s)))
-                t.setItem(r, 2, QTableWidgetItem(str(pr_s)))
-                t.setItem(r, 3, QTableWidgetItem(str(cnt_s)))
-                t.setItem(r, 4, QTableWidgetItem(str(st_s)))
-        except Exception as e:
-            log.debug("_refresh_posts_panel: %s", e)
+            t.setUpdatesEnabled(False)
+            try:
+                t.setRowCount(len(rows_data))
+                if rows_data:
+                    # В компактном окне оставляем место для двух целых строк постов.
+                    rows_height = min(len(rows_data), 2) * t.verticalHeader().defaultSectionSize()
+                    min_height = (t.horizontalHeader().sizeHint().height() + rows_height
+                                  + t.horizontalScrollBar().sizeHint().height() + 2 * t.frameWidth())
+                    t.setMinimumHeight(min_height)
+                    t.setMaximumHeight(min_height if len(rows_data) <= 2 else max(145, min_height))
+                for r, (*cells, status_tip, blocked) in enumerate(rows_data):
+                    for col, value in enumerate(cells):
+                        item = t.item(r, col)
+                        if item is None:
+                            item = QTableWidgetItem(value)
+                            t.setItem(r, col, item)
+                        elif item.text() != value:
+                            item.setText(value)
+                        tip = status_tip if col == 4 else value
+                        if item.toolTip() != tip:
+                            item.setToolTip(tip)
+                        if col == 4 and bool(item.data(Qt.UserRole)) != blocked:
+                            self._set_post_conflict_style(item, blocked)
+            finally:
+                t.setUpdatesEnabled(True)
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            log.debug("_refresh_posts_panel: %s", exc)
 
     def _open_posts_operators_dialog(self):
         """Окно входа операторов по ФИО + PIN и закрепления их за сканерами/постами."""
@@ -1709,7 +1840,7 @@ class OperatorWindow(QWidget):
         lay.setSpacing(12)
 
         hdr = QLabel("Вход операторов по ФИО + PIN и привязка к сканеру")
-        hdr.setStyleSheet("font-size:16px; font-weight:700;")
+        hdr.setObjectName("sectionTitle")
         lay.addWidget(hdr)
 
         sub = QLabel(
@@ -1717,13 +1848,15 @@ class OperatorWindow(QWidget):
             "или отсканируйте персональный бэйдж (OP-XXXX) прямо нужным сканером."
         )
         sub.setWordWrap(True)
-        sub.setStyleSheet("color:#8b97a6; font-size:12px;")
+        sub.setObjectName("subtitle")
         lay.addWidget(sub)
 
         cfg_p = _resolve_config_path("devices_config.json")
-        cfg_d = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.exists() else {}
-        bindings = dict(cfg_d.get("bindings") or {})
-        b_ops = dict(cfg_d.get("bindings_operators") or {})
+        try:
+            cfg_d = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.exists() else {}
+            bindings = dict(cfg_d.get("bindings") or {})
+        except (OSError, ValueError, AttributeError, TypeError):
+            bindings = {}
 
         # Блок 1: Вход на пост по PIN
         f_card = QFrame()
@@ -1733,10 +1866,14 @@ class OperatorWindow(QWidget):
         fg.setSpacing(8)
 
         cmb_post = QComboBox()
-        for sc_k, pr_v in bindings.items():
-            cmb_post.addItem(f"📡 {sc_k}  →  🖨 {pr_v}", sc_k)
+        routes = (self.engine.printer_routes() if self.engine else
+                  {key: {"printer_name": name} for key, name in bindings.items()})
+        for sc_k, route in routes.items():
+            printer_name = self._route_printer_name(route) or "Без привязки"
+            cmb_post.addItem(f"{sc_k} → {printer_name}", sc_k)
         if cmb_post.count() == 0:
-            cmb_post.addItem("📡 Основной пост (USB-HID)", "USB-HID")
+            cmb_post.addItem("Нет настроенных постов", None)
+            sub.setText("Сначала привяжите сканер к принтеру в «Админ → Точки и ПК».")
 
         cmb_op = QComboBox()
         ed_pin = QLineEdit()
@@ -1759,6 +1896,8 @@ class OperatorWindow(QWidget):
         b_login = QPushButton("✅ Войти на пост")
         b_login.setProperty("primary", True)
         b_logout = QPushButton("🚪 Снять с поста")
+        b_login.setEnabled(bool(routes))
+        b_logout.setEnabled(bool(routes))
         btn_row.addStretch(1)
         btn_row.addWidget(b_logout)
         btn_row.addWidget(b_login)
@@ -1840,8 +1979,12 @@ class OperatorWindow(QWidget):
                     QMessageBox.warning(dlg, "Ошибка", r.get("info", "Ошибка сброса PIN"))
 
         def _do_del_op(oid):
-            delete_operator(oid)
+            result = delete_operator(oid)
+            if not result.get("ok"):
+                QMessageBox.warning(dlg, "Ошибка", result.get("info", "Не удалось удалить оператора."))
+                return
             _render_ops_table()
+            self._refresh_post_access()
 
         def _do_add_op():
             r = add_operator(ed_new_fio.text(), ed_new_pin.text())
@@ -1853,9 +1996,37 @@ class OperatorWindow(QWidget):
             _render_ops_table()
             self.toast.show_message(f"Добавлен оператор: {r['full_name']} ({r['badge_code']})", "ok")
 
+        def _save_assignment(sc_k, operator=None):
+            try:
+                # Другой сканер мог зарегистрировать бэйдж, пока окно было открыто.
+                config = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.exists() else {}
+                assignments = dict(config.get("bindings_operators") or {})
+                for saved_key in tuple(assignments):
+                    if saved_key.strip().upper() == sc_k:
+                        del assignments[saved_key]
+                if operator:
+                    assignments[sc_k] = {"operator_id": operator["id"], "operator_name": operator["full_name"]}
+                config["bindings_operators"] = assignments
+                cfg_p.parent.mkdir(parents=True, exist_ok=True)
+                cfg_p.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+            except (OSError, ValueError, AttributeError, TypeError):
+                QMessageBox.warning(dlg, "Посты", "Не удалось сохранить назначение оператора поста.")
+                return False
+
+            pair = self.engine.get_scanner_pair(sc_k) if self.engine else None
+            if pair:
+                pair.operator_id = int(operator["id"]) if operator else 0
+                pair.operator_name = operator["full_name"] if operator else ""
+                pair.last_status = f"👤 Вошёл оператор: {pair.operator_name}" if operator else "Ожидание оператора"
+                self._post_operator_ids[pair.pair_id] = pair.operator_id
+            self._refresh_post_access()
+            return True
+
         def _do_login():
             oid = cmb_op.currentData()
-            sc_k = str(cmb_post.currentData() or "USB-HID")
+            sc_k = str(cmb_post.currentData() or "")
+            if not sc_k:
+                return
             if not oid:
                 QMessageBox.warning(dlg, "Внимание", "Сначала добавьте оператора ниже.")
                 return
@@ -1863,36 +2034,14 @@ class OperatorWindow(QWidget):
             if not vr.get("ok"):
                 QMessageBox.warning(dlg, "Ошибка входа", vr.get("info", "Неверный PIN"))
                 return
-            b_ops[sc_k] = {"operator_id": vr["id"], "operator_name": vr["full_name"]}
-            cfg_d["bindings_operators"] = b_ops
-            cfg_p.parent.mkdir(parents=True, exist_ok=True)
-            cfg_p.write_text(json.dumps(cfg_d, ensure_ascii=False, indent=2), encoding="utf-8")
-            if hasattr(self, "engine"):
-                for p in self.engine.pairs.values():
-                    if p.scanner_port == sc_k:
-                        p.operator_id = int(vr["id"])
-                        p.operator_name = vr["full_name"]
-                        p.last_status = f"👤 Вошёл оператор: {vr['full_name']}"
-            if sc_k == "USB-HID" and hasattr(self, "lbl_operator_name"):
-                self.lbl_operator_name.setText(f"👤 {vr['full_name']}")
-            ed_pin.clear()
-            self._refresh_posts_panel()
-            self.toast.show_message(f"{vr['full_name']} закреплён за постом {sc_k}", "ok")
+            if _save_assignment(sc_k, vr):
+                ed_pin.clear()
+                self.toast.show_message(f"{vr['full_name']} закреплён за постом {sc_k}", "ok")
 
         def _do_logout():
-            sc_k = str(cmb_post.currentData() or "USB-HID")
-            b_ops.pop(sc_k, None)
-            cfg_d["bindings_operators"] = b_ops
-            cfg_p.parent.mkdir(parents=True, exist_ok=True)
-            cfg_p.write_text(json.dumps(cfg_d, ensure_ascii=False, indent=2), encoding="utf-8")
-            if hasattr(self, "engine"):
-                for p in self.engine.pairs.values():
-                    if p.scanner_port == sc_k:
-                        p.operator_id = 0
-                        p.operator_name = ""
-                        p.last_status = "Ожидание оператора"
-            self._refresh_posts_panel()
-            self.toast.show_message(f"Пост {sc_k} освобождён", "ok")
+            sc_k = str(cmb_post.currentData() or "")
+            if sc_k and _save_assignment(sc_k):
+                self.toast.show_message(f"Пост {sc_k} освобождён", "ok")
 
         b_add_op.clicked.connect(_do_add_op)
         b_login.clicked.connect(_do_login)
@@ -1908,4 +2057,4 @@ class OperatorWindow(QWidget):
 
         dlg.exec()
         self._refresh_posts_panel()
-        self.scan_input.setFocus()
+        self._restore_scan_focus(after=self.btn_posts_login)

@@ -1,0 +1,100 @@
+"""Layout of label text in printer dots, shared by the canvas and raster output."""
+from dataclasses import dataclass
+from typing import Optional
+
+from PySide6.QtCore import QRect, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPen, QTextLayout, QTextOption
+
+
+def text_bounds(width: int, height: int, dpi: int) -> QRect:
+    # The printable inset is independent of the editor's ruler/grid overlays.
+    margin = max(2, round(dpi / 25.4))
+    return QRect(margin, margin, max(1, width - 2 * margin), max(1, height - 2 * margin))
+
+
+@dataclass
+class TextFrame:
+    rect: QRect
+    font: QFont
+    lines: list
+    ascent: int
+    line_height: int
+    fits: bool
+
+
+def _wrap(paragraphs, font, width):
+    """Qt breaks at word boundaries, then at grapheme boundaries for long tokens."""
+    option = QTextOption()
+    option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+    result = []
+    fits_width = True
+    for paragraph in paragraphs:
+        if not paragraph:
+            result.append("")
+            continue
+        layout = QTextLayout(paragraph, font)
+        layout.setTextOption(option)
+        # QTextLine indexes UTF-16 code units, not Python Unicode code points.
+        data = paragraph.encode("utf-16-le", errors="surrogatepass")
+        layout.beginLayout()
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(width)
+            start = 2 * line.textStart()
+            end = start + 2 * line.textLength()
+            result.append(data[start:end].decode("utf-16-le", errors="surrogatepass"))
+            fits_width = fits_width and line.naturalTextWidth() <= width + 0.5
+        layout.endLayout()
+    return result, fits_width
+
+
+def layout_text(text: str, field: dict, x: int, y: int, bounds: QRect, dpi: int,
+                width: Optional[int] = None, height: Optional[int] = None) -> TextFrame:
+    paragraphs = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    right, bottom = bounds.x() + bounds.width(), bounds.y() + bounds.height()
+    x, y = max(bounds.x(), x), max(bounds.y(), y)
+    width, height = int(width or 0), int(height or 0)
+    fixed_w = min(width, bounds.width()) if width > 0 else None
+    fixed_h = min(height, bounds.height()) if height > 0 else None
+    spacing = float(field.get("line_spacing") or 1.15)
+    min_px = max(8, round(6 * dpi / 72))
+    px = max(min_px, round(max(6, int(field.get("font_size") or 10)) * dpi / 72))
+    while True:
+        font = QFont("Arial")
+        font.setBold(bool(field.get("bold")))
+        font.setItalic(bool(field.get("italic")))
+        font.setPixelSize(px)
+        metrics = QFontMetrics(font)
+        longest = max(metrics.horizontalAdvance(p) for p in paragraphs)
+        bw = fixed_w or min(bounds.width(), max(32, right - x), max(8, longest + 8))
+        usable = max(1, bw - 6)
+        lines, fits_width = _wrap(paragraphs, font, usable)
+        line_height = max(1, round(metrics.height() * spacing))
+        # Last line needs its ink height, not an extra line interval.
+        natural_h = 4 + metrics.height() + (len(lines) - 1) * line_height
+        available = fixed_h or min(bounds.height(), max(18, bottom - y))
+        if (fits_width and natural_h <= available) or px <= min_px:
+            break
+        px = max(min_px, px - max(1, (px - min_px) // 4))
+    bh = fixed_h or min(bounds.height(), natural_h)
+    rect = QRect(min(x, right - bw), min(y, bottom - bh), bw, bh)
+    return TextFrame(rect, font, lines, metrics.ascent(), line_height, fits_width and natural_h <= bh)
+
+
+def draw_text_frame(painter, frame: TextFrame, color: QColor) -> None:
+    painter.save()
+    try:
+        painter.setClipRect(frame.rect, Qt.IntersectClip)
+        painter.setFont(frame.font)
+        painter.setPen(QPen(color))
+        x = frame.rect.x() + 3
+        y = frame.rect.y() + 2 + frame.ascent
+        for line in frame.lines:
+            if y - frame.ascent >= frame.rect.y() + frame.rect.height():
+                break
+            painter.drawText(x, y, line)
+            y += frame.line_height
+    finally:
+        painter.restore()

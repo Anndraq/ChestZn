@@ -1,13 +1,73 @@
 """Настройки подключения Dotmark к SQL Server и проверка состояния."""
 
+from datetime import datetime
+import re
+from threading import Thread
+from time import monotonic
 from typing import Dict, Any, Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QWidget, QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
-    QLabel, QLineEdit, QPushButton, QComboBox, QGroupBox, QMessageBox, QSpinBox
+    QLabel, QLineEdit, QPushButton, QComboBox, QGroupBox, QSpinBox, QFrame
 )
 
 from mssql import MSSQLManager, load_mssql_config, save_mssql_config
+
+
+def _plain_label(value=""):
+    label = QLabel(value)
+    label.setTextFormat(Qt.PlainText)
+    label.setWordWrap(True)
+    return label
+
+
+def _status_label(label, state, text):
+    label.setProperty("state", state)
+    label.setText(text)
+    label.style().unpolish(label)
+    label.style().polish(label)
+
+
+def _connection_hint(message):
+    # Do not show raw ODBC errors: some drivers echo connection attributes.
+    codes = set(re.findall(r"\[([A-Z0-9]{5})\]", str(message)))
+    lower = str(message).casefold()
+    if "IM002" in codes or "IM003" in codes or "pyodbc" in lower:
+        return "Проверьте, что установлен выбранный драйвер Microsoft ODBC."
+    if "28000" in codes or "login failed" in lower:
+        return "Проверьте режим входа, учётные данные и доступ к базе."
+    if "certificate" in lower or "сертификат" in lower:
+        return "Проверьте сертификат SQL Server и совпадение имени сервера."
+    if any(code.startswith("08") or code in {"HYT00", "HYT01"} for code in codes):
+        return "Проверьте адрес и экземпляр SQL Server, сеть и брандмауэр."
+    return "Проверьте адрес, доступ к базе и выбранный драйвер ODBC."
+
+
+def _probe_sql(config, callback):
+    """Run the existing read-only probe without blocking the Qt GUI."""
+    def run():
+        started = monotonic()
+        manager = None
+        try:
+            manager = MSSQLManager(config)
+            ok, message = manager.test_connection()
+            result = (ok, "" if ok else _connection_hint(message))
+        except Exception as exc:
+            result = (False, _connection_hint(exc))
+        finally:
+            conn = getattr(manager, "_conn", None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        try:
+            callback(result[0], result[1], round((monotonic() - started) * 1000))
+        except RuntimeError:
+            # The settings dialog may have been closed while the probe ran.
+            pass
+
+    Thread(target=run, daemon=True).start()
 
 
 class SQLServerConfigDialog(QDialog):
@@ -15,6 +75,7 @@ class SQLServerConfigDialog(QDialog):
     Модальное окно настройки подключения к SQL Server.
     """
     settings_saved = Signal(dict)
+    connection_tested = Signal(bool, str, int)
 
     def __init__(self, current_config: Optional[Dict[str, Any]] = None, parent=None):
         super().__init__(parent)
@@ -24,6 +85,7 @@ class SQLServerConfigDialog(QDialog):
 
         self._init_ui()
         self._load_config_to_ui()
+        self.connection_tested.connect(self._show_connection_test)
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
@@ -35,8 +97,8 @@ class SQLServerConfigDialog(QDialog):
 
         btn_layout.addStretch()
 
-        self.btn_save = QPushButton("💾 Сохранить настройки")
-        self.btn_save.setStyleSheet("background-color: #2e7d32; color: white; font-weight: bold; padding: 6px 16px;")
+        self.btn_save = QPushButton("Сохранить настройки")
+        self.btn_save.setProperty("primary", True)
         self.btn_save.clicked.connect(self._on_save_clicked)
         btn_layout.addWidget(self.btn_save)
 
@@ -61,9 +123,16 @@ class SQLServerConfigDialog(QDialog):
         form_layout.addRow("База данных:", self.txt_database)
 
         self.cmb_driver = QComboBox()
-        drivers = MSSQLManager.get_available_drivers()
-        self.cmb_driver.addItems(drivers if drivers else MSSQLManager.DEFAULT_DRIVERS)
+        self._installed_drivers = MSSQLManager.get_available_drivers()
+        self.cmb_driver.addItems(self._installed_drivers)
+        self.cmb_driver.setPlaceholderText("Выберите установленный драйвер")
+        self.cmb_driver.setCurrentIndex(-1)
+        self.cmb_driver.setEnabled(bool(self._installed_drivers))
         form_layout.addRow("Драйвер ODBC:", self.cmb_driver)
+        self.lbl_driver_hint = _plain_label()
+        self.lbl_driver_hint.setObjectName("integrationStatus")
+        form_layout.addRow(self.lbl_driver_hint)
+        self.cmb_driver.currentIndexChanged.connect(self._update_driver_state)
 
         self.cmb_auth = QComboBox()
         self.cmb_auth.addItem("Windows Authentication (Trusted_Connection)", "windows")
@@ -81,9 +150,9 @@ class SQLServerConfigDialog(QDialog):
         form_layout.addRow("Пароль SQL:", self.txt_password)
 
         self.cmb_encrypt = QComboBox()
-        self.cmb_encrypt.addItem("Отключено (Encrypt=no, TrustServerCertificate=yes) — рекомендуется в LAN", "no")
-        self.cmb_encrypt.addItem("Опционально (Encrypt=yes, TrustServerCertificate=yes)", "optional")
-        self.cmb_encrypt.addItem("Строгое шифрование (Encrypt=yes, TrustServerCertificate=no)", "strict")
+        self.cmb_encrypt.addItem("Без требования шифрования", "no")
+        self.cmb_encrypt.addItem("Шифрование без проверки сертификата", "optional")
+        self.cmb_encrypt.addItem("Шифрование с проверкой сертификата", "strict")
         form_layout.addRow("Режим шифрования TLS:", self.cmb_encrypt)
 
         self.spn_timeout = QSpinBox()
@@ -94,17 +163,13 @@ class SQLServerConfigDialog(QDialog):
 
         layout.addWidget(form_box)
 
-        test_box = QHBoxLayout()
-        self.btn_test_conn = QPushButton("⚡ Проверить подключение")
+        self.btn_test_conn = QPushButton("Проверить подключение")
         self.btn_test_conn.clicked.connect(self._on_test_connection)
-        test_box.addWidget(self.btn_test_conn)
-
-        self.lbl_test_result = QLabel("Статус подключения: не проверялся")
-        self.lbl_test_result.setStyleSheet("color: #888;")
-        test_box.addWidget(self.lbl_test_result)
-        test_box.addStretch()
-
-        layout.addLayout(test_box)
+        layout.addWidget(self.btn_test_conn, alignment=Qt.AlignLeft)
+        self.lbl_test_result = _plain_label("Статус подключения: не проверялось")
+        self.lbl_test_result.setObjectName("integrationStatus")
+        _status_label(self.lbl_test_result, "neutral", self.lbl_test_result.text())
+        layout.addWidget(self.lbl_test_result)
         layout.addStretch()
 
     def _on_auth_type_changed(self):
@@ -114,7 +179,7 @@ class SQLServerConfigDialog(QDialog):
 
     def _collect_config_from_ui(self) -> Dict[str, Any]:
         cfg = dict(self.config)
-        cfg["mock_mode"] = False
+        cfg.pop("mock_mode", None)
         cfg["server"] = self.txt_server.text().strip()
         cfg["database"] = self.txt_database.text().strip() or "ChestnyZnakDB"
         cfg["driver"] = self.cmb_driver.currentText()
@@ -135,9 +200,11 @@ class SQLServerConfigDialog(QDialog):
         self.txt_server.setText(srv_str)
         self.txt_database.setText(cfg.get("database", "ChestnyZnakDB"))
 
-        idx = self.cmb_driver.findText(cfg.get("driver", ""))
-        if idx >= 0:
-            self.cmb_driver.setCurrentIndex(idx)
+        saved_driver = str(cfg.get("driver") or "").strip()
+        idx = next((i for i, driver in enumerate(self._installed_drivers)
+                    if driver.casefold() == saved_driver.casefold()), -1)
+        self.cmb_driver.setCurrentIndex(idx)
+        self._update_driver_state()
 
         auth_val = cfg.get("auth_type", "windows")
         idx_auth = self.cmb_auth.findData(auth_val)
@@ -154,91 +221,153 @@ class SQLServerConfigDialog(QDialog):
 
         self._on_auth_type_changed()
 
+    def _update_driver_state(self):
+        selected = self.cmb_driver.currentText()
+        saved = str(self.config.get("driver") or "").strip()
+        driver_error = MSSQLManager.driver_configuration_error(selected or saved, self._installed_drivers)
+        if not selected and saved:
+            driver_error = f"Ранее выбран: {saved}. {driver_error}"
+        self.lbl_driver_hint.setVisible(bool(driver_error))
+        _status_label(self.lbl_driver_hint, "warning", driver_error)
+        enabled = bool(selected and not driver_error)
+        self.btn_save.setEnabled(enabled)
+        self.btn_test_conn.setEnabled(enabled and not getattr(self, "_probe_pending", False))
+
     def _on_test_connection(self):
+        if not self.btn_test_conn.isEnabled():
+            return
         cfg = self._collect_config_from_ui()
-        mgr = MSSQLManager(cfg)
-        self.lbl_test_result.setText("Подключение...")
-        ok, msg = mgr.test_connection()
+        if not cfg.get("server"):
+            _status_label(self.lbl_test_result, "warning", "Введите адрес сервера.")
+            return
+        self._probe_pending = True
+        self.btn_test_conn.setEnabled(False)
+        _status_label(self.lbl_test_result, "neutral", "Проверка подключения…")
+        _probe_sql(cfg, self.connection_tested.emit)
+
+    def _show_connection_test(self, ok, message, elapsed_ms):
+        self._probe_pending = False
+        self._update_driver_state()
         if ok:
-            self.lbl_test_result.setStyleSheet("color: #4caf50; font-weight: bold;")
-            self.lbl_test_result.setText("✓ " + msg)
-            QMessageBox.information(self, "Тест подключения", msg)
+            _status_label(self.lbl_test_result, "ok", f"Тестовый SQL-запрос выполнен · {elapsed_ms} мс")
         else:
-            self.lbl_test_result.setStyleSheet("color: #f44336; font-weight: bold;")
-            self.lbl_test_result.setText("✗ " + msg)
-            QMessageBox.critical(self, "Ошибка подключения", msg)
+            _status_label(self.lbl_test_result, "error", message)
 
     def _on_save_clicked(self):
+        if not self.btn_save.isEnabled():
+            return
         cfg = self._collect_config_from_ui()
         self.settings_saved.emit(cfg)
         self.accept()
 
 
 class SQLServerAdminPage(QWidget):
-    connection_checked = Signal(object, bool, str)
+    connection_checked = Signal(object, bool, str, int)
 
     def __init__(self, config_store=None, parent=None):
         super().__init__(parent)
         self.store = config_store
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(14)
         header = QHBoxLayout()
-        title = QLabel("SQL Server")
-        title.setStyleSheet("font-size:18px; font-weight:600;")
-        header.addWidget(title)
-        header.addStretch()
+        title = _plain_label("SQL Server")
+        title.setObjectName("integrationHeading")
+        header.addWidget(title, stretch=1)
         settings = QPushButton("Параметры подключения")
         settings.clicked.connect(self._open_settings_dialog)
         header.addWidget(settings)
         layout.addLayout(header)
+        subtitle = _plain_label("Параметры сервера и диагностика подключения с этого ПК.")
+        subtitle.setObjectName("integrationHelp")
+        layout.addWidget(subtitle)
 
-        form = QFormLayout()
-        self.lbl_cur_server = QLabel()
-        self.lbl_cur_db = QLabel()
-        self.lbl_conn_status = QLabel()
-        self.lbl_conn_status.setWordWrap(True)
-        form.addRow("Сервер", self.lbl_cur_server)
-        form.addRow("База данных", self.lbl_cur_db)
-        form.addRow("Статус", self.lbl_conn_status)
-        layout.addLayout(form)
+        connection = QFrame()
+        connection.setObjectName("card")
+        form = QFormLayout(connection)
+        form.setContentsMargins(16, 14, 16, 14)
+        form.setHorizontalSpacing(20)
+        form.setVerticalSpacing(8)
+        fields = (
+            ("Сервер", "lbl_cur_server"),
+            ("База данных", "lbl_cur_db"),
+            ("Драйвер ODBC", "lbl_cur_driver"),
+            ("Вход", "lbl_cur_auth"),
+            ("Шифрование", "lbl_cur_tls"),
+        )
+        for caption, attr in fields:
+            value = _plain_label()
+            value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            setattr(self, attr, value)
+            form.addRow(caption, value)
+        layout.addWidget(connection)
+        diagnostics = QFrame()
+        diagnostics.setObjectName("card")
+        status = QVBoxLayout(diagnostics)
+        status.setContentsMargins(16, 14, 16, 14)
+        status.setSpacing(8)
+        self.lbl_conn_status = _plain_label()
+        self.lbl_conn_status.setObjectName("integrationStatus")
+        status.addWidget(self.lbl_conn_status)
+        self.lbl_last_check = _plain_label()
+        self.lbl_last_check.setObjectName("integrationHelp")
+        status.addWidget(self.lbl_last_check)
+        caption = _plain_label("Тест выполняет пробный SQL-запрос. Он не проверяет права на запись, структуру таблиц и обмен с рабочими ПК.")
+        caption.setObjectName("integrationHelp")
+        status.addWidget(caption)
         self.btn_check = QPushButton("Проверить подключение")
+        self.btn_check.setProperty("primary", True)
         self.btn_check.clicked.connect(self._refresh_labels_from_cfg)
-        layout.addWidget(self.btn_check, alignment=Qt.AlignLeft)
+        status.addWidget(self.btn_check, alignment=Qt.AlignLeft)
+        layout.addWidget(diagnostics)
         layout.addStretch()
         self.connection_checked.connect(self._show_status)
         self._refresh_labels_from_cfg()
 
     def _refresh_labels_from_cfg(self):
-        from threading import Thread
-
         cfg = load_mssql_config(self.store)
-        self.lbl_cur_server.setText(cfg.get("server") or "Не указан")
-        self.lbl_cur_db.setText(cfg.get("database") or "ChestnyZnakDB")
-        self._connection_check = object()
-        token = self._connection_check
-        if not cfg.get("server"):
-            self._show_status(token, False, "Укажите адрес сервера")
+        server = str(cfg.get("server") or "").strip()
+        if server.upper() in ("MOCK", "DEMO"):
+            server = ""
+        self.lbl_cur_server.setText(server or "Не указан")
+        self.lbl_cur_db.setText(str(cfg.get("database") or "ChestnyZnakDB"))
+        driver = str(cfg.get("driver") or "").strip()
+        driver_error = MSSQLManager.driver_configuration_error(driver)
+        self.lbl_cur_driver.setText((driver + " · недоступен" if driver_error else driver) if driver else "Не выбран")
+        self.lbl_cur_auth.setText("Учётная запись SQL Server" if cfg.get("auth_type") == "sql" else "Учётная запись Windows")
+        self.lbl_cur_tls.setText({
+            "no": "Шифрование не требуется",
+            "optional": "Шифрование без проверки сертификата",
+            "strict": "Шифрование с проверкой сертификата",
+        }.get(cfg.get("encryption", "no"), "Неизвестный режим"))
+        self._connection_check = token = object()
+        self.lbl_last_check.setText("Результата проверки пока нет")
+        if not server:
+            self.btn_check.setEnabled(False)
+            message = "Не настроено. Укажите сервер в параметрах подключения."
+            if driver_error:
+                message += " " + driver_error
+            _status_label(self.lbl_conn_status, "warning", message)
+            return
+        if driver_error:
+            self.btn_check.setEnabled(False)
+            _status_label(self.lbl_conn_status, "warning", driver_error)
             return
         self.btn_check.setEnabled(False)
-        self.lbl_conn_status.setStyleSheet("color:#8b97a6;")
-        self.lbl_conn_status.setText("Проверка подключения…")
+        _status_label(self.lbl_conn_status, "neutral", "Проверка подключения…")
+        signal = self.connection_checked
+        _probe_sql(cfg, lambda ok, message, elapsed: signal.emit(token, ok, message, elapsed))
 
-        def check():
-            try:
-                ok, message = MSSQLManager(cfg).test_connection()
-            except Exception as exc:
-                ok, message = False, str(exc)
-            self.connection_checked.emit(token, ok, message)
-
-        Thread(target=check, daemon=True).start()
-
-    def _show_status(self, token, ok, message):
+    def _show_status(self, token, ok, message, elapsed_ms):
         if token is not self._connection_check:
             return
         self.btn_check.setEnabled(True)
-        color = "#22c55e" if ok else "#ef4444"
-        self.lbl_conn_status.setStyleSheet(f"color:{color}; font-weight:bold;")
-        self.lbl_conn_status.setText("Подключено" if ok else message)
+        checked = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        self.lbl_last_check.setText(f"Последняя проверка: {checked} · {elapsed_ms} мс")
+        if ok:
+            _status_label(self.lbl_conn_status, "ok", "Тестовый SQL-запрос выполнен")
+        else:
+            _status_label(self.lbl_conn_status, "error", "Нет подтверждённой связи. " + message)
 
     def _open_settings_dialog(self):
         dialog = SQLServerConfigDialog(load_mssql_config(self.store), self)

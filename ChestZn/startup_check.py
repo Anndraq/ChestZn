@@ -145,6 +145,23 @@ def check_database(force: bool = False) -> dict:
         }
 
 
+def _connected_devices_message(connected, *, scanner=False):
+    labels = []
+    for device in connected:
+        name = str(device.get("name") or ("Сканер ШК" if scanner else "Принтер"))
+        if scanner:
+            connection = str(device.get("connect_type") or "")
+            identifier = str(device.get("scanner_uid") or "")
+            hint = identifier[-6:] if identifier.startswith("HID:") else ""
+            suffix = " · ".join(filter(None, (connection, hint)))
+        else:
+            suffix = str(device.get("port") or "").strip()
+            if suffix == "—":
+                suffix = ""
+        labels.append(f"• {name}" + (f" · {suffix}" if suffix else ""))
+    return f"Подключено: {len(labels)}\n" + "\n".join(labels)
+
+
 def check_printer(force_refresh: bool = False) -> dict:
     """Мгновенная неблокирующая проверка принтера через кэш device_discovery."""
     try:
@@ -153,12 +170,11 @@ def check_printer(force_refresh: bool = False) -> dict:
 
         connected = detect_local_printers(connected_only=True, force_refresh=force_refresh)
         if connected:
-            pr_name = connected[0].get("name", "Принтер")
             return {
                 "name": "Принтер",
                 "status": "ok",
                 "severity": None,
-                "message": f"Подключён: {pr_name}",
+                "message": _connected_devices_message(connected),
                 "hint": "",
             }
 
@@ -191,14 +207,11 @@ def check_scanner(force_refresh: bool = False) -> dict:
         from device_discovery import detect_local_scanners
         scanners = detect_local_scanners(connected_only=True, force_refresh=force_refresh)
         if scanners:
-            sc_name = scanners[0].get("name", "Сканер ШК")
-            conn_type = scanners[0].get("connect_type", "")
-            type_str = f" ({conn_type})" if conn_type else ""
             return {
                 "name": "Сканер",
                 "status": "ok",
                 "severity": None,
-                "message": f"Подключён: {sc_name}{type_str}",
+                "message": _connected_devices_message(scanners, scanner=True),
                 "hint": "",
             }
 

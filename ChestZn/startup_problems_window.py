@@ -404,6 +404,7 @@ class StartupProblemsWindow(QDialog):
         v.addLayout(head)
 
         msg = QLabel(p["message"])
+        msg.setTextFormat(Qt.PlainText)
         msg.setObjectName("problemMessage")
         msg.setProperty("color", p["status"])
         msg.setWordWrap(True)
@@ -411,6 +412,7 @@ class StartupProblemsWindow(QDialog):
 
         if p.get("hint"):
             hint = QLabel(p["hint"])
+            hint.setTextFormat(Qt.PlainText)
             hint.setObjectName("problemHint")
             hint.setWordWrap(True)
             v.addWidget(hint)

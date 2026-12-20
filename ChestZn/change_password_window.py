@@ -35,24 +35,18 @@ class ChangePasswordWindow(QDialog):
         # ---------- Заголовок ----------
         title = QLabel("СМЕНА ПАРОЛЯ")
         title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet("""
-            color: #e6edf3;
-            font-size: 14px;
-            font-weight: 600;
-            letter-spacing: 2px;
-        """)
+        title.setObjectName("sectionTitle")
         root.addWidget(title)
 
         subtitle = QLabel(f"Пользователь: {login}")
         subtitle.setAlignment(Qt.AlignCenter)
-        subtitle.setStyleSheet("color: #8b97a6; font-size: 12px;")
+        subtitle.setObjectName("subtitle")
         root.addWidget(subtitle)
 
         root.addSpacing(8)
 
         # ---------- Текущий пароль ----------
         label_cur = QLabel("Текущий пароль:")
-        label_cur.setStyleSheet("color: #e6edf3; font-size: 12px;")
         root.addWidget(label_cur)
 
         self.current_input = QLineEdit()
@@ -64,7 +58,6 @@ class ChangePasswordWindow(QDialog):
 
         # ---------- Новый пароль ----------
         label_new = QLabel("Новый пароль:")
-        label_new.setStyleSheet("color: #e6edf3; font-size: 12px;")
         root.addWidget(label_new)
 
         self.new_input = QLineEdit()
@@ -76,7 +69,6 @@ class ChangePasswordWindow(QDialog):
 
         # ---------- Повтор пароля ----------
         label_rep = QLabel("Повторите пароль:")
-        label_rep.setStyleSheet("color: #e6edf3; font-size: 12px;")
         root.addWidget(label_rep)
 
         self.repeat_input = QLineEdit()
@@ -89,7 +81,8 @@ class ChangePasswordWindow(QDialog):
         # ---------- Ошибка ----------
         self.error_label = QLabel("")
         self.error_label.setAlignment(Qt.AlignCenter)
-        self.error_label.setStyleSheet("color: #ef4444; font-size: 12px;")
+        self.error_label.setObjectName("integrationStatus")
+        self.error_label.setProperty("state", "error")
         self.error_label.setMinimumHeight(18)
         root.addWidget(self.error_label)
 
@@ -105,6 +98,7 @@ class ChangePasswordWindow(QDialog):
 
         self.btn_save = QPushButton("Сменить пароль")
         self.btn_save.setObjectName("saveButton")
+        self.btn_save.setProperty("primary", True)
         self.btn_save.setMinimumHeight(40)
         self.btn_save.setDefault(True)
         self.btn_save.clicked.connect(self.try_change)
@@ -121,9 +115,6 @@ class ChangePasswordWindow(QDialog):
         self.repeat_input.returnPressed.connect(self.try_change)
         QShortcut(QKeySequence("Escape"), self, self.reject)
 
-        # ---------- Стили ----------
-        self._apply_style()
-
         # ---------- Фокус ----------
         QTimer.singleShot(0, self.current_input.setFocus)
 
@@ -133,51 +124,6 @@ class ChangePasswordWindow(QDialog):
 
     def _focus_repeat(self):
         self.repeat_input.setFocus()
-
-    # ------------------------------------------------------------------
-    def _apply_style(self):
-        self.setStyleSheet("""
-            QDialog#changePasswordWindow {
-                background-color: #0f1419;
-            }
-            QLineEdit#pwdInput {
-                background-color: #1c2530;
-                border: 1px solid #2a3542;
-                border-radius: 8px;
-                padding: 8px 14px;
-                color: #e6edf3;
-                font-size: 13px;
-            }
-            QLineEdit#pwdInput:focus {
-                border: 2px solid #3b82f6;
-                padding: 7px 13px;
-            }
-            QPushButton#saveButton {
-                background-color: #3b82f6;
-                border: none;
-                border-radius: 8px;
-                color: #ffffff;
-                font-size: 13px;
-                font-weight: 600;
-            }
-            QPushButton#saveButton:hover {
-                background-color: #2563eb;
-            }
-            QPushButton#saveButton:pressed {
-                background-color: #1d4ed8;
-            }
-            QPushButton#cancelButton {
-                background-color: transparent;
-                border: 1px solid #2a3542;
-                border-radius: 8px;
-                color: #8b97a6;
-                font-size: 13px;
-            }
-            QPushButton#cancelButton:hover {
-                background-color: #1c2530;
-                color: #e6edf3;
-            }
-        """)
 
     # ------------------------------------------------------------------
     def try_change(self):

@@ -4,8 +4,6 @@
 Справочники (точки, шаблоны, интеграции) остаются статичными.
 """
 from datetime import datetime
-import random
-import string
 import hashlib
 import os
 import re
@@ -19,26 +17,11 @@ class Store:
         db.init_db()
 
         # ---------- Точки (из БД) ----------
-        self._ensure_points_seeded()
         self.points = self._load_points()
 
-        self.current_point = "T-01"
-        self.current_operator = "Оператор"
+        self.current_point = ""
+        self.current_operator = ""
         self.current_user = None
-
-        self.integrations = {
-            "gis_mt": {"key": "gis_mt", "name": "ГИС МТ / Честный знак",
-                       "status": "ok", "last": "08:14:23", "calls_today": 0,
-                       "endpoint": "https://ismp.crpt.ru/api/v3/",
-                       "contour": "боевой (prod)"},
-            "onec": {"key": "onec", "name": "1С / WMS",
-                     "status": "error", "last": "08:12:01", "calls_today": 0,
-                     "endpoint": "http://1c.local/hs/wms/",
-                     "contour": "prod · timeout"},
-        }
-
-        self._ensure_seed_data()
-        self._ensure_users_seeded()
 
         try:
             self.migrate_audit_hmac()
@@ -55,56 +38,6 @@ class Store:
     # ==========================================================
     # Точки и компьютеры
     # ==========================================================
-    _DEFAULT_POINTS = [
-        {
-            "id": "T-01", "name": "Склад-Восток",
-            "address": "Корпус А, 1 этаж",
-            "ip": "", "printer": "",
-            "operator": "Оператор", "online": 1,
-            "template": "electronics", "sort_order": 10,
-            "computers": [],
-        },
-        {
-            "id": "T-02", "name": "Склад-Запад",
-            "address": "Корпус Б, 2 этаж",
-            "ip": "", "printer": "",
-            "operator": "Оператор", "online": 1,
-            "template": "shoes", "sort_order": 20,
-            "computers": [],
-        },
-        {
-            "id": "T-03", "name": "Пост-Север",
-            "address": "КПП-3",
-            "ip": "", "printer": "",
-            "operator": "Оператор", "online": 0,
-            "template": "electronics", "sort_order": 30,
-            "computers": [],
-        },
-    ]
-
-    def _ensure_points_seeded(self):
-        """Наполнить таблицу points, если она пустая."""
-        import json
-        with db.get_conn() as conn:
-            n = conn.execute(
-                "SELECT COUNT(*) AS c FROM points"
-            ).fetchone()["c"]
-            if n > 0:
-                return
-
-            for p in self._DEFAULT_POINTS:
-                conn.execute(
-                    "INSERT INTO points "
-                    "(id, name, address, ip, printer, operator, online, "
-                    " template, computers_json, sort_order) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (p["id"], p["name"], p["address"], p["ip"],
-                     p["printer"], p["operator"], p["online"],
-                     p["template"],
-                     json.dumps(p["computers"], ensure_ascii=False),
-                     p["sort_order"])
-                )
-
     def _load_points(self) -> list:
         """Загрузить точки из БД."""
         import json
@@ -460,6 +393,29 @@ class Store:
             ).fetchone()
         return dict(r) if r else None
 
+    @staticmethod
+    def _check_scanner_printer_binding(conn, computer_id, printer_id, scanner_id=""):
+        if not printer_id:
+            return
+        from workstation_engine import _printer_identities
+
+        target = conn.execute(
+            "SELECT name, ip, port FROM printers WHERE id=? AND computer_id=? AND deleted=0",
+            (printer_id, computer_id),
+        ).fetchone()
+        if not target:
+            raise ValueError("Выбранный принтер не найден у этого ПК.")
+        identities = _printer_identities(dict(target))
+        existing = conn.execute(
+            "SELECT s.name AS scanner, p.name, p.ip, p.port FROM scanners s "
+            "JOIN printers p ON p.id=s.printer_id WHERE s.computer_id=? "
+            "AND s.id<>? AND s.deleted=0 AND p.deleted=0",
+            (computer_id, scanner_id),
+        )
+        for row in existing:
+            if identities & _printer_identities(dict(row)):
+                raise ValueError(f"Принтер «{target['name']}» уже привязан к сканеру «{row['scanner']}».")
+
     def create_scanner(self, computer_id: str, name: str,
                        operator: str = "",
                        printer_id: str = None,
@@ -475,6 +431,8 @@ class Store:
 
         try:
             with db.get_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self._check_scanner_printer_binding(conn, computer_id, printer_id)
                 conn.execute(
                     "INSERT INTO scanners "
                     "(id, node_id, computer_id, printer_id, name, operator, "
@@ -511,6 +469,8 @@ class Store:
 
         try:
             with db.get_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self._check_scanner_printer_binding(conn, new["computer_id"], new["printer_id"], scanner_id)
                 conn.execute(
                     "UPDATE scanners SET "
                     "  name = ?, operator = ?, printer_id = ?, "
@@ -546,19 +506,6 @@ class Store:
     # ==========================================================
     # Seed / загрузка
     # ==========================================================
-    def _ensure_seed_data(self):
-        """Демо-заполнение отключено: база работает только с реальными кодами ЧЗ и привязками."""
-        return
-    def _make_cz(self, gtin: str, idx: int) -> dict:
-        sn = f"SN{idx:07d}"
-        verify = ''.join(random.choices(string.ascii_uppercase + string.digits, k=4))
-        crypto = ''.join(random.choices(string.ascii_uppercase + string.digits, k=8))
-        return {
-            "gtin": gtin,
-            "sn": sn,
-            "code": f"01{gtin}21{sn}\x1d91{verify}\x1d92{crypto}",
-        }
-
     def _load_counter(self) -> dict:
         with db.get_conn() as conn:
             row = conn.execute(
@@ -1026,7 +973,7 @@ class Store:
             rows = conn.execute(
                 "SELECT id, code, name, is_default, version, "
                 "       width_mm, height_mm, dpi, fields_json, "
-                "       sort_order, config_json "
+                "       sort_order, config_json, category "
                 "FROM label_templates ORDER BY sort_order, id"
             ).fetchall()
 
@@ -1077,7 +1024,7 @@ class Store:
             r = conn.execute(
                 "SELECT id, code, name, is_default, version, "
                 "       width_mm, height_mm, dpi, fields_json, "
-                "       sort_order, config_json "
+                "       sort_order, config_json, category "
                 "FROM label_templates WHERE code = ?",
                 (code,)
             ).fetchone()
@@ -1130,7 +1077,7 @@ class Store:
 
     def create_template(self, code: str, name: str,
                         config: dict = None,
-                        is_default: bool = False) -> dict:
+                        is_default: bool = False, *, category: str = "", from_sync: bool = False) -> dict:
         """Создать шаблон с конфигурацией трёх вкладок."""
         import json
 
@@ -1160,6 +1107,13 @@ class Store:
 
         try:
             with db.get_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if from_sync and conn.execute(
+                    "SELECT 1 FROM deleted_label_templates WHERE code = ?", (code,)
+                ).fetchone():
+                    return {"ok": False, "info": "Этот шаблон был удалён на данном ПК"}
+                if not from_sync:
+                    conn.execute("DELETE FROM deleted_label_templates WHERE code = ?", (code,))
                 if is_default:
                     conn.execute(
                         "UPDATE label_templates SET is_default = 0"
@@ -1167,17 +1121,29 @@ class Store:
                 conn.execute(
                     "INSERT INTO label_templates "
                     "(code, name, is_default, width_mm, height_mm, dpi, "
-                    " fields_json, sort_order, config_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " fields_json, sort_order, config_json, category) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (code, name, 1 if is_default else 0,
                      config["combined"]["w"],
                      config["combined"]["h"],
                      config["combined"]["dpi"],
                      json.dumps(config["combined"]["fields"], ensure_ascii=False),
                      100,
-                     json.dumps(config, ensure_ascii=False))
+                     json.dumps(config, ensure_ascii=False), category.strip())
                 )
             return {"ok": True, "info": f"Шаблон «{name}» создан"}
+        except Exception as e:
+            return {"ok": False, "info": str(e)}
+
+    def set_template_category(self, code: str, category: str) -> dict:
+        """Изменить только категорию для списка макетов."""
+        try:
+            with db.get_conn() as conn:
+                updated = conn.execute(
+                    "UPDATE label_templates SET category = ? WHERE code = ?",
+                    (category.strip(), code),
+                ).rowcount
+            return {"ok": bool(updated), "info": "" if updated else "Шаблон не найден"}
         except Exception as e:
             return {"ok": False, "info": str(e)}
 
@@ -1235,6 +1201,7 @@ class Store:
                     (code,)
                 )
                 conn.execute("DELETE FROM label_templates WHERE code = ?", (code,))
+                conn.execute("INSERT OR IGNORE INTO deleted_label_templates(code) VALUES (?)", (code,))
             return {"ok": True, "info": f"Шаблон «{tpl['name']}» удалён"}
         except Exception as e:
             return {"ok": False, "info": str(e)}
@@ -1616,29 +1583,26 @@ class Store:
         )
         return h.hex(), salt.hex()
 
-    def _ensure_users_seeded(self):
+    def has_local_users(self) -> bool:
         with db.get_conn() as conn:
-            n = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
-            if n > 0:
-                return
+            return conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
 
-            default_users = [
-                ("admin",      "Администратор системы",     "Администратор",  "Все",   "admin123"),
-                ("i.ivanov",   "Иванов Иван Иванович",      "Оператор",       "T-01",  "1234"),
-                ("a.petrova",  "Петрова Анна Сергеевна",    "Оператор",       "T-02",  "1234"),
-                ("v.sidorov",  "Сидоров Виктор Петрович",   "Оператор",       "T-03",  "1234"),
-                ("d.kuznetsov","Кузнецов Дмитрий Олегович", "Старший смены",  "Все",   "1234"),
-                ("e.morozova", "Морозова Елена Владимировна","Администратор","Все",   "1234"),
-            ]
-
-            for login, fio, role, point, pwd in default_users:
-                h, s = self._hash_password(pwd)
-                conn.execute(
-                    "INSERT OR IGNORE INTO users "
-                    "(login, fio, role, point, password_hash, password_salt) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (login, fio, role, point, h, s)
-                )
+    def create_initial_admin(self, password: str) -> dict:
+        """Provision the first local administrator only, with an operator-chosen password."""
+        if not isinstance(password, str) or len(password) < 10 or not password.strip():
+            return {"ok": False, "info": "Пароль должен содержать не менее 10 символов."}
+        pwd_hash, pwd_salt = self._hash_password(password)
+        with db.get_conn() as conn:
+            created = conn.execute(
+                "INSERT INTO users (login, fio, role, point, password_hash, password_salt) "
+                "SELECT 'admin', 'Администратор системы', 'Администратор', 'Все', ?, ? "
+                "WHERE NOT EXISTS (SELECT 1 FROM users)",
+                (pwd_hash, pwd_salt),
+            ).rowcount == 1
+        if not created:
+            return {"ok": False, "info": "В этой базе уже есть пользователи. Войдите под существующей учётной записью."}
+        self.users = self.list_users()
+        return {"ok": True, "info": "Учётная запись администратора создана."}
 
     def check_login(self, login: str, password: str):
         if not login or not password:

@@ -23,6 +23,7 @@ import platform
 import subprocess
 import time
 import threading
+from pathlib import Path
 from typing import List, Dict, Any, Tuple, Optional
 
 _DISCOVERY_LOCK = threading.Lock()
@@ -345,6 +346,17 @@ def _scan_printers_sync(force: bool = False) -> Tuple[List[Dict[str, Any]], List
     return connected_list, all_list
 
 
+def _registered_hid_names():
+    """An explicitly identified keyboard scanner need not be on the vendor list."""
+    path = Path(os.environ.get("APPDATA", Path.home())) / "ChestZn" / "devices_config.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        names = data.get("hid_scanners") if isinstance(data, dict) else None
+        return {str(key).upper(): str(value or "") for key, value in names.items()} if isinstance(names, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _scan_scanners_sync(force: bool = False) -> List[Dict[str, Any]]:
     """Синхронно формирует список реально подключенных сканеров штрихкодов."""
     if platform.system() != "Windows":
@@ -359,7 +371,9 @@ def _scan_scanners_sync(force: bool = False) -> List[Dict[str, Any]]:
         ports = serial.tools.list_ports.comports()
 
         for port in ports:
-            dev = port.device
+            dev = str(port.device or "").strip().upper()
+            if not dev or dev in seen_identifiers:
+                continue
             desc = port.description or ""
             hwid = port.hwid or ""
 
@@ -432,7 +446,8 @@ def _scan_scanners_sync(force: bool = False) -> List[Dict[str, Any]]:
     # Б. Клавиатурные сканеры. Родительский USB-узел и HID-коллекции
     # других типов не доказывают наличие клавиатурного интерфейса.
     try:
-        from hid_scanners import WindowsRawInput
+        from hid_scanners import WindowsRawInput, device_key
+        enrolled = _registered_hid_names()
         _refresh_ps_hardware_snapshot(force=force)
         with _DISCOVERY_LOCK:
             pnp_names = {
@@ -446,16 +461,16 @@ def _scan_scanners_sync(force: bool = False) -> List[Dict[str, Any]]:
             name = pnp_names.get(instance, "")
             vendor_name = next((label for vid, label in BARCODE_SCANNER_HID_VENDORS.items()
                                 if f"vid_{vid}" in instance), "")
-            if not vendor_name and not any(key in name.lower() for key in SCANNER_NAME_KEYWORDS):
+            uid = device_key(path)
+            if uid not in enrolled and not vendor_name and not any(key in name.lower() for key in SCANNER_NAME_KEYWORDS):
                 continue
-            match = re.search(r"vid_[0-9a-f]{4}&pid_[0-9a-f]{4}", instance)
-            model = match.group(0) if match else name.lower()
-            if model in seen_identifiers:
+            if uid in seen_identifiers:
                 continue
-            seen_identifiers.add(model)
+            seen_identifiers.add(uid)
             scanners.append({
-                "name": f"USB-сканер ({vendor_name or name})",
+                "name": enrolled.get(uid) or f"USB-сканер ({vendor_name or name or 'HID'})",
                 "device": "USB-HID",
+                "scanner_uid": uid,
                 "description": name or "USB-HID сканер штрихкодов",
                 "connect_type": "USB-HID",
                 "online": True,

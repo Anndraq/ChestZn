@@ -120,6 +120,20 @@ def printer_target(config):
 def enqueue(conn, event, result, *, is_copy=False):
     """Вставить задание в той же транзакции, в которой резервируется код."""
     config = {key: event["config"][key] for key in _PRINT_FIELDS if key in event["config"]}
+    if not is_copy and "gtin_templates" in event:
+        from product_catalog import normalize_gtin
+        gtin = normalize_gtin(result["gtin"])
+        variants = event["gtin_templates"]
+        if gtin and variants is None:
+            # Ручная загрузка на этом ПК использует его локальные привязки.
+            row = conn.execute(
+                "SELECT template_code FROM template_bindings WHERE gtin_prefix=?",
+                (gtin,),
+            ).fetchone()
+            if row:
+                config["template_code"] = row[0]
+        elif gtin and gtin in variants:
+            config["template_code"] = variants[gtin]
     target = printer_target(config)
     if not target:
         raise ValueError("Не выбран принтер для задания")
@@ -127,12 +141,12 @@ def enqueue(conn, event, result, *, is_copy=False):
     conn.execute(
         "INSERT INTO scan_events "
         "(id, node_id, computer_id, scanner_id, scanner_uid, printer_id, point_id, operator, "
-        "cz_code, gtin, sn, barcode, batch_name, package_id, print_config, status, is_copy, pallet_batch_key) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+        "cz_code, gtin, sn, barcode, batch_name, package_id, print_config, status, is_copy, pallet_batch_key, operator_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
         (event["id"], node_id, node_id, event["scanner"], event.get("scanner_uid"), target, result["point"],
          event["operator"], result["code"], result["gtin"], result["sn"], result["barcode"],
          event["batch_name"], event["package_id"], json.dumps(config, ensure_ascii=False), int(is_copy),
-         event.get("pallet_batch_key")),
+         event.get("pallet_batch_key"), event.get("operator_id")),
     )
     record_code_event(conn, event["id"], "queued", "queued")
     if not is_copy:
@@ -203,12 +217,25 @@ def finish(job_id, success, error="", *, confirmed=False):
         return dict(row, status=status, error=error)
 
 
-def retry(job_id):
+def mark_uncertain(job_id, detail):
+    """Остановить очередь этого принтера до проверки результата оператором."""
+    with db.get_conn() as conn:
+        if conn.execute(
+            "UPDATE scan_events SET status='uncertain',print_pid=NULL,error=? "
+            "WHERE id=? AND status='printing' AND print_config IS NOT NULL", (detail, job_id),
+        ).rowcount:
+            record_code_event(conn, job_id, "uncertain", "uncertain", detail)
+            return dict(conn.execute("SELECT * FROM scan_events WHERE id=?", (job_id,)).fetchone())
+
+
+def retry(job_id, *, confirmed_not_printed=False):
+    """Неизвестный результат требует проверки этикетки и очереди принтера."""
+    previous = "uncertain" if confirmed_not_printed else "failed"
     with db.get_conn() as conn:
         updated = conn.execute(
-            "UPDATE scan_events SET status = 'queued', error = NULL "
-            "WHERE id = ? AND status IN ('failed', 'uncertain') AND print_config IS NOT NULL",
-            (job_id,),
+            "UPDATE scan_events SET status = 'queued', error = NULL, retry_count=retry_count+1 "
+            "WHERE id = ? AND status = ? AND print_config IS NOT NULL",
+            (job_id, previous),
         ).rowcount == 1
         if updated:
             record_code_event(conn, job_id, "retry", "queued")

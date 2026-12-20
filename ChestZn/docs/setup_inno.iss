@@ -1,77 +1,308 @@
-; Inno Setup Script для создания инсталлятора Dotmark_Setup.exe
-; Официальный установщик Dotmark · Система маркировки (Честный ЗНАК)
-
-#define MyAppName "Dotmark"
-#define MyAppFullName "Dotmark · Система маркировки"
-#define MyAppVersion "2.2.0"
-#define MyAppPublisher "Dotmark Team"
-#define MyAppURL "https://github.com/Anndraq/ChestZn"
-#define MyAppExeName "Dotmark.exe"
+﻿; Dotmark SETUP. Build with make_setup.ps1 and an explicit released Dotmark.exe.
+#ifndef PayloadDir
+  #define PayloadDir "..\dist"
+#endif
+#ifndef DistDir
+  #define DistDir "..\dist_installer"
+#endif
+#ifndef AppVersion
+  #define AppVersion "1.0"
+#endif
 
 [Setup]
 AppId={{9C52E523-2892-4217-B5E3-72C411082AA1}
-AppName={#MyAppFullName}
-AppVersion={#MyAppVersion}
-AppPublisher={#MyAppPublisher}
-AppPublisherURL={#MyAppURL}
-AppSupportURL={#MyAppURL}
-AppUpdatesURL={#MyAppURL}
-DefaultDirName={autopf}\{#MyAppName}
+AppName=Dotmark
+AppVersion={#AppVersion}
+AppPublisher=Dotmark
+AppPublisherURL=https://github.com/Anndraq/ChestZn
+AppSupportURL=https://github.com/Anndraq/ChestZn/issues
+DefaultDirName={autopf}\Dotmark
 DisableProgramGroupPage=yes
-OutputDir=dist_installer
+OutputDir={#DistDir}
 OutputBaseFilename=Dotmark_Setup
-SetupIconFile=app.ico
-Compression=lzma2/ultra64
+SetupIconFile=..\app.ico
+Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayIcon={app}\Dotmark.exe
+RestartApplications=no
 
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checked
-Name: "firewallrule"; Description: "Разрешить сетевой обмен с Мастер-ПК (порт TCP 8765)"; GroupDescription: "Сетевые компоненты:"; Flags: checked
-
-[Dirs]
-Name: "{userappdata}\ChestZn"
-Name: "{userappdata}\ChestZn\logs"
-Name: "{userappdata}\ChestZn\backups"
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
+Name: "sqlclient"; Description: "Проверить драйвер для прямого подключения к MS SQL Server"; Flags: unchecked
 
 [Files]
-Source: "dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "app.ico"; DestDir: "{app}"; Flags: ignoreversion
-Source: "logo.png"; DestDir: "{app}"; Flags: ignoreversion
-Source: "brand_header.png"; DestDir: "{app}"; Flags: ignoreversion
-; Если в папку redist положен VC_redist.x64.exe — он будет установлен автоматически при необходимости
-Source: "redist\VC_redist.x64.exe"; DestDir: "{tmp}"; Flags: ignoreversion skipifsourcedoesntexist deleteafterinstall
+Source: "{#PayloadDir}\Dotmark.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "README.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "requirements.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "install-gs.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "admin.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "operator.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "printer.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "problems.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "database.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "backup.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\support\check-printing.ps1"; DestDir: "{app}\support"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppFullName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"
-Name: "{autodesktop}\{#MyAppFullName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"; Tasks: desktopicon
+Name: "{autoprograms}\Dotmark"; Filename: "{app}\Dotmark.exe"
+Name: "{autodesktop}\Dotmark"; Filename: "{app}\Dotmark.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{tmp}\VC_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Установка системных библиотек Microsoft Visual C++ Redistributable..."; Flags: waituntilterminated skipifdoesntexist; Check: NeedsVCRedist
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Dotmark Sync"" dir=in action=allow program=""{app}\{#MyAppExeName}"" enable=yes"; Flags: runhidden skipifdoesntexist; Tasks: firewallrule; Check: IsAdminInstallMode
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppFullName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Dotmark.exe"; Description: "Запустить Dotmark"; Flags: nowait postinstall skipifsilent unchecked runasoriginaluser
 
 [Code]
-function NeedsVCRedist(): Boolean;
+const
+  GsUrl = 'https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10081/gs10081w64.exe';
+  GsSha256 = 'e661bfbbbbbd3935a5b6f26dd5e5856e3b1434288178a1132be1cdd5fc28adb8';
+  VcUrl = 'https://aka.ms/vc14/vc_redist.x64.exe';
+  OdbcUrl = 'https://go.microsoft.com/fwlink/?linkid=2388792';
+
+var
+  DownloadPage: TDownloadWizardPage;
+
+procedure InitializeWizard;
+begin
+  DownloadPage := CreateDownloadPage('Загрузка компонентов',
+    'Файл будет загружен с сайта производителя.', nil);
+end;
+
+function VcInstalled: Boolean;
 var
   Installed: Cardinal;
 begin
-  Result := True;
-  if RegQueryDWordValue(HKLM, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed) then
+  Result := RegQueryDWordValue(HKLM64,
+    'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64',
+    'Installed', Installed) and (Installed = 1);
+end;
+
+function OdbcInstalled: Boolean;
+var
+  State: String;
+begin
+  Result := (RegQueryStringValue(HKLM64, 'SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers',
+    'ODBC Driver 17 for SQL Server', State) and (CompareText(State, 'Installed') = 0)) or
+    (RegQueryStringValue(HKLM64, 'SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers',
+    'ODBC Driver 18 for SQL Server', State) and (CompareText(State, 'Installed') = 0));
+end;
+
+function HasGsConsole(Path: String): Boolean;
+begin
+  Path := Trim(Path);
+  if (Length(Path) >= 2) and (Path[1] = '"') and (Path[Length(Path)] = '"') then
+    Path := Copy(Path, 2, Length(Path) - 2);
+  Result := (Path <> '') and
+    (FileExists(AddBackslash(Path) + 'gswin64c.exe') or
+     FileExists(AddBackslash(Path) + 'gswin32c.exe'));
+end;
+
+function HasGsRegistry(Root: Integer; Base: String): Boolean;
+var
+  Names: TArrayOfString;
+  DllPath: String;
+  I: Integer;
+begin
+  Result := False;
+  if RegGetSubkeyNames(Root, Base, Names) then
+    for I := 0 to GetArrayLength(Names) - 1 do
+      if RegQueryStringValue(Root, Base + '\' + Names[I], 'GS_DLL', DllPath) and
+         HasGsConsole(ExtractFileDir(DllPath)) then
+      begin
+        Result := True;
+        Exit;
+      end;
+end;
+
+function HasGsInFolder(Folder: String): Boolean;
+var
+  Found: TFindRec;
+begin
+  Result := False;
+  if FindFirst(AddBackslash(Folder) + 'gs*', Found) then
+    try
+      repeat
+        if ((Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and
+           HasGsConsole(AddBackslash(Folder) + Found.Name + '\bin') then
+        begin
+          Result := True;
+          Exit;
+        end;
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+end;
+
+function HasGsInPath: Boolean;
+var
+  Paths, Part: String;
+  Sep: Integer;
+begin
+  Result := False;
+  Paths := GetEnv('PATH');
+  while Paths <> '' do
   begin
-    if Installed = 1 then
-      Result := False;
+    Sep := Pos(';', Paths);
+    if Sep = 0 then
+      Sep := Length(Paths) + 1;
+    Part := Copy(Paths, 1, Sep - 1);
+    Delete(Paths, 1, Sep);
+    if HasGsConsole(Part) then
+    begin
+      Result := True;
+      Exit;
+    end;
   end;
-  if Result and RegQueryDWordValue(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed) then
+end;
+
+function GhostscriptInstalled: Boolean;
+begin
+  Result := HasGsRegistry(HKLM64, 'Software\GPL Ghostscript') or
+    HasGsRegistry(HKLM32, 'Software\GPL Ghostscript') or
+    HasGsRegistry(HKCU64, 'Software\GPL Ghostscript') or
+    HasGsRegistry(HKCU32, 'Software\GPL Ghostscript') or
+    HasGsRegistry(HKLM64, 'Software\Artifex Ghostscript') or
+    HasGsRegistry(HKCU64, 'Software\Artifex Ghostscript') or
+    HasGsInFolder(ExpandConstant('{commonpf64}\gs')) or
+    HasGsInFolder(ExpandConstant('{commonpf32}\gs')) or HasGsInPath;
+end;
+
+function MicrosoftSigned(Path: String): Boolean;
+var
+  Script: String;
+  ResultCode: Integer;
+begin
+  StringChangeEx(Path, '''', '''''', True);
+  Script := '$ErrorActionPreference=''Stop''; ' +
+    '$s=Get-AuthenticodeSignature -LiteralPath ''' + Path + '''; ' +
+    'if ($s.Status -eq ''Valid'' -and $s.SignerCertificate -and ' +
+    '$s.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false) ' +
+    '-eq ''Microsoft Corporation'') {exit 0}; exit 1';
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoLogo -NoProfile -NonInteractive -Command ' + AddQuotes(Script),
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+function InstallDependency(Url, FileName, Sha256: String; IsMsi: Boolean;
+  var NeedsRestart: Boolean): Boolean;
+var
+  LocalPath, ProgramPath, Params: String;
+  ResultCode: Integer;
+begin
+  Result := False;
+  LocalPath := ExpandConstant('{tmp}\') + FileName;
+  DeleteFile(LocalPath);
+  DownloadPage.Clear;
+  DownloadPage.Add(Url, FileName, Sha256);
+  DownloadPage.Show;
+  try
+    try
+      DownloadPage.Download;
+    except
+      Log('Dependency download or verification failed: ' + FileName + ': ' + GetExceptionMessage);
+      Exit;
+    end;
+  finally
+    DownloadPage.Hide;
+  end;
+  if (Sha256 = '') and not MicrosoftSigned(LocalPath) then
   begin
-    if Installed = 1 then
-      Result := False;
+    Log('Microsoft signature validation failed: ' + FileName);
+    Exit;
+  end;
+  if IsMsi then
+  begin
+    ProgramPath := ExpandConstant('{sys}\msiexec.exe');
+    Params := '/i ' + AddQuotes(LocalPath) + ' /norestart';
+  end
+  else
+  begin
+    ProgramPath := LocalPath;
+    Params := '';
+    if FileName = 'vc_redist.x64.exe' then
+      Params := '/install /passive /norestart';
+  end;
+  if not ShellExec('runas', ProgramPath, Params, ExpandConstant('{tmp}'),
+    SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Log('Dependency start refused or failed: ' + FileName + ' (' + IntToStr(ResultCode) + ')');
+    Exit;
+  end;
+  Log('Dependency exit: ' + FileName + ' (' + IntToStr(ResultCode) + ')');
+  NeedsRestart := NeedsRestart or (ResultCode = 3010) or (ResultCode = 1641);
+  Result := (ResultCode = 0) or (ResultCode = 3010) or (ResultCode = 1641);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if not VcInstalled then
+  begin
+    if WizardSilent then
+    begin
+      Result := 'Сначала установите Microsoft Visual C++ Redistributable x64.';
+      Exit;
+    end;
+    if MsgBox('Не найден Microsoft Visual C++ Redistributable x64. Загрузить и установить его с сайта Microsoft?',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+    begin
+      Result := 'Для запуска Dotmark установите Microsoft Visual C++ Redistributable x64 и повторите установку.';
+      Exit;
+    end;
+    if not InstallDependency(VcUrl, 'vc_redist.x64.exe', '', False, NeedsRestart) then
+      Log('VC++ returned failure; checking whether it was already installed.');
+    if not VcInstalled and not NeedsRestart then
+    begin
+      Result := 'Не удалось подтвердить установку Microsoft Visual C++ Redistributable x64. См. журнал установки.';
+      Exit;
+    end;
+  end;
+
+  if WizardSilent then
+  begin
+    if WizardIsTaskSelected('sqlclient') and not OdbcInstalled then
+      Result := 'Для выбранной поддержки SQL заранее установите Microsoft ODBC Driver 17 или 18 (x64).';
+    Exit;
+  end;
+
+  if WizardIsTaskSelected('sqlclient') and not OdbcInstalled then
+    if MsgBox('Не найден Microsoft ODBC Driver 17/18 x64. Загрузить и установить Driver 17 с сайта Microsoft?',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    begin
+      if not InstallDependency(OdbcUrl, 'msodbcsql17.msi', '', True, NeedsRestart) then
+        Log('ODBC installer returned failure.');
+      if not OdbcInstalled then
+        MsgBox('ODBC не найден после установки. Dotmark установится; проверьте драйвер перед прямым подключением к SQL Server.',
+          mbInformation, MB_OK);
+    end;
+
+  if not GhostscriptInstalled then
+    if MsgBox('Ghostscript не найден. Для обычных этикеток Dotmark он не нужен.'#13#10 +
+      'Загрузить Ghostscript 10.08.1 x64 с официального сайта Artifex и открыть его установщик?',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    begin
+      if not InstallDependency(GsUrl, 'gs10081w64.exe', GsSha256, False, NeedsRestart) then
+        Log('Optional Ghostscript installer returned failure.');
+      if not GhostscriptInstalled then
+        MsgBox('Ghostscript не найден после установки. Dotmark установится без него.',
+          mbInformation, MB_OK);
+    end;
+end;
+
+function InitializeSetup: Boolean;
+begin
+  Result := ExpandConstant('{param:DOTMARKCHECK|0}') <> '1';
+  if not Result then
+  begin
+    Log('DOTMARK_CHECK read-only; application files will not be installed.');
+    Log('DOTMARK_CHECK VC=' + IntToStr(Ord(VcInstalled)));
+    Log('DOTMARK_CHECK ODBC=' + IntToStr(Ord(OdbcInstalled)));
+    Log('DOTMARK_CHECK GHOSTSCRIPT=' + IntToStr(Ord(GhostscriptInstalled)));
   end;
 end;

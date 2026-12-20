@@ -59,6 +59,19 @@ def _config_file_path() -> Path:
     return base / "mssql_config.json"
 
 
+def _real_mssql_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Read legacy settings without carrying over the removed emulation mode."""
+    result = dict(config)
+    result.pop("mock_mode", None)
+    if str(result.get("server") or "").strip().upper() in ("MOCK", "DEMO"):
+        result["server"] = ""
+    driver = str(result.get("driver") or "").strip()
+    if driver == "ODBC Driver 17 for SQL Server (Эмуляция — pyodbc не установлен)":
+        driver = ""
+    result["driver"] = driver
+    return result
+
+
 def load_mssql_config(store: Any = None) -> Dict[str, Any]:
     """Загружает конфигурацию MS SQL Server из Store (settings['mssql_config']) или файла mssql_config.json."""
     if store is not None:
@@ -66,13 +79,13 @@ def load_mssql_config(store: Any = None) -> Dict[str, Any]:
             if hasattr(store, "get_mssql_config"):
                 cfg = store.get_mssql_config()
                 if isinstance(cfg, dict) and cfg:
-                    return cfg
+                    return _real_mssql_config(cfg)
             if hasattr(store, "get_setting"):
                 raw = store.get_setting("mssql_config")
                 if raw:
                     cfg = json.loads(raw) if isinstance(raw, str) else raw
                     if isinstance(cfg, dict) and cfg:
-                        return cfg
+                        return _real_mssql_config(cfg)
         except Exception as e:
             logger.debug("Ошибка чтения mssql_config из Store: %s", e)
 
@@ -81,16 +94,12 @@ def load_mssql_config(store: Any = None) -> Dict[str, Any]:
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                data["mock_mode"] = False
-                if str(data.get("server") or "").strip().upper() in ("MOCK", "DEMO"):
-                    data["server"] = ""
-                return data
+                return _real_mssql_config(data)
         except Exception as e:
             logger.debug("Ошибка чтения %s: %s", p, e)
 
     return {
-        "mock_mode": False,
-        "driver": "ODBC Driver 17 for SQL Server",
+        "driver": "",
         "server": "",
         "database": "ChestnyZnakDB",
         "auth_type": "windows",
@@ -122,6 +131,7 @@ def save_mssql_config(store: Any, cfg: Dict[str, Any]) -> None:
     """Сохраняет конфигурацию MS SQL Server и в таблицу settings (SQLite), и в mssql_config.json."""
     if not isinstance(cfg, dict):
         return
+    cfg = _real_mssql_config(cfg)
     raw_json = json.dumps(cfg, ensure_ascii=False, indent=2)
 
     if store is not None:
@@ -139,151 +149,45 @@ def save_mssql_config(store: Any, cfg: Dict[str, Any]) -> None:
         logger.debug("Ошибка сохранения mssql_config.json: %s", e)
 
 
-class MockCursor:
-    """
-    Виртуальный курсор для домашней проверки и автономного тестирования без живого сервера MS SQL.
-    Возвращает реалистичные партии товаров с привязанными парами «ШК (EAN-13) <-> ДМ (GS1 DataMatrix)».
-    """
-    def __init__(self, parent_conn):
-        self.conn = parent_conn
-        self.description = []
-        self._data = []
-        self.rowcount = 0
-
-    def execute(self, sql: str, params: Optional[List[Any]] = None):
-        sql_lower = sql.strip().lower()
-        params = params or []
-
-        if "information_schema.tables" in sql_lower or "sys.tables" in sql_lower:
-            self.description = [("table_schema", str), ("table_name", str)]
-            self._data = [
-                ("dbo", "ChestnyZnakCodes"),
-                ("dbo", "MarkingEvents"),
-                ("dbo", "ProductionOrders"),
-            ]
-            self.rowcount = len(self._data)
-
-        elif "information_schema.columns" in sql_lower or "sys.columns" in sql_lower:
-            self.description = [("column_name", str), ("data_type", str)]
-            if any("markingevents" in str(p).lower() for p in params) or "markingevents" in sql_lower:
-                self._data = [
-                    ("event_id", "varchar"),
-                    ("scanned_at", "datetime"),
-                    ("operator_name", "nvarchar"),
-                    ("station_id", "varchar"),
-                    ("barcode", "varchar"),
-                    ("status", "varchar"),
-                    ("order_id", "varchar"),
-                    ("error_details", "nvarchar"),
-                ]
-            else:
-                self._data = [
-                    ("id", "int"),
-                    ("mark_code", "varchar"),
-                    ("gtin", "varchar"),
-                    ("shk", "varchar"),
-                    ("serial_number", "varchar"),
-                    ("order_id", "nvarchar"),
-                    ("is_printed", "bit"),
-                    ("printed_at", "datetime"),
-                    ("status_code", "varchar"),
-                ]
-            self.rowcount = len(self._data)
-
-        elif sql_lower.startswith("select @@version"):
-            self.description = [("version", str)]
-            self._data = [("Microsoft SQL Server 2022 (Mock Mode — локальная проверка)",)]
-            self.rowcount = 1
-
-        elif sql_lower.startswith("select"):
-            self.description = [("code", str), ("gtin", str), ("sn", str), ("order_id", str)]
-            rows = []
-            # 3 понятные партии товаров с разными ШК (EAN-13) и настоящими GS1 DataMatrix (ДМ)
-            batches = [
-                ("Заказ_101_Кроссовки_Черные", "4607001234567", "04607001234567", 40),
-                ("Заказ_102_Ботинки_Зимние",   "4607009876543", "04607009876543", 35),
-                ("Заказ_103_Куртки_Спорт",     "4607112233445", "04607112233445", 25),
-            ]
-            for batch_title, shk_ean13, cz_gtin14, cnt in batches:
-                for i in range(1, cnt + 1):
-                    sn_str = f"SN{cz_gtin14[-4:]}{str(i).zfill(5)}"
-                    dm_str = (
-                        f"01{cz_gtin14}21{sn_str}"
-                        f"\x1d91EE06\x1d92dGVzdGNyeXB0b3RhaWx2ZXJ5bG9uZ3N0cmluZ_{i:03d}=="
-                    )
-                    # В колонке gtin возвращаем 13-значный ШК товара, чтобы проверить связывание ШК -> ДМ
-                    rows.append((dm_str, shk_ean13, sn_str, batch_title))
-            self._data = rows
-            self.rowcount = len(self._data)
-
-        elif sql_lower.startswith("insert") or sql_lower.startswith("update"):
-            self.rowcount = 1
-            self._data = []
-        else:
-            self.description = [("status", str)]
-            self._data = [("OK",)]
-            self.rowcount = 1
-
-        return self
-
-    def fetchall(self):
-        return list(self._data)
-
-    def fetchone(self):
-        return self._data[0] if self._data else None
-
-    def close(self):
-        pass
-
-
-class MockMSSQLConnection:
-    """Виртуальное подключение к MS SQL Server для Mock Mode."""
-    def __init__(self):
-        self.autocommit = True
-
-    def cursor(self):
-        return MockCursor(self)
-
-    def commit(self):
-        pass
-
-    def rollback(self):
-        pass
-
-    def close(self):
-        pass
-
-
 class MSSQLManager:
     """
     Основной сервис взаимодействия с Microsoft SQL Server.
     """
 
-    DEFAULT_DRIVERS = [
-        "ODBC Driver 17 for SQL Server",
-        "ODBC Driver 18 for SQL Server",
-        "SQL Server",
-    ]
-
     def __init__(self, config_dict: Optional[Dict[str, Any]] = None):
-        self.config = config_dict or load_mssql_config()
+        self.config = _real_mssql_config(config_dict) if config_dict is not None else load_mssql_config()
         self._conn = None
 
-    @classmethod
-    def get_available_drivers(cls) -> List[str]:
+    @staticmethod
+    def get_available_drivers() -> List[str]:
         if not PYODBC_AVAILABLE:
-            return ["ODBC Driver 17 for SQL Server (Эмуляция — pyodbc не установлен)"]
+            return []
         try:
-            drivers = [d for d in pyodbc.drivers() if "SQL Server" in d]
-            return drivers or cls.DEFAULT_DRIVERS
+            return [d for d in pyodbc.drivers() if "sql server" in d.casefold()]
         except Exception as e:
             logger.error("Ошибка получения списка драйверов: %s", e)
-            return cls.DEFAULT_DRIVERS
+            return []
+
+    @classmethod
+    def driver_configuration_error(cls, driver: str, available: Optional[List[str]] = None) -> str:
+        if not PYODBC_AVAILABLE:
+            return ("В этой сборке отсутствует компонент pyodbc. "
+                    "Переустановите Dotmark; при запуске из исходников установите зависимости проекта.")
+        available = cls.get_available_drivers() if available is None else available
+        if not available:
+            return ("Windows не сообщил о доступных драйверах ODBC для SQL Server. "
+                    "Установите Microsoft ODBC Driver 18 или 17 нужной разрядности и откройте настройки заново.")
+        if not driver:
+            return "Выберите установленный драйвер ODBC для SQL Server."
+        if not any(driver.casefold() == value.casefold() for value in available):
+            return ("Выбранный драйвер ODBC для SQL Server недоступен. "
+                    "Установите его либо выберите другой из списка.")
+        return ""
 
     def build_connection_string(self) -> str:
-        driver = self.config.get("driver") or "ODBC Driver 17 for SQL Server"
-        if "(" in driver:
-            driver = driver.split("(")[0].strip()
+        driver = str(self.config.get("driver") or "").strip()
+        if not driver:
+            raise RuntimeError("Выберите драйвер ODBC в параметрах подключения SQL Server.")
         server = self.config.get("server", "").strip()
         database = self.config.get("database", "").strip()
         auth_type = self.config.get("auth_type", "windows")
@@ -315,26 +219,16 @@ class MSSQLManager:
 
         return ";".join(parts)
 
-    def is_mock_mode(self) -> bool:
-        return False
-
     def connect(self):
-        if self.is_mock_mode():
-            logger.info("Подключение к SQL Server в режиме Эмуляции (Mock Mode)")
-            self._conn = MockMSSQLConnection()
-            return self._conn
-
         server_val = str(self.config.get("server") or "").strip()
         if not server_val or server_val.upper() in ("MOCK", "DEMO"):
             raise RuntimeError(
                 "Не указан адрес MS SQL Server. Откройте «Админ → SQL Server → Параметры подключения» и укажите сервер."
             )
 
-        if not PYODBC_AVAILABLE:
-            raise RuntimeError(
-                "Модуль pyodbc не установлен в текущем окружении Python! "
-                "Установите его командой: pip install pyodbc"
-            )
+        driver_error = self.driver_configuration_error(self.config.get("driver", ""))
+        if driver_error:
+            raise RuntimeError(driver_error)
 
         conn_str = self.build_connection_string()
         timeout = int(self.config.get("timeout", 10))
@@ -440,7 +334,8 @@ class MSSQLManager:
             ).fetchone()
             if existing:
                 conn.commit()
-                return {"batch_id": int(existing[0]), "added": 0, "skipped": len(rows)}
+                return {"batch_id": int(existing[0]), "added": 0, "skipped": len(rows),
+                        "duplicate_batch": True}
 
             batch_id = cursor.execute(
                 "INSERT dbo.DotmarkImportBatches (fingerprint,title,source_name,point,rejected) "
@@ -529,16 +424,97 @@ class MSSQLManager:
         fields.update({key: value for key, value in json.loads(row.label_fields).items() if value})
         return fields
 
+    def supplier_template_batch_choices(self):
+        """Binding and preview need only batch identifiers, not stock/code counts."""
+        conn = self.connect()
+        try:
+            cursor = conn.cursor()
+            if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkImportBatches', N'U')").fetchone()[0]:
+                return []
+            active = " WHERE archived_at IS NULL" if self._supplier_archive_enabled(cursor) else ""
+            has_template = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkImportBatches','template_code')").fetchone()[0]
+            column = "template_code" if has_template else "NULL AS template_code"
+            rows = cursor.execute("SELECT id,title," + column + " FROM dbo.DotmarkImportBatches" + active + " ORDER BY id DESC")
+            return [{"id": int(row.id), "title": row.title, "template_code": row.template_code or ""} for row in rows]
+        finally:
+            conn.close()
+
     def bind_supplier_template(self, batch_id, template_code):
+        from uuid import uuid4
+
         conn = self.connect()
         try:
             cursor = conn.cursor()
             if not cursor.execute("SELECT COL_LENGTH('dbo.DotmarkImportBatches','template_code')").fetchone()[0]:
                 cursor.execute("ALTER TABLE dbo.DotmarkImportBatches ADD template_code nvarchar(128) NULL")
-            cursor.execute("UPDATE dbo.DotmarkImportBatches SET template_code=? WHERE id=?", template_code, batch_id)
+            active_only = " AND archived_at IS NULL" if self._supplier_archive_enabled(cursor) else ""
+            cursor.execute("UPDATE dbo.DotmarkImportBatches SET template_code=? WHERE id=?" + active_only,
+                           template_code, batch_id)
             if cursor.rowcount == 0:
-                raise ValueError("Партия не найдена.")
+                raise ValueError("Партия не найдена или находится в архиве.")
+            if cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkPostOrders', N'U')").fetchone()[0]:
+                cursor.execute("UPDATE dbo.DotmarkPostOrders SET revision=? WHERE batch_id=?",
+                               uuid4().hex, batch_id)
             conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _supplier_archive_enabled(cursor):
+        return bool(cursor.execute(
+            "SELECT COL_LENGTH('dbo.DotmarkImportBatches','archived_at')"
+        ).fetchone()[0])
+
+    def set_supplier_batch_archived(self, batch_id, *, archived):
+        """Скрывает неиспользованную партию без удаления кодов и истории."""
+        conn = self.connect()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SET NOCOUNT ON;
+                IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
+                DECLARE @result int;
+                EXEC @result = sys.sp_getapplock
+                    @Resource=N'Dotmark.PostOrders', @LockMode='Exclusive',
+                    @LockOwner='Transaction', @LockTimeout=10000;
+                IF @result < 0 THROW 50001, N'Назначение партий занято. Повторите позже.', 1;
+            """)
+            if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkImportBatches', N'U')").fetchone()[0]:
+                raise ValueError("Партия не найдена.")
+            if not self._supplier_archive_enabled(cursor):
+                cursor.execute("ALTER TABLE dbo.DotmarkImportBatches ADD archived_at datetime2(0) NULL")
+            batch = cursor.execute(
+                "SELECT archived_at FROM dbo.DotmarkImportBatches WITH (UPDLOCK,HOLDLOCK) WHERE id=?",
+                batch_id,
+            ).fetchone()
+            if batch is None:
+                raise ValueError("Партия не найдена.")
+            if (batch[0] is not None) == archived:
+                conn.commit()
+                return
+            if archived:
+                checks = (
+                    ("DotmarkImportCodes", "SELECT TOP (1) 1 FROM dbo.DotmarkImportCodes WHERE batch_id=? AND printed_at IS NOT NULL"),
+                    ("DotmarkPostOrders", "SELECT TOP (1) 1 FROM dbo.DotmarkPostOrders WHERE batch_id=?"),
+                    ("DotmarkCodeAllocations", "SELECT TOP (1) 1 FROM dbo.DotmarkCodeAllocations a "
+                     "JOIN dbo.DotmarkImportCodes c ON c.digest=a.digest WHERE c.batch_id=?"),
+                    ("DotmarkCodeHistory", "SELECT TOP (1) 1 FROM dbo.DotmarkCodeHistory h "
+                     "JOIN dbo.DotmarkImportCodes c ON c.digest=h.digest WHERE c.batch_id=?"),
+                    ("DotmarkRejectedScans", "SELECT TOP (1) 1 FROM dbo.DotmarkRejectedScans WHERE batch_id=?"),
+                )
+                for table_name, query in checks:
+                    exists = cursor.execute("SELECT OBJECT_ID(?, N'U')", "dbo." + table_name).fetchone()[0]
+                    if exists and cursor.execute(query, batch_id).fetchone():
+                        raise ValueError("В архив можно убрать только партию без назначений, сканов и печати.")
+            value = "SYSDATETIME()" if archived else "NULL"
+            cursor.execute(f"UPDATE dbo.DotmarkImportBatches SET archived_at={value} WHERE id=?", batch_id)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -550,10 +526,12 @@ class MSSQLManager:
             if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkImportCodes', N'U')").fetchone()[0]:
                 return {}
             field, join = self._supplier_catalog_join(cursor)
+            has_archive = self._supplier_archive_enabled(cursor)
+            archive_condition = " AND b.archived_at IS NULL" if has_archive else ""
             sql = (
                 f"SELECT b.id,b.title,b.point,b.imported_at,c.code,c.gtin,c.sn,c.shk,c.label_fields,{field} AS catalog_fields "
                 "FROM dbo.DotmarkImportBatches b LEFT JOIN dbo.DotmarkImportCodes c ON c.batch_id=b.id AND c.printed_at IS NULL"
-                + join
+                + archive_condition + join
             )
             if batch_id is not None:
                 rows = cursor.execute(sql + " WHERE b.id=? ORDER BY c.digest", batch_id)
@@ -642,13 +620,14 @@ class MSSQLManager:
             has_allocations = bool(cursor.execute(
                 "SELECT OBJECT_ID(N'dbo.DotmarkCodeAllocations', N'U')"
             ).fetchone()[0])
+            active = ("WHERE b.archived_at IS NULL " if self._supplier_archive_enabled(cursor) else "")
             rows = cursor.execute(
                 "SELECT b.id,b.title,SUM(CASE WHEN c.printed_at IS NULL AND c.digest IS NOT NULL "
                 "THEN 1 ELSE 0 END) AS free FROM dbo.DotmarkImportBatches b "
                 "LEFT JOIN dbo.DotmarkImportCodes c ON c.batch_id=b.id " + (
                     "AND NOT EXISTS (SELECT 1 FROM dbo.DotmarkCodeAllocations a WHERE a.digest=c.digest) "
                     if has_allocations else ""
-                ) + "GROUP BY b.id,b.title ORDER BY b.id DESC"
+                ) + active + "GROUP BY b.id,b.title ORDER BY b.id DESC"
             )
             return [{"id": int(row.id), "title": row.title, "free": int(row.free)} for row in rows]
         finally:
@@ -687,6 +666,11 @@ class MSSQLManager:
                 IF COL_LENGTH('dbo.DotmarkCodeAllocations','allocated_at') IS NULL
                     ALTER TABLE dbo.DotmarkCodeAllocations ADD allocated_at datetime2(0) NULL, pc_name nvarchar(128) NULL;
             """)
+            archive_condition = " AND archived_at IS NULL" if self._supplier_archive_enabled(cursor) else ""
+            if not cursor.execute(
+                "SELECT id FROM dbo.DotmarkImportBatches WHERE id=?" + archive_condition, batch_id
+            ).fetchone():
+                raise ValueError("Партия не найдена или находится в архиве.")
             already = cursor.execute(
                 "SELECT COUNT(*) FROM dbo.DotmarkImportCodes c "
                 "JOIN dbo.DotmarkCodeAllocations a ON a.digest=c.digest "
@@ -707,6 +691,19 @@ class MSSQLManager:
                     "INSERT dbo.DotmarkCodeAllocations (digest,node_id,allocated_at,pc_name) VALUES (?,?,SYSDATETIME(),?)",
                     [(row.digest, node_id, pc_name[:128]) for row in candidates],
                 )
+            if template and template.get("gtin_templates"):
+                from product_catalog import normalize_gtin
+                rows = cursor.execute(
+                    "SELECT DISTINCT c.gtin FROM dbo.DotmarkImportCodes c "
+                    "JOIN dbo.DotmarkCodeAllocations a ON a.digest=c.digest "
+                    "WHERE c.batch_id=? AND a.node_id=?", batch_id, node_id,
+                )
+                variants = template["gtin_templates"]
+                assigned_gtins = {normalize_gtin(row.gtin) for row in rows}
+                selected = {gtin: variants[gtin] for gtin in assigned_gtins if gtin in variants}
+                if any(not item["config"].get("combined", {}).get("fields") for item in selected.values()):
+                    raise ValueError("Один из макетов, привязанных к GTIN этой партии, пуст.")
+                template = dict(template, gtin_templates=selected)
             revision = uuid4().hex
             template_json = json.dumps(template, ensure_ascii=False) if template else None
             cursor.execute(
@@ -716,6 +713,9 @@ class MSSQLManager:
             )
             conn.commit()
             return already + quantity
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -727,11 +727,17 @@ class MSSQLManager:
             if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkPostOrders', N'U')").fetchone()[0]:
                 return None
             has_template = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkPostOrders','template_json')").fetchone()[0]
-            template_column = "o.template_json" if has_template else "NULL"
+            # Снимок макета нужен только в первой строке. Не передаём его на каждый код партии.
+            template_column = (
+                "CASE WHEN ROW_NUMBER() OVER (ORDER BY c.digest) = 1 THEN o.template_json END"
+                if has_template else "NULL"
+            )
+            has_binding = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkImportBatches','template_code')").fetchone()[0]
+            binding_column = "b.template_code" if has_binding else "NULL"
             field, join = self._supplier_catalog_join(cursor)
             # Выбор назначения и набора кодов идёт в одном SQL-операторе.
             rows = cursor.execute(
-                f"SELECT o.revision,b.id,b.title,c.code,c.gtin,c.sn,c.shk,c.label_fields,{template_column} AS template_json,{field} AS catalog_fields "
+                f"SELECT o.revision,b.id,b.title,c.code,c.gtin,c.sn,c.shk,c.label_fields,{template_column} AS template_json,{binding_column} AS bound_template_code,{field} AS catalog_fields "
                 "FROM dbo.DotmarkPostOrders o JOIN dbo.DotmarkImportBatches b ON b.id=o.batch_id "
                 "LEFT JOIN (dbo.DotmarkImportCodes c JOIN dbo.DotmarkCodeAllocations a ON a.digest=c.digest) "
                 "ON c.batch_id=b.id AND a.node_id=o.node_id AND c.printed_at IS NULL "
@@ -743,6 +749,7 @@ class MSSQLManager:
             return {
                 "revision": first.revision, "batch_id": int(first.id),
                 "template": json.loads(first.template_json) if first.template_json else None,
+                "bound_template_code": first.bound_template_code or "",
                 "package_title": f"{first.title} · №{first.id}",
                 "codes": [{"code": row.code,"gtin": row.gtin,"sn": row.sn,"shk": row.shk,
                            "label_fields": self._supplier_label_fields(row)} for row in rows if row.code],
@@ -864,7 +871,7 @@ class MSSQLManager:
                 str(entry.get("detail") or ""), node_id, entry["batch_id"], node_id, entry["seq"])
                for entry in events])
 
-    def _stock_select(self, cursor):
+    def _stock_select(self, cursor, *, with_barcode=False):
         if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkImportCodes', N'U')").fetchone()[0]:
             return None
         history = cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkCodeHistory', N'U')").fetchone()[0]
@@ -874,15 +881,29 @@ class MSSQLManager:
         status = "WHEN last_event.status IS NOT NULL THEN last_event.status " if history else ""
         alloc_expr = ("WHEN EXISTS (SELECT 1 FROM dbo.DotmarkCodeAllocations a WHERE a.digest=c.digest) "
                       "THEN 'reserved' " if allocations else "")
-        return ("SELECT c.batch_id,c.digest,c.gtin,c.code,c.sn,b.point,CASE WHEN c.printed_at IS NOT NULL THEN 'printed' "
+        barcode_columns, barcode_join = "", ""
+        if with_barcode:
+            has_scan_barcode = history and cursor.execute(
+                "SELECT COL_LENGTH('dbo.DotmarkCodeHistory','barcode')"
+            ).fetchone()[0]
+            barcode_columns = ",c.shk,NULLIF(c.shk,'') AS barcode"
+            if has_scan_barcode:
+                barcode_columns = ",c.shk,COALESCE(observed.barcode,NULLIF(c.shk,'')) AS barcode"
+                barcode_join = (
+                    "OUTER APPLY (SELECT TOP (1) h.barcode FROM dbo.DotmarkCodeHistory h "
+                    "WHERE h.digest=c.digest AND h.is_copy=0 AND h.event='queued' "
+                    "AND NULLIF(h.barcode,'') IS NOT NULL ORDER BY h.ts DESC,h.node_id,h.seq DESC) observed "
+                )
+        return ("SELECT c.batch_id,c.digest,c.gtin,c.code,c.sn,b.point" + barcode_columns
+                + ",CASE WHEN c.printed_at IS NOT NULL THEN 'printed' "
                 + status + alloc_expr + "ELSE 'free' END state FROM dbo.DotmarkImportCodes c "
-                "JOIN dbo.DotmarkImportBatches b ON b.id=c.batch_id " + hist_join)
+                "JOIN dbo.DotmarkImportBatches b ON b.id=c.batch_id " + hist_join + barcode_join)
 
     def supplier_stock(self, *, batch_id=None, point=None, gtin=None, state=None, search=""):
         conn = self.connect()
         try:
             cursor = conn.cursor()
-            sql = self._stock_select(cursor)
+            sql = self._stock_select(cursor, with_barcode=True)
             if sql is None:
                 return []
             parts, params = [], []
@@ -899,11 +920,17 @@ class MSSQLManager:
                 parts.append("state=?")
                 params.append(state)
             if search:
-                parts.append("(CHARINDEX(?,sn)>0 OR CHARINDEX(?,code)>0)")
-                params.extend((search,search))
+                # Пробелы/управляющие разделители в самом КМ не удаляем.
+                search = re.sub(r"\[(?:GS|0x1D)\]|␝", "\x1d", search.strip(" \t\r\n"), flags=re.IGNORECASE)
+                search = search.replace("\x00", "")
+                if search:
+                    parts.append("(CHARINDEX(?,sn)>0 OR CHARINDEX(?,code)>0 OR CHARINDEX(?,gtin)>0 "
+                                 "OR CHARINDEX(?,shk)>0 OR CHARINDEX(?,barcode)>0)")
+                    params.extend((search,) * 5)
             where = " WHERE " + " AND ".join(parts) if parts else ""
             if gtin or batch_id is not None:
-                query = "SELECT TOP (501) code,sn,point,state FROM (" + sql + ") stock" + where + " ORDER BY sn"
+                query = ("SELECT TOP (501) code,sn,gtin,barcode,point,state FROM (" + sql + ") stock"
+                         + where + " ORDER BY sn,digest")
             else:
                 query = ("SELECT gtin,state,COUNT(*) AS total FROM (" + sql + ") stock" + where +
                          " GROUP BY gtin,state ORDER BY gtin")
@@ -913,7 +940,7 @@ class MSSQLManager:
         finally:
             conn.close()
 
-    def supplier_batch_index(self):
+    def supplier_batch_index(self, *, include_archived=False):
         conn = self.connect()
         try:
             cursor = conn.cursor()
@@ -922,13 +949,18 @@ class MSSQLManager:
                 return []
             has_template = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkImportBatches','template_code')").fetchone()[0]
             template_field = "b.template_code" if has_template else "NULL"
+            has_archive = self._supplier_archive_enabled(cursor)
+            archive_field = "b.archived_at" if has_archive else "NULL"
+            active_only = "WHERE b.archived_at IS NULL " if has_archive and not include_archived else ""
             rows = cursor.execute(
-                f"SELECT b.id,b.title,b.source_name,b.point,b.imported_at,{template_field} AS template_code,COUNT(s.digest) AS total,"
+                f"SELECT b.id,b.title,b.source_name,b.point,b.imported_at,{template_field} AS template_code,"
+                f"{archive_field} AS archived_at,COUNT(s.digest) AS total,"
                 "SUM(CASE WHEN s.state='free' THEN 1 ELSE 0 END) AS free,"
                 "SUM(CASE WHEN s.state='printed' THEN 1 ELSE 0 END) AS printed "
                 "FROM dbo.DotmarkImportBatches b LEFT JOIN (" + stock + ") s ON s.batch_id=b.id "
-                "GROUP BY b.id,b.title,b.source_name,b.point,b.imported_at"
-                + (",b.template_code" if has_template else "") + " ORDER BY b.id DESC"
+                + active_only + "GROUP BY b.id,b.title,b.source_name,b.point,b.imported_at"
+                + (",b.template_code" if has_template else "") + (",b.archived_at" if has_archive else "")
+                + " ORDER BY b.id DESC"
             )
             columns = [col[0] for col in cursor.description]
             return [dict(zip(columns, row)) for row in rows]
@@ -1176,8 +1208,7 @@ class MSSQLManager:
             else:
                 not_found_count += 1
 
-        if not self.is_mock_mode():
-            conn.commit()
+        conn.commit()
 
         logger.info("Выгрузка статусов кодов в MS SQL: обновлено %d, не найдено %d", updated_count, not_found_count)
         return {"updated": updated_count, "not_found": not_found_count}
@@ -1218,8 +1249,7 @@ class MSSQLManager:
             except Exception as e:
                 logger.warning("Ошибка вставки события в MS SQL: %s", e)
 
-        if not self.is_mock_mode():
-            conn.commit()
+        conn.commit()
 
         logger.info("Выгрузка событий в MS SQL: успешно добавлено %d записей", inserted_count)
         return {"inserted": inserted_count}

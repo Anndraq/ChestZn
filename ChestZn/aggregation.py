@@ -9,6 +9,31 @@ def batch_key(point, name, package_id, gtin):
     return ("package:" + package_id) if package_id else "legacy:" + json.dumps([point, name, gtin], ensure_ascii=False)
 
 
+def _profile(conn, point):
+    if not point:
+        return None
+    row = conn.execute("SELECT value FROM meta WHERE key=?", ("pallet_label:" + point,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def label_profile(point):
+    with db.get_conn() as conn:
+        return _profile(conn, point)
+
+
+def save_label_profile(point, config):
+    from print_jobs import printer_target
+
+    if not point or not printer_target(config):
+        raise ValueError("Сначала выберите точку и принтер палетных этикеток.")
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO meta(key,value) VALUES (?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ("pallet_label:" + point, json.dumps(config, ensure_ascii=False)),
+        )
+
+
 def configure(key, name, capacity, config):
     from print_jobs import printer_target
 
@@ -90,8 +115,13 @@ def _seal(conn, batch, group, quantity, point):
     from print_jobs import enqueue
 
     job_id = "pallet:" + group["code"]
-    config = json.loads(batch["printer_json"])
-    config["group_label"] = {"number": group["number"], "quantity": quantity, "batch": batch["name"]}
+    config = _profile(conn, point) or json.loads(batch["printer_json"])
+    config["group_label"] = {
+        "number": group["number"], "quantity": quantity, "batch": batch["name"],
+        "show_order": config.get("show_order", True),
+        "show_barcode": config.get("show_barcode", True),
+        "dedicated": bool(config.get("dedicated")),
+    }
     event = {"id": job_id, "scanner": "Палет", "operator": "", "batch_name": batch["name"],
              "package_id": "", "config": config}
     result = {"point": point, "code": group["code"], "gtin": "", "sn": group["code"], "barcode": group["code"]}
@@ -116,6 +146,17 @@ def finish_pallet(key, point, *, close_batch=False, expected=None):
         if close_batch:
             conn.execute("UPDATE pallet_batches SET closed_at=datetime('now','localtime') WHERE batch_key=?", (key,))
         return group["quantity"] if group else 0
+
+
+def reopen_batch(key):
+    """Продолжить партию со следующего палета, сохранив закрытые палеты."""
+    with db.get_conn() as conn:
+        updated = conn.execute(
+            "UPDATE pallet_batches SET closed_at=NULL WHERE batch_key=? AND closed_at IS NOT NULL",
+            (key,),
+        )
+        if not updated.rowcount:
+            raise ValueError("Выбранная партия уже открыта или не найдена.")
 
 
 def history(search=""):
@@ -174,40 +215,87 @@ _CODE128 = """
 
 
 def label_image(code, section, label):
+    """Одна растровая этикетка для предпросмотра и всех поддерживаемых принтеров."""
     from PySide6.QtCore import Qt, QRect
     from PySide6.QtGui import QImage, QPainter, QFont, QFontMetrics
 
     if not code.isascii() or not code.isdigit() or len(code) % 2:
         raise ValueError("Некорректный номер палета.")
-    digits = [int(code[i:i+2]) for i in range(0, len(code), 2)]
-    checksum = (105 + sum(index * value for index, value in enumerate(digits, 1))) % 103
-    patterns = [_CODE128[item] for item in [105, *digits, checksum, 106]]
-    dpi = section["dpi"]
-    width = round(section["w"] * dpi / 25.4)
-    height = round(section["h"] * dpi / 25.4)
-    units = sum(int(bar) for pattern in patterns for bar in pattern)
-    module = width // (units + 20)
-    if module < 2 or height < 130:
-        raise ValueError("Выберите этикетку большего размера для штрихкода палета.")
+    dpi = int(section["dpi"])
+    width = round(float(section["w"]) * dpi / 25.4)
+    height = round(float(section["h"]) * dpi / 25.4)
+    if dpi <= 0 or min(width, height) <= 0 or width * height > 24_000_000:
+        raise ValueError("Недопустимый размер или разрешение этикетки палета.")
+
+    # Бар с целым числом точек на модуль; не меньше десяти модулей тишины с каждой стороны.
+    show_barcode = label.get("show_barcode", True)
+    patterns = []
+    if show_barcode:
+        digits = [int(code[i:i + 2]) for i in range(0, len(code), 2)]
+        checksum = (105 + sum(i * n for i, n in enumerate(digits, 1))) % 103
+        patterns = [_CODE128[i] for i in [105, *digits, checksum, 106]]
+        units = sum(int(n) for pattern in patterns for n in pattern)
+        module = width // (units + 20)
+        if module < 2:
+            raise ValueError("Этикетка слишком узкая для штрихкода палета.")
+
+    order = str(label.get("batch") or "").strip() if label.get("show_order", True) else ""
+    lines = [
+        (f"Палет №{label['number']} собран.", 4.8, True),
+        (f"Количество — {label['quantity']} штук.", 4.0, False),
+    ]
+    if order:
+        lines.append((f"Заказ: {order}", 3.0, False))
+    padding = max(2, round(dpi * .8 / 25.4))
+    gap = max(1, round(dpi * .4 / 25.4))
+    blocks = len(lines) + (2 if patterns else 0)
+    usable_height = height - 2 * padding - (blocks - 1) * gap
+    bar_height = max(round(dpi * 7 / 25.4), round(usable_height * .35)) if patterns else 0
+    weights = [line[1] for line in lines] + ([2.8] if patterns else [])
+    text_height = usable_height - bar_height
+    text_width = width - 2 * padding
+    if text_height <= 0 or text_width <= 0:
+        raise ValueError("Этикетка палета слишком мала для выбранных полей.")
+
     image = QImage(width, height, QImage.Format_RGB32)
+    if image.isNull():
+        raise ValueError("Не удалось создать изображение этикетки палета.")
     image.fill(Qt.white)
     painter = QPainter(image)
     try:
-        font = QFont()
-        font.setPixelSize(max(16, round(dpi / 10)))
-        painter.setFont(font)
-        x = (width - units * module) // 2
-        top = int(height * 0.31)
-        for pattern in patterns:
-            for index, bar in enumerate(pattern):
-                bar_width = int(bar) * module
-                if index % 2 == 0:
-                    painter.fillRect(x, top, bar_width, int(height * 0.36), Qt.black)
-                x += bar_width
-        heading = f"Палета №{label['number']} · {label['quantity']} шт."
-        order = QFontMetrics(font).elidedText(label["batch"], Qt.ElideRight, width - 12)
-        for text, y in ((heading, 0), (order, int(height * 0.14)), (code, int(height * 0.68))):
-            painter.drawText(QRect(0, y, width, int(height * 0.15)), Qt.AlignCenter, text)
+        painter.setPen(Qt.black)
+        y = padding
+        def draw_line(text, mm, bold=False, shorten=False):
+            nonlocal y
+            line_height = int(text_height * mm / sum(weights))
+            font = QFont()
+            font.setBold(bold)
+            min_px = max(9, round(dpi * 1.5 / 25.4))
+            max_px = max(min_px, min(line_height, round(dpi * mm / 25.4)))
+            for px in range(max_px, min_px - 1, -1):
+                font.setPixelSize(px)
+                metrics = QFontMetrics(font, image)
+                if metrics.height() <= line_height and (shorten or metrics.horizontalAdvance(text) <= text_width):
+                    if shorten:
+                        text = metrics.elidedText(text, Qt.ElideRight, text_width)
+                    painter.setFont(font)
+                    painter.drawText(QRect(padding, y, text_width, line_height), Qt.AlignCenter, text)
+                    y += line_height + gap
+                    return
+            raise ValueError("Этикетка палета слишком мала: текст не помещается. Увеличьте размер.")
+
+        for i, (text, mm, bold) in enumerate(lines):
+            draw_line(text, mm, bold, shorten=(i == 2))
+        if patterns:
+            x = (width - units * module) // 2
+            for pattern in patterns:
+                for i, n in enumerate(pattern):
+                    bar_width = int(n) * module
+                    if i % 2 == 0:
+                        painter.fillRect(x, y, bar_width, bar_height, Qt.black)
+                    x += bar_width
+            y += bar_height + gap
+            draw_line(code, weights[-1])
     finally:
         painter.end()
     return image

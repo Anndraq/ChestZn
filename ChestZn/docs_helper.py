@@ -3,10 +3,11 @@
 Копирование docs/ в %APPDATA% и открытие файлов.
 """
 import os
-import shutil
+import subprocess
+import tempfile
 import sys
 import webbrowser
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 # ---------- Пути ----------
@@ -14,61 +15,88 @@ APP_DIR  = Path(os.environ.get("APPDATA", Path.home())) / "ChestZn"
 DOCS_DIR = APP_DIR / "docs"
 
 
-def _project_docs_dir() -> Path:
-    """
-    Папка docs/ в проекте или внутри .exe (PyInstaller).
-    """
-    if hasattr(sys, "_MEIPASS"):
-        # Собранный .exe — ресурсы распакованы во временную папку
-        return Path(sys._MEIPASS) / "docs"
-    # Запуск из исходников — рядом с этим файлом
-    return Path(__file__).parent / "docs"
+def _project_docs_dirs():
+    """Installer guides take priority over the copy embedded in the executable."""
+    if getattr(sys, "frozen", False):
+        yield Path(sys.executable).parent / "docs"
+        if hasattr(sys, "_MEIPASS"):
+            yield Path(sys._MEIPASS) / "docs"
+    else:
+        yield Path(__file__).parent / "docs"
+
+
+def _guide_name(name: str) -> bool:
+    p = PureWindowsPath(name)
+    return (bool(name) and p.name == name and ":" not in name
+            and p.suffix.lower() in {".md", ".txt"}
+            and name.lower() != "requirements.txt" and not name.startswith("."))
+
+
+def _guides():
+    result = {}
+    for folder in _project_docs_dirs():
+        if folder.is_dir():
+            for src in folder.iterdir():
+                if _guide_name(src.name) and not src.is_symlink() and src.is_file():
+                    result.setdefault(src.name.casefold(), src)
+    return result
+
+
+def _copy_guide(src: Path) -> Path:
+    target = DOCS_DIR / src.name
+    DOCS_DIR.mkdir(parents=True, exist_ok=True)
+    data = src.read_bytes()
+    if target.is_file() and not target.is_symlink() and target.read_bytes() == data:
+        return target
+    # Background startup copy and the first click on Help can overlap.
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=DOCS_DIR, delete=False) as stream:
+            tmp = Path(stream.name)
+            stream.write(data)
+        tmp.replace(target)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+    return target
 
 
 def ensure_docs_copied():
-    """
-    Скопировать docs/ из проекта в %APPDATA%\ChestZn\docs\.
-    Копирует ВСЕГДА, чтобы обновления руководства подхватывались.
-    Возвращает путь к итоговой папке.
-    """
-    src = _project_docs_dir()
-
-    if not src.exists():
-        print(f"[docs] папка docs не найдена: {src}")
-        DOCS_DIR.mkdir(parents=True, exist_ok=True)
-        return DOCS_DIR
-
-    DOCS_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Копируем все .md файлы
-    for f in src.iterdir():
-        if f.is_file():
-            try:
-                shutil.copy2(f, DOCS_DIR / f.name)
-            except Exception as e:
-                print(f"[docs] не удалось скопировать {f.name}: {e}")
-
-    print(f"[docs] руководство обновлено: {DOCS_DIR}")
+    """Copy text guides only; preserve user notes and never ship build tools as help."""
+    for src in _guides().values():
+        try:
+            _copy_guide(src)
+        except OSError as e:
+            print(f"[docs] Не удалось скопировать {src.name}: {e}")
     return DOCS_DIR
 
 
 def open_doc(name: str) -> bool:
-    """
-    Открыть файл руководства из %APPDATA%\ChestZn\docs\.
-    name — например, 'install-gs.md' или 'problems.md'.
-    Возвращает True, если файл открылся.
-    """
-    path = DOCS_DIR / name
-
-    if not path.exists():
-        print(f"[docs] файл не найден: {path}")
+    """Open a guide even before startup copying finishes or without an MD association."""
+    if not _guide_name(name):
         return False
-
+    src = _guides().get(name.casefold())
+    path = DOCS_DIR / name
+    if src is not None:
+        try:
+            path = _copy_guide(src)
+        except OSError:
+            path = src
+    if path.is_symlink() or not path.is_file():
+        print(f"[docs] Файл не найден: {name}")
+        return False
     try:
         os.startfile(str(path))
         return True
-    except Exception as e:
-        print(f"[docs] не удалось открыть {name}: {e}")
+    except OSError as e:
+        if getattr(e, "winerror", None) == 1155 and os.environ.get("SystemRoot"):
+            notepad = Path(os.environ["SystemRoot"]) / "System32" / "notepad.exe"
+            try:
+                subprocess.Popen([str(notepad), str(path)])
+                return True
+            except OSError:
+                pass
+        print(f"[docs] Не удалось открыть {name}: {e}")
         return False
 
 

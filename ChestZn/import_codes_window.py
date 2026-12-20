@@ -65,7 +65,6 @@ class ImportCodesWindow(QDialog):
         self.setObjectName("importCodesWindow")
 
         self._build_ui()
-        self._apply_style()
 
         QShortcut(QKeySequence("Escape"), self, self.reject)
 
@@ -78,9 +77,7 @@ class ImportCodesWindow(QDialog):
         # ---------- Заголовок ----------
         title = QLabel("ЗАГРУЗКА EXCEL В SQL SERVER" if self.to_server else "ИМПОРТ КОДОВ ЧЗ (ФАЙЛ ЦРПТ)")
         title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet(
-            "color:#e6edf3; font-size:14px; font-weight:600; letter-spacing:2px;"
-        )
+        title.setObjectName("sectionTitle")
         root.addWidget(title)
 
         subtitle = QLabel(
@@ -90,7 +87,7 @@ class ImportCodesWindow(QDialog):
         if self.to_server:
             subtitle.setText("Загрузите коды маркировки или данные товаров из Excel.")
         subtitle.setAlignment(Qt.AlignCenter)
-        subtitle.setStyleSheet("color:#8b97a6; font-size:12px;")
+        subtitle.setObjectName("caption")
         subtitle.setWordWrap(True)
         root.addWidget(subtitle)
 
@@ -103,17 +100,14 @@ class ImportCodesWindow(QDialog):
         fv.setContentsMargins(16, 12, 16, 12)
         fv.setSpacing(8)
 
-        fv.addWidget(self._label("Файл .xlsx:"))
+        fv.addWidget(QLabel("Файл .xlsx:"))
 
         file_row = QHBoxLayout()
         file_row.setSpacing(8)
 
         self.file_input = QLabel("(файл не выбран)")
-        self.file_input.setStyleSheet(
-            "color:#8b97a6; font-family:Consolas,monospace; font-size:11px; "
-            "background:#1c2530; padding:8px 12px; border-radius:6px; "
-            "border:1px solid #2a3542;"
-        )
+        self.file_input.setObjectName("codeDetail")
+        self.file_input.setTextFormat(Qt.PlainText)
         self.file_input.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         file_row.addWidget(self.file_input, stretch=1)
 
@@ -132,7 +126,7 @@ class ImportCodesWindow(QDialog):
         pv.setContentsMargins(16, 12, 16, 12)
         pv.setSpacing(12)
 
-        pv.addWidget(self._label("Точка (линия):"))
+        pv.addWidget(QLabel("Точка (линия):"))
 
         self.point_combo = QComboBox()
         self.point_combo.setMinimumWidth(240)
@@ -151,10 +145,9 @@ class ImportCodesWindow(QDialog):
 
         # ---------- Сводка ----------
         self.summary_label = QLabel("Выберите файл для предпросмотра")
-        self.summary_label.setStyleSheet(
-            "color:#8b97a6; font-size:12px; padding:8px; "
-            "background:rgba(59,130,246,.08); border-radius:6px;"
-        )
+        self.summary_label.setObjectName("caption")
+        self.summary_label.setTextFormat(Qt.PlainText)
+        self.summary_label.setContentsMargins(4, 4, 4, 4)
         self.summary_label.setWordWrap(True)
         root.addWidget(self.summary_label)
 
@@ -177,11 +170,6 @@ class ImportCodesWindow(QDialog):
         self.result_log = QTextEdit()
         self.result_log.setReadOnly(True)
         self.result_log.setFixedHeight(80)
-        self.result_log.setStyleSheet(
-            "background:#1c2530; color:#e6edf3; "
-            "font-family:Consolas,monospace; font-size:11px; "
-            "border:1px solid #2a3542; border-radius:6px; padding:6px;"
-        )
         self.result_log.hide()
         root.addWidget(self.result_log)
 
@@ -204,24 +192,6 @@ class ImportCodesWindow(QDialog):
         buttons.addWidget(self.btn_cancel, stretch=1)
         buttons.addWidget(self.btn_import, stretch=2)
         root.addLayout(buttons)
-
-    def _label(self, text: str) -> QLabel:
-        lbl = QLabel(text)
-        lbl.setStyleSheet("color:#e6edf3; font-size:12px;")
-        return lbl
-
-    # ------------------------------------------------------------------
-    def _apply_style(self):
-        self.setStyleSheet("""
-            QDialog#importCodesWindow {
-                background-color: #0f1419;
-            }
-            QDialog#importCodesWindow QFrame#card {
-                background-color: #161c24;
-                border: 1px solid #2a3542;
-                border-radius: 10px;
-            }
-        """)
 
     # ------------------------------------------------------------------
     def _choose_file(self):
@@ -306,10 +276,6 @@ class ImportCodesWindow(QDialog):
             f"GTIN: {len(gtins)}   ·   Всего кодов: {len(rows)}\n"
             f"Файл: {Path(path).name}\nПропущено при чтении: {self._rejected_rows}\n"
             f"Точка импорта: {point}"
-        )
-        self.summary_label.setStyleSheet(
-            "color:#93c5fd; font-size:12px; padding:8px; "
-            "background:rgba(59,130,246,.08); border-radius:6px;"
         )
 
         self.btn_import.setEnabled(True)
@@ -447,6 +413,10 @@ class ImportCodesWindow(QDialog):
         info = (f"SQL Server · {self._order_name}\n"
                 f"Добавлено: {result['added']}\nДубликаты: {result['skipped']}\n"
                 f"Пропущено при чтении: {self._rejected_rows}")
+        if result.get("duplicate_batch"):
+            info += "\n\nЭта партия уже была загружена, новой партии нет. Если она скрыта, проверьте архив."
+        elif not result["added"]:
+            info += "\n\nЭти коды уже есть на сервере, новой партии нет."
         if result["batch_id"] is not None:
             info += f"\nНомер партии на сервере: {result['batch_id']}"
         if result["publish_error"]:

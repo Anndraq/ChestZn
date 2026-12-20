@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QShortcut, QKeySequence
 
+from styles import set_state
+
 
 ADMIN_LOGIN = "admin"     # логин подставляется автоматически
 
@@ -27,9 +29,15 @@ class LoginWindow(QDialog):
         self.store = store
         self.user = None          # сюда сохранится админ после успешного входа
 
-        self.setWindowTitle("ChestZn · Вход администратора")
+        self._setup_error = False
+        try:
+            self._first_admin = not self.store.has_local_users()
+        except Exception:
+            self._first_admin = False
+            self._setup_error = True
+        self.setWindowTitle("Dotmark · Первый администратор" if self._first_admin else "Dotmark · Вход администратора")
         self.setModal(True)
-        self.setFixedSize(380, 260)
+        self.setFixedSize(400, 322) if self._first_admin else self.setFixedSize(380, 260)
         self.setObjectName("loginWindow")
 
         root = QVBoxLayout(self)
@@ -37,19 +45,16 @@ class LoginWindow(QDialog):
         root.setSpacing(14)
 
         # ---------- Заголовок ----------
-        title = QLabel("ВХОД ДЛЯ АДМИНИСТРАТОРА")
+        title = QLabel("ПЕРВЫЙ АДМИНИСТРАТОР" if self._first_admin else "ВХОД ДЛЯ АДМИНИСТРАТОРА")
         title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet("""
-            color: #e6edf3;
-            font-size: 13px;
-            font-weight: 600;
-            letter-spacing: 2px;
-        """)
+        title.setObjectName("sectionTitle")
         root.addWidget(title)
 
-        subtitle = QLabel("Введите пароль администратора")
+        subtitle = QLabel("Задайте пароль для учётной записи admin (не менее 10 символов)."
+                          if self._first_admin else "Введите пароль администратора")
         subtitle.setAlignment(Qt.AlignCenter)
-        subtitle.setStyleSheet("color: #8b97a6; font-size: 12px;")
+        subtitle.setWordWrap(True)
+        subtitle.setObjectName("subtitle")
         root.addWidget(subtitle)
 
         root.addSpacing(6)
@@ -61,12 +66,24 @@ class LoginWindow(QDialog):
         self.password_input.setMinimumHeight(38)
         self.password_input.setObjectName("loginInput")
         root.addWidget(self.password_input)
+        if self._first_admin:
+            self.confirm_input = QLineEdit()
+            self.confirm_input.setPlaceholderText("Повторите пароль")
+            self.confirm_input.setEchoMode(QLineEdit.Password)
+            self.confirm_input.setMinimumHeight(38)
+            self.confirm_input.returnPressed.connect(self.try_login)
+            root.addWidget(self.confirm_input)
 
         # ---------- Ошибка ----------
         self.error_label = QLabel("")
         self.error_label.setAlignment(Qt.AlignCenter)
-        self.error_label.setStyleSheet("color: #ef4444; font-size: 12px;")
+        self.error_label.setObjectName("integrationStatus")
+        self.error_label.setProperty("state", "error")
         self.error_label.setMinimumHeight(18)
+        self.error_label.setWordWrap(True)
+        self.error_label.setTextFormat(Qt.PlainText)
+        if self._setup_error:
+            self.error_label.setText("Не удалось проверить наличие учётных записей.")
         root.addWidget(self.error_label)
 
         # ---------- Кнопки ----------
@@ -79,8 +96,10 @@ class LoginWindow(QDialog):
         self.btn_cancel.setAutoDefault(False)
         self.btn_cancel.clicked.connect(self.reject)
 
-        self.btn_login = QPushButton("Войти")
+        self.btn_login = QPushButton("Создать и войти" if self._first_admin else "Войти")
+        self.btn_login.setEnabled(not self._setup_error)
         self.btn_login.setObjectName("loginButton")
+        self.btn_login.setProperty("primary", True)
         self.btn_login.setMinimumHeight(38)
         self.btn_login.setDefault(True)
         self.btn_login.setAutoDefault(True)
@@ -98,78 +117,21 @@ class LoginWindow(QDialog):
         self.btn_recovery.setCursor(Qt.PointingHandCursor)
         self.btn_recovery.clicked.connect(self.open_recovery)
         root.addWidget(self.btn_recovery)
+        self.btn_recovery.setVisible(not self._first_admin and not self._setup_error)
 
         root.addStretch(1)
 
         # ---------- Горячие клавиши ----------
-        self.password_input.returnPressed.connect(self.try_login)
+        self.password_input.returnPressed.connect(self.confirm_input.setFocus if self._first_admin else self.try_login)
         QShortcut(QKeySequence("Escape"), self, self.reject)
-
-        # ---------- Стили ----------
-        self._apply_style()
 
         # ---------- Фокус на поле пароля ----------
         from PySide6.QtCore import QTimer
         QTimer.singleShot(0, self.password_input.setFocus)
 
     # ------------------------------------------------------------------
-    def _apply_style(self):
-        self.setStyleSheet("""
-            QDialog#loginWindow {
-                background-color: #0f1419;
-            }
-            QLineEdit#loginInput {
-                background-color: #1c2530;
-                border: 1px solid #2a3542;
-                border-radius: 8px;
-                padding: 8px 14px;
-                color: #e6edf3;
-                font-size: 14px;
-            }
-            QLineEdit#loginInput:focus {
-                border: 2px solid #3b82f6;
-                padding: 7px 13px;
-            }
-            QPushButton#loginButton {
-                background-color: #3b82f6;
-                border: none;
-                border-radius: 8px;
-                color: #ffffff;
-                font-size: 13px;
-                font-weight: 600;
-            }
-            QPushButton#loginButton:hover {
-                background-color: #2563eb;
-            }
-            QPushButton#loginButton:pressed {
-                background-color: #1d4ed8;
-            }
-            QPushButton#cancelButton {
-                background-color: transparent;
-                border: 1px solid #2a3542;
-                border-radius: 8px;
-                color: #8b97a6;
-                font-size: 13px;
-            }
-            QPushButton#cancelButton:hover {
-                background-color: #1c2530;
-                color: #e6edf3;
-            }
-            QPushButton#recoveryLink {
-                background: transparent;
-                border: none;
-                color: #3b82f6;
-                font-size: 12px;
-                text-decoration: underline;
-                padding: 6px;
-            }
-            QPushButton#recoveryLink:hover {
-                color: #60a5fa;
-            }
-        """)
-
-    # ------------------------------------------------------------------
     def try_login(self):
+        set_state(self.error_label, "error")
         password = self.password_input.text()
 
         if not password:
@@ -177,6 +139,22 @@ class LoginWindow(QDialog):
             self.password_input.setFocus()
             return
 
+        if self._setup_error:
+            return
+        if self._first_admin:
+            if len(password) < 10 or not password.strip():
+                self.error_label.setText("Введите пароль из 10 или более символов.")
+                return
+            if password != self.confirm_input.text():
+                self.error_label.setText("Пароли не совпадают.")
+                self.confirm_input.setFocus()
+                return
+            result = self.store.create_initial_admin(password)
+            if not result.get("ok"):
+                self.error_label.setText(result.get("info") or "Не удалось создать администратора.")
+                return
+            self.confirm_input.clear()
+            self._first_admin = False
         user = self.store.check_login(ADMIN_LOGIN, password)
 
         if user is None:
@@ -210,7 +188,7 @@ class LoginWindow(QDialog):
 
         if result == RecoveryWindow.Accepted and rec.new_password_set:
             # Пароль изменён — показываем подсказку
-            self.error_label.setStyleSheet("color: #22c55e; font-size: 12px;")
+            set_state(self.error_label, "ok")
             self.error_label.setText("Пароль изменён. Войдите с новым паролем.")
             self.password_input.clear()
             self.password_input.setFocus()

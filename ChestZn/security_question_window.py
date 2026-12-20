@@ -49,12 +49,7 @@ class SecurityQuestionWindow(QDialog):
         # ---------- Заголовок ----------
         title = QLabel("НАСТРОЙКА ВОССТАНОВЛЕНИЯ")
         title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet("""
-            color: #e6edf3;
-            font-size: 14px;
-            font-weight: 600;
-            letter-spacing: 2px;
-        """)
+        title.setObjectName("sectionTitle")
         root.addWidget(title)
 
         subtitle = QLabel(
@@ -62,7 +57,7 @@ class SecurityQuestionWindow(QDialog):
             "на секретный вопрос. Запомните его."
         )
         subtitle.setAlignment(Qt.AlignCenter)
-        subtitle.setStyleSheet("color: #8b97a6; font-size: 12px;")
+        subtitle.setObjectName("subtitle")
         subtitle.setWordWrap(True)
         root.addWidget(subtitle)
 
@@ -70,7 +65,6 @@ class SecurityQuestionWindow(QDialog):
 
         # ---------- Выбор вопроса ----------
         label_q = QLabel("Выберите вопрос:")
-        label_q.setStyleSheet("color: #e6edf3; font-size: 12px;")
         root.addWidget(label_q)
 
         self.question_combo = QComboBox()
@@ -82,7 +76,6 @@ class SecurityQuestionWindow(QDialog):
 
         # ---------- Свой вопрос (скрыто по умолчанию) ----------
         self.custom_label = QLabel("Свой вопрос:")
-        self.custom_label.setStyleSheet("color: #e6edf3; font-size: 12px;")
         self.custom_label.hide()
         root.addWidget(self.custom_label)
 
@@ -95,7 +88,6 @@ class SecurityQuestionWindow(QDialog):
 
         # ---------- Ответ ----------
         label_a = QLabel("Ответ:")
-        label_a.setStyleSheet("color: #e6edf3; font-size: 12px;")
         root.addWidget(label_a)
 
         self.answer_input = QLineEdit()
@@ -107,13 +99,15 @@ class SecurityQuestionWindow(QDialog):
         # ---------- Ошибка ----------
         self.error_label = QLabel("")
         self.error_label.setAlignment(Qt.AlignCenter)
-        self.error_label.setStyleSheet("color: #ef4444; font-size: 12px;")
+        self.error_label.setObjectName("integrationStatus")
+        self.error_label.setProperty("state", "error")
         self.error_label.setMinimumHeight(18)
         root.addWidget(self.error_label)
 
         # ---------- Кнопка ----------
         self.btn_save = QPushButton("Сохранить")
         self.btn_save.setObjectName("saveButton")
+        self.btn_save.setProperty("primary", True)
         self.btn_save.setMinimumHeight(42)
         self.btn_save.setCursor(Qt.PointingHandCursor)
         self.btn_save.clicked.connect(self.try_save)
@@ -127,9 +121,6 @@ class SecurityQuestionWindow(QDialog):
         # Escape НЕ закрывает окно — принудительно
         # QShortcut(QKeySequence("Escape"), self, self.reject)   # закомментировано
 
-        # ---------- Стили ----------
-        self._apply_style()
-
         # ---------- Фокус ----------
         from PySide6.QtCore import QTimer
         QTimer.singleShot(0, self.question_combo.setFocus)
@@ -142,50 +133,6 @@ class SecurityQuestionWindow(QDialog):
         self.custom_input.setVisible(is_custom)
         if is_custom:
             self.custom_input.setFocus()
-
-    # ------------------------------------------------------------------
-    def _apply_style(self):
-        self.setStyleSheet("""
-            QDialog#questionWindow {
-                background-color: #0f1419;
-            }
-            QLineEdit#questionInput, QComboBox#questionInput {
-                background-color: #1c2530;
-                border: 1px solid #2a3542;
-                border-radius: 8px;
-                padding: 8px 14px;
-                color: #e6edf3;
-                font-size: 13px;
-            }
-            QLineEdit#questionInput:focus, QComboBox#questionInput:focus {
-                border: 2px solid #3b82f6;
-                padding: 7px 13px;
-            }
-            QComboBox#questionInput::drop-down {
-                border: none;
-                width: 24px;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #1c2530;
-                color: #e6edf3;
-                selection-background-color: #3b82f6;
-                border: 1px solid #2a3542;
-            }
-            QPushButton#saveButton {
-                background-color: #3b82f6;
-                border: none;
-                border-radius: 8px;
-                color: #ffffff;
-                font-size: 14px;
-                font-weight: 600;
-            }
-            QPushButton#saveButton:hover {
-                background-color: #2563eb;
-            }
-            QPushButton#saveButton:pressed {
-                background-color: #1d4ed8;
-            }
-        """)
 
     # ------------------------------------------------------------------
     def try_save(self):

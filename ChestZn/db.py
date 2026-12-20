@@ -1,14 +1,14 @@
-"""
+r"""
 Работа с SQLite для ChestZn.
 Шифрование через SQLCipher + ключ DPAPI (см. crypto.py).
 Одна база, один файл — %APPDATA%\ChestZn\chestzn.db
 """
 import os
-import shutil
+from tempfile import TemporaryDirectory
 import sqlite3
 import threading
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 _THREAD_LOCAL = threading.local()
 _ALL_CONNS_LOCK = threading.Lock()
@@ -160,6 +160,7 @@ CREATE TABLE IF NOT EXISTS label_templates (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     code        TEXT NOT NULL UNIQUE,
     name        TEXT NOT NULL,
+    category    TEXT NOT NULL DEFAULT '',
     is_default  INTEGER NOT NULL DEFAULT 0,
     version     TEXT NOT NULL DEFAULT '1.0',
     width_mm    REAL NOT NULL DEFAULT 58,
@@ -169,6 +170,10 @@ CREATE TABLE IF NOT EXISTS label_templates (
     sort_order  INTEGER NOT NULL DEFAULT 100,
     created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
     updated_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS deleted_label_templates (
+    code TEXT PRIMARY KEY
 );
 
 CREATE TABLE IF NOT EXISTS template_bindings (
@@ -403,37 +408,41 @@ def _is_valid_plain_sqlite() -> bool:
 # ==========================================================
 # Открытие БД через SQLCipher
 # ==========================================================
-def _open_encrypted():
-    """Открыть зашифрованную БД через SQLCipher (с быстрыми PRAGMA и кэшированием на поток)."""
+def connect_database(path):
+    """Отдельное соединение для локальной БД или её копии. Закрывает вызывающий код."""
     key = get_or_create_key()
     try:
-        from sqlcipher3 import dbapi2 as sqlcipher
-        conn = sqlcipher.connect(str(DB_FILE), timeout=10, check_same_thread=False)
-        conn.row_factory = sqlcipher.Row
-        conn.execute(f"PRAGMA key = \"x'{key}'\"")
+        from sqlcipher3 import dbapi2 as driver
     except ImportError:
-        conn = sqlite3.connect(str(DB_FILE), timeout=10, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA temp_store=MEMORY")
-    conn.execute("PRAGMA cache_size=-16000")
-
+        driver = sqlite3
+    conn = driver.connect(str(path), timeout=10, check_same_thread=False)
+    conn.row_factory = driver.Row
     try:
+        if driver is not sqlite3:
+            conn.execute(f"""PRAGMA key = "x'{key}'" """)
         conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
-    except Exception as e:
+    except Exception as exc:
         conn.close()
-        log.critical("Не удалось открыть БД — неверный ключ: %s", e)
-        raise RuntimeError(
-            "Неверный ключ БД.\n\n"
-            "Возможно:\n"
-            "  • .keyfile скопирован с другого компьютера;\n"
-            "  • .keyfile повреждён;\n"
-            "  • БД не зашифрована, но открывается через SQLCipher.\n\n"
-            "Восстановите .keyfile из резервной копии."
-        ) from e
+        if "file is not a database" in str(exc).lower():
+            reason = ("Установите SQLCipher для текущего интерпретатора Python."
+                      if driver is sqlite3 else "Проверьте файл базы и ключ этого профиля.")
+            raise RuntimeError(f"Не удалось открыть {Path(path).name}. {reason}") from exc
+        raise
+    return conn
+
+
+def _open_encrypted():
+    """Открыть рабочую БД и настроить соединение потока."""
+    conn = connect_database(DB_FILE)
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-16000")
+    except Exception:
+        conn.close()
+        raise
 
     with _ALL_CONNS_LOCK:
         _ALL_CONNS.append(conn)
@@ -498,79 +507,38 @@ def db_path() -> str:
 # Миграция открытой БД → зашифрованную
 # ==========================================================
 def _migrate_to_encrypted():
-    """
-    Перенести данные из открытой БД в зашифрованную.
-    Старая БД сохраняется как .db.plain_backup.
-    """
-    log.info("Начата миграция БД → зашифрованный формат")
+    """Перенести всю схему и данные, сохранив исходную БД до проверки результата."""
+    from sqlcipher3 import dbapi2 as sqlcipher
 
-    # 1. Резервная копия старой БД
+    key = get_or_create_key()
     backup = DB_FILE.with_suffix(".db.plain_backup")
     if backup.exists():
-        backup.unlink()
-    shutil.copy2(str(DB_FILE), str(backup))
-    log.info("Резервная копия открытой БД: %s", backup.name)
+        from datetime import datetime
+        backup = DB_FILE.with_suffix(f".db.plain_backup_{datetime.now():%Y%m%d_%H%M%S_%f}")
 
-    # 2. Читаем все данные из старой БД
-    old_conn = sqlite3.connect(str(DB_FILE))
-    old_conn.row_factory = sqlite3.Row
-
-    tables = ["counters", "pool_codes", "queue", "audit",
-              "gtin_map", "meta", "users", "security_questions"]
-
-    old_data = {}
-    for t in tables:
-        try:
-            rows = old_conn.execute(f"SELECT * FROM {t}").fetchall()
-            old_data[t] = [dict(r) for r in rows]
-            log.debug("Прочитано %s строк из %s", len(old_data[t]), t)
-        except Exception as e:
-            log.warning("Не удалось прочитать таблицу %s: %s", t, e)
-            old_data[t] = []
-
-    old_conn.close()
-
-    # 3. Удаляем старые WAL/SHM
-    for suffix in ("-wal", "-shm"):
-        f = Path(str(DB_FILE) + suffix)
-        if f.exists():
-            f.unlink()
-
-    # 4. Удаляем старый файл, чтобы SQLCipher создал новый
-    DB_FILE.unlink()
-
-    # 5. Создаём новую зашифрованную БД
-    from sqlcipher3 import dbapi2 as sqlcipher
-    key = get_or_create_key()
-
-    new_conn = sqlcipher.connect(str(DB_FILE))
-    new_conn.execute(f"PRAGMA key = \"x'{key}'\"")
-    new_conn.executescript(SCHEMA)
-
-    # 6. Переносим данные
-    total = 0
-    for t, rows in old_data.items():
-        if not rows:
-            continue
-        cols = list(rows[0].keys())
-        col_list = ",".join(cols)
-        placeholders = ",".join("?" * len(cols))
-        for row in rows:
-            try:
-                new_conn.execute(
-                    f"INSERT INTO {t} ({col_list}) VALUES ({placeholders})",
-                    tuple(row[c] for c in cols)
-                )
-                total += 1
-            except Exception as e:
-                log.warning("Пропущена строка в %s: %s", t, e)
-        log.info("Таблица %s: перенесено %s строк", t, len(rows))
-
-    new_conn.commit()
-    new_conn.close()
-
-    log.info("Миграция завершена. Всего строк: %s", total)
-    log.info("Резервная копия открытой БД: %s", backup)
+    with TemporaryDirectory(dir=DB_FILE.parent) as folder:
+        plain = Path(folder) / "plain.db"
+        encrypted = Path(folder) / "encrypted.db"
+        with closing(sqlcipher.connect(str(DB_FILE))) as source:
+            # Не допускать записи между снимком и переносом, в том числе из WAL.
+            source.execute("PRAGMA locking_mode=EXCLUSIVE")
+            source.execute("BEGIN EXCLUSIVE")
+            source.commit()
+            if source.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise RuntimeError("Перед переносом базы закройте другие экземпляры Dotmark.")
+            with closing(sqlcipher.connect(str(plain))) as copy:
+                source.backup(copy)
+            version = source.execute("PRAGMA user_version").fetchone()[0]
+            source.execute(f"""ATTACH DATABASE ? AS encrypted KEY "x'{key}'" """, (str(encrypted),))
+            source.execute("SELECT sqlcipher_export('encrypted')").fetchone()
+            source.execute(f"PRAGMA encrypted.user_version = {version}")
+            source.execute("DETACH DATABASE encrypted")
+            with closing(connect_database(encrypted)) as check:
+                if check.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise RuntimeError("Не удалось проверить базу после переноса.")
+        plain.rename(backup)
+        encrypted.replace(DB_FILE)
+    log.info("Миграция завершена. Копия исходной БД: %s", backup)
 
 
 # ==========================================================
@@ -882,6 +850,8 @@ def _migrate_schema(conn):
     # --- Миграция: добавить config_json в label_templates ---
     cols = [r[1] for r in conn.execute(
         "PRAGMA table_info(label_templates)").fetchall()]
+    if "category" not in cols:
+        conn.execute("ALTER TABLE label_templates ADD COLUMN category TEXT NOT NULL DEFAULT ''")
     if "config_json" not in cols:
         conn.execute("ALTER TABLE label_templates ADD COLUMN config_json TEXT")
         log.info("Добавлена колонка label_templates.config_json")
@@ -1016,6 +986,7 @@ def _migrate_schema(conn):
         ("print_config", "TEXT"), ("print_pid", "INTEGER"), ("is_copy", "INTEGER NOT NULL DEFAULT 0"),
         ("pallet_batch_key", "TEXT"), ("scanner_uid", "TEXT"),
         ("attempt_errors", "INTEGER NOT NULL DEFAULT 0"),
+        ("operator_id", "INTEGER"), ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if column not in cols:
             conn.execute(f"ALTER TABLE scan_events ADD COLUMN {column} {definition}")
@@ -1024,6 +995,14 @@ def _migrate_schema(conn):
         "ON scan_events(status, printer_id) WHERE print_config IS NOT NULL"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_scan_events_code ON scan_events(cz_code, is_copy)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scan_events_operator_report "
+        "ON scan_events(node_id,scanned_at) WHERE is_copy=0 AND scanner_id IS NOT NULL"
+    )
+    snapshot_columns = {r[1] for r in conn.execute("PRAGMA table_info(scanner_shift_snapshots)")}
+    for column in ("operator_rows_json", "operator_since", "operator_snapshot_at"):
+        if column not in snapshot_columns:
+            conn.execute(f"ALTER TABLE scanner_shift_snapshots ADD COLUMN {column} TEXT")
     if "exported_at" not in cols:
         conn.execute("ALTER TABLE scan_events ADD COLUMN exported_at TEXT")
         log.info("Добавлена колонка scan_events.exported_at")

@@ -22,6 +22,8 @@ from PySide6.QtWidgets import QWidget, QInputDialog, QMenu
 from PySide6.QtGui import QPainter, QColor, QFont, QPen, QFontMetrics, QPixmap
 from PySide6.QtCore import Qt, QRect, QPoint
 
+from label_text_layout import draw_text_frame, layout_text, text_bounds
+
 
 def _is_light_theme() -> bool:
     try:
@@ -109,6 +111,9 @@ class LabelPreviewWidget(QWidget):
 
         self._field_rects: List[Tuple[QRect, str, int, str, str]] = []
         self._dm_screen_rects: List[QRect] = []
+        self._text_dot_rects: Dict[Tuple[str, int], QRect] = {}
+        self._drag_start_rect: Optional[QRect] = None
+        self._drag_start_pos: Optional[QPoint] = None
 
         self._selected: Optional[Tuple[str, int]] = None
         self._dragging: Optional[Tuple[str, int, str]] = None
@@ -332,23 +337,34 @@ class LabelPreviewWidget(QWidget):
         self.update()
         return True
 
-    def edit_selected_field_label(self) -> bool:
-        """Открывает диалог редактирования подписи выбранного текстового поля."""
-        sel_info = self._ensure_selected_field(prefer_text=True)
-        if not sel_info:
-            return False
-        tab_key, row_idx, f = sel_info
+    def edit_selected_field_label(self, *, static_only: bool = False) -> bool:
+        """Редактирует текст выбранного поля; для панели и F2 — только постоянный текст."""
+        if static_only:
+            tab_key, _, _, _, fields = self._get_active_tab_context()
+            if not self._selected or self._selected[0] != tab_key:
+                return False
+            row_idx = self._selected[1]
+            if not 0 <= row_idx < len(fields) or not fields[row_idx].get("static_text"):
+                return False
+            f = fields[row_idx]
+        else:
+            sel_info = self._ensure_selected_field(prefer_text=True)
+            if not sel_info:
+                return False
+            tab_key, row_idx, f = sel_info
         if f.get("name") == "dataMatrix":
             return False
         cur_label = str(f.get("label") or "")
         fname = str(f.get("name") or "Поле")
-        new_label, ok = QInputDialog.getText(
-            self,
-            f"Подпись поля «{fname}»",
-            "Введите подпись поля (оставьте пустым для вывода без префикса):",
-            text=cur_label,
-        )
-        if not ok:
+        static_text = bool(f.get("static_text"))
+        title = "Постоянный текст" if static_text else f"Подпись поля «{fname}»"
+        prompt = ("Введите строку для всех этикеток этого шаблона:" if static_text else
+                  "Введите подпись поля (оставьте пустым для вывода без префикса):")
+        if static_text:
+            new_label, ok = QInputDialog.getMultiLineText(self, title, "Текст для всех этикеток этого шаблона:", text=cur_label)
+        else:
+            new_label, ok = QInputDialog.getText(self, title, prompt, text=cur_label)
+        if not ok or (static_text and not new_label.strip()):
             return False
         if self.parent_admin and hasattr(self.parent_admin, "_update_field_label"):
             self.parent_admin._update_field_label(tab_key, row_idx, new_label.strip())
@@ -741,6 +757,7 @@ class LabelPreviewWidget(QWidget):
         # 5. Отрисовка элементов
         self._field_rects.clear()
         self._dm_screen_rects.clear()
+        self._text_dot_rects.clear()
 
         painter.save()
         painter.setClipRect(label_rect.adjusted(1, 1, -1, -1))
@@ -751,7 +768,7 @@ class LabelPreviewWidget(QWidget):
 
         for row_idx, f in enumerate(fields):
             if f.get("name") != "dataMatrix":
-                self._draw_single_text(painter, tab_key, row_idx, f, scale, off_x, off_y, disp_w, disp_h, dpi, sm_px)
+                self._draw_single_text(painter, tab_key, row_idx, f, scale, off_x, off_y, w_dots, h_dots, dpi)
 
         painter.restore()
 
@@ -965,54 +982,16 @@ class LabelPreviewWidget(QWidget):
             )
             self._add_resize_handles(rect, tab_key, row_idx, "dataMatrix", painter)
 
-    def _draw_single_text(
-        self,
-        painter: QPainter,
-        tab_key: str,
-        row_idx: int,
-        f: Dict[str, Any],
-        scale: float,
-        off_x: int,
-        off_y: int,
-        disp_w: int,
-        disp_h: int,
-        dpi: int,
-        sm_px: int,
-    ):
-        x_dots = int(f.get("x", 16))
-        y_dots = int(f.get("y", 16))
-
-        # Читаем заданные пользователем размеры рамки (если они были настроены растягиванием)
-        saved_w_dots = int(f["width"]) if ("width" in f and f["width"] is not None) else None
-        saved_h_dots = int(f["height"]) if ("height" in f and f["height"] is not None) else None
-
-        if self._live_drag_pos and self._live_drag_pos[0] == tab_key and self._live_drag_pos[1] == row_idx:
-            x_dots, y_dots = self._live_drag_pos[2], self._live_drag_pos[3]
-
-        if self._live_resize_rect and self._live_resize_rect[0] == tab_key and self._live_resize_rect[1] == row_idx:
-            x_dots, y_dots = self._live_resize_rect[2], self._live_resize_rect[3]
-            saved_w_dots = self._live_resize_rect[4]
-            saved_h_dots = self._live_resize_rect[5]
-
-        left_px = off_x + sm_px
-        right_px = off_x + disp_w - sm_px
-        top_px = off_y + sm_px
-        bottom_px = off_y + disp_h - sm_px
-
-        sx = int(round(off_x + x_dots * scale))
-        sy = int(round(off_y + y_dots * scale))
-
-        font_size_pt = max(6, int(f.get("font_size") or 10))
-        target_font_px = max(7, int(round(font_size_pt * dpi / 72.0 * scale)))
-        is_bold = bool(f.get("bold", False))
-        is_italic = bool(f.get("italic", False))
-        line_spacing = float(f.get("line_spacing") or 1.15)
-
+    def _preview_field_text(self, f):
         fname = str(f.get("name") or "").strip()
         fname_l = fname.lower()
         flabel = str(f.get("label") or fname or "Поле").strip()
+        if fname_l == "gtin" and not f.get("static_text"):
+            flabel = str(f.get("label") or "").strip()  # same optional prefix as print
 
-        if fname_l == "gtin" and self._current_gtin:
+        if f.get("static_text"):
+            sample_val = ""
+        elif fname_l == "gtin" and self._current_gtin:
             sample_val = self._current_gtin
         elif fname_l in ("sn", "serial") and self._current_sn:
             sample_val = self._current_sn
@@ -1026,75 +1005,85 @@ class LabelPreviewWidget(QWidget):
                 sample_val = SAMPLE_FIELD_VALUES.get(fname_l, "")
 
         if flabel and sample_val and fname_l not in ("name", "name_ru"):
-            text_str = f"{flabel}: {sample_val}"
-        elif sample_val:
-            text_str = sample_val
-        else:
-            text_str = flabel
+            return f"{flabel}: {sample_val}"
+        return sample_val or flabel
 
-        font = QFont("Arial")
-        font.setBold(is_bold)
-        font.setItalic(is_italic)
-        font.setPixelSize(target_font_px)
-        fm = QFontMetrics(font)
+    def _fit_gtin_resize(self, field, start, target, bounds, dpi):
+        # A data-empty preview may only say "GTIN"; still reserve space for the full value.
+        label = str(field.get("label") or "").strip()
+        sample = SAMPLE_FIELD_VALUES["gtin"]
+        values = {self._current_gtin or sample, sample}
+        texts = tuple(f"{label}: {value}" if label else value for value in values)
 
-        # Вычисляем ширину и высоту текстовой рамки:
-        # Если пользователь растянул рамку — используем её точный размер; иначе рассчитываем естественный размер по тексту
-        if saved_w_dots is not None and saved_w_dots > 20:
-            box_w = max(24, int(round(saved_w_dots * scale)))
-        else:
-            avail_natural = max(32, right_px - sx)
-            words = text_str.split()
-            max_word_w = max((fm.horizontalAdvance(w) for w in words), default=0) + 8
-            single_line_w = fm.horizontalAdvance(text_str) + 8
-            box_w = min(avail_natural, max(max_word_w, single_line_w))
+        def fits(rect):
+            x, y, w, h = rect
+            return all(layout_text(text, field, x, y, bounds, dpi, w, h).fits for text in texts)
 
-        # Удерживаем рамку внутри физических границ этикетки
-        box_w = min(box_w, right_px - left_px)
-        sx = max(left_px, min(sx, right_px - box_w))
-
-        # Расчёт строк с учётом Word Wrap и заданного межстрочного расстояния (line_spacing)
-        line_h = int(round(fm.height() * line_spacing))
-        ascent = fm.ascent()
-
-        # Разбиваем текст на строки по ширине рамки
-        wrapped_lines: List[str] = []
-        cur_line = ""
-        for word in text_str.split():
-            test_line = f"{cur_line} {word}".strip()
-            if fm.horizontalAdvance(test_line) <= (box_w - 6) or not cur_line:
-                cur_line = test_line
+        if fits(target):
+            return target
+        if not fits(start):
+            # A legacy broken box can be enlarged; do not save further clipping.
+            return start
+        # Move only as far toward the cursor as the verified full text still fits.
+        # Opposite edges remain anchored because both endpoint rectangles share them.
+        lo, hi = 0, max(abs(a - b) for a, b in zip(start, target))
+        best = start
+        span = hi
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            candidate = tuple(a + round((b - a) * mid / span) for a, b in zip(start, target))
+            if fits(candidate):
+                lo, best = mid, candidate
             else:
-                wrapped_lines.append(cur_line)
-                cur_line = word
-        if cur_line:
-            wrapped_lines.append(cur_line)
+                hi = mid
+        return best
 
-        natural_h = max(fm.height() + 4, len(wrapped_lines) * line_h + 4)
-        if saved_h_dots is not None and saved_h_dots > 14:
-            box_h = max(18, int(round(saved_h_dots * scale)))
-        else:
-            box_h = natural_h
+    def _draw_single_text(
+        self,
+        painter: QPainter,
+        tab_key: str,
+        row_idx: int,
+        f: Dict[str, Any],
+        scale: float,
+        off_x: int,
+        off_y: int,
+        w_dots: int,
+        h_dots: int,
+        dpi: int,
+    ):
+        x_dots = int(f.get("x", 16))
+        y_dots = int(f.get("y", 16))
 
-        box_h = min(box_h, bottom_px - top_px)
-        sy = max(top_px, min(sy, bottom_px - box_h))
+        saved_w_dots = f.get("width")
+        saved_h_dots = f.get("height")
+        if self._live_drag_pos and self._live_drag_pos[:2] == (tab_key, row_idx):
+            x_dots, y_dots = self._live_drag_pos[2:]
+            if self._drag_start_rect is not None:
+                saved_w_dots = self._drag_start_rect.width()
+                saved_h_dots = self._drag_start_rect.height()
+        if self._live_resize_rect and self._live_resize_rect[:2] == (tab_key, row_idx):
+            x_dots, y_dots, saved_w_dots, saved_h_dots = self._live_resize_rect[2:]
 
-        rect = QRect(sx, sy, box_w, box_h)
+        # Work in printer dots first; screen zoom must not change line breaks or hit geometry.
+        bounds = text_bounds(w_dots, h_dots, dpi)
+        frame = layout_text(self._preview_field_text(f), f, x_dots, y_dots, bounds, dpi,
+                            saved_w_dots, saved_h_dots)
+        box = frame.rect
+        self._text_dot_rects[(tab_key, row_idx)] = box
+        rect = QRect(round(off_x + box.x() * scale), round(off_y + box.y() * scale),
+                     max(1, round(box.width() * scale)), max(1, round(box.height() * scale)))
+        fname = str(f.get("name") or "")
+        flabel = str(f.get("label") or fname or "Поле").strip()
         self._field_rects.append((rect, tab_key, row_idx, flabel or fname, "text"))
 
-        # 1. Рисуем текст с учётом межстрочного интервала строго внутри рамки
         painter.save()
-        painter.setClipRect(rect, Qt.IntersectClip)
-        painter.setFont(font)
-        painter.setPen(QPen(QColor("#0f172a")))
-
-        cur_y = sy + ascent + 2
-        for line in wrapped_lines:
-            if cur_y + (fm.descent()) > (sy + box_h + 2):
-                break
-            painter.drawText(sx + 3, cur_y, line)
-            cur_y += line_h
+        painter.translate(off_x, off_y)
+        painter.scale(scale, scale)
+        draw_text_frame(painter, frame, QColor("#0f172a"))
         painter.restore()
+        if not frame.fits:
+            painter.setPen(QPen(QColor("#dc2626"), 1.5, Qt.DotLine))
+            painter.drawRect(rect)
 
         # 2. Рисуем синюю рамку выделения и 8 маркеров изменения размера (как в Paint / Photoshop)
         is_sel = (self._selected == (tab_key, row_idx))
@@ -1104,19 +1093,24 @@ class LabelPreviewWidget(QWidget):
             painter.drawRect(rect)
 
             style_tag = ""
-            if is_bold:
+            if f.get("bold"):
                 style_tag += " B"
-            if is_italic:
+            if f.get("italic"):
                 style_tag += " I"
+            line_spacing = float(f.get("line_spacing") or 1.15)
             if abs(line_spacing - 1.15) > 0.05:
                 style_tag += f" ↕{line_spacing:.1f}"
 
+            font_size_pt = max(6, int(f.get("font_size") or 10))
+            caption = (flabel.splitlines() or [fname])[0]
+            if not frame.fits:
+                caption = "Текст не помещается"
             painter.setFont(QFont("Consolas", 8, QFont.Bold))
             painter.setPen(QPen(QColor("#1d4ed8")))
             painter.drawText(
                 rect.left(),
                 max(off_y + 11, rect.top() - 4),
-                f"{flabel} [{font_size_pt} pt{style_tag}]"
+                f"{caption} [{font_size_pt} pt{style_tag}]"
             )
 
             # Маркеры изменения размера (углы и стороны)
@@ -1161,7 +1155,7 @@ class LabelPreviewWidget(QWidget):
         super().wheelEvent(event)
 
     def keyPressEvent(self, event):
-        """Горячие клавиши (+ / - / B / I / Delete) при выделенном поле."""
+        """Горячие клавиши (+ / - / B / I / F2 / Delete) при выделенном поле."""
         if self._selected:
             key = event.key()
             mods = event.modifiers()
@@ -1179,6 +1173,10 @@ class LabelPreviewWidget(QWidget):
                     return
             elif key == Qt.Key_I and (mods & Qt.ControlModifier):
                 if self.toggle_selected_italic():
+                    event.accept()
+                    return
+            elif key == Qt.Key_F2 and mods == Qt.NoModifier:
+                if self.edit_selected_field_label(static_only=True):
                     event.accept()
                     return
             elif key == Qt.Key_Delete:
@@ -1209,13 +1207,17 @@ class LabelPreviewWidget(QWidget):
                         cur_w = max(20, int(round(sz_mm / 25.4 * dpi)))
                         cur_h = cur_w
                     else:
-                        cur_w = int(f["width"]) if ("width" in f and f["width"] is not None) else self._px_to_dots(rect.width())
-                        cur_h = int(f["height"]) if ("height" in f and f["height"] is not None) else self._px_to_dots(rect.height())
+                        # rect is the 8 px handle, not the text box. Start from the
+                        # exact frame that was painted (including automatic dimensions).
+                        box = self._text_dot_rects.get((tab_key, row_idx))
+                        if box is None:
+                            continue
+                        cur_x, cur_y, cur_w, cur_h = box.getRect()
 
                     self._resizing = (tab_key, row_idx, f.get("name", "text"), handle_id)
                     self._resize_start_pos = pos
                     self._resize_start_dots_rect = (cur_x, cur_y, cur_w, cur_h)
-                    self._live_resize_rect = (tab_key, row_idx, cur_x, cur_y, cur_w, cur_h)
+                    self._live_resize_rect = None
                     self._selected = (tab_key, row_idx)
                     self._notify_selection_changed()
                     self.setCursor(self._get_handle_cursor(handle_id))
@@ -1227,6 +1229,8 @@ class LabelPreviewWidget(QWidget):
             if kind in ("dm", "text") and rect.contains(pos):
                 self._dragging = (tab_key, row_idx, name)
                 self._drag_offset = pos - rect.topLeft()
+                self._drag_start_rect = self._text_dot_rects.get((tab_key, row_idx))
+                self._drag_start_pos = pos
                 self._selected = (tab_key, row_idx)
                 self._live_drag_pos = None
                 self._notify_selection_changed()
@@ -1243,9 +1247,9 @@ class LabelPreviewWidget(QWidget):
         alt_pressed = bool(event.modifiers() & Qt.AltModifier)
 
         # Растягивание / сжатие рамки через маркеры
-        if self._resizing and self._resize_start_pos and self._resize_start_dots_rect:
+        if self._resizing and self._resize_start_pos is not None and self._resize_start_dots_rect:
             tab_key, row_idx, f_name, handle_id = self._resizing
-            _, _, _, dpi, _ = self._get_active_tab_context()
+            _, _, _, dpi, fields = self._get_active_tab_context()
             w_dots, h_dots, _ = self._label_size_dots()
             pad_dots = self._get_safe_padding_dots(dpi)
 
@@ -1254,6 +1258,31 @@ class LabelPreviewWidget(QWidget):
             dy_px = pos.y() - self._resize_start_pos.y()
             dx_dots = self._px_to_dots(dx_px)
             dy_dots = self._px_to_dots(dy_px)
+
+            if f_name != "dataMatrix":
+                bounds = text_bounds(w_dots, h_dots, dpi)
+                left, top = orig_x, orig_y
+                right, bottom = left + orig_w, top + orig_h
+                min_w, min_h = min(24, orig_w), min(16, orig_h)
+                snap = self._snap_dots if self.snap_to_grid and not alt_pressed else lambda v, _dpi: v
+                # Snap only the edge under the cursor. All opposite edges stay put.
+                if dx_dots and "l" in handle_id:
+                    left = max(bounds.x(), min(right - min_w, snap(left + dx_dots, dpi)))
+                if dx_dots and "r" in handle_id:
+                    right = min(bounds.x() + bounds.width(), max(left + min_w, snap(right + dx_dots, dpi)))
+                if dy_dots and "t" in handle_id:
+                    top = max(bounds.y(), min(bottom - min_h, snap(top + dy_dots, dpi)))
+                if dy_dots and "b" in handle_id:
+                    bottom = min(bounds.y() + bounds.height(), max(top + min_h, snap(bottom + dy_dots, dpi)))
+                applied = (left, top, right - left, bottom - top)
+                if str(f_name).strip().lower() == "gtin" and 0 <= row_idx < len(fields):
+                    field = fields[row_idx]
+                    if not field.get("static_text"):
+                        applied = self._fit_gtin_resize(field, self._resize_start_dots_rect, applied, bounds, dpi)
+                self._live_resize_rect = ((tab_key, row_idx) + applied
+                                          if applied != self._resize_start_dots_rect else None)
+                self.update()
+                return
 
             new_x, new_y, new_w, new_h = orig_x, orig_y, orig_w, orig_h
 
@@ -1295,6 +1324,22 @@ class LabelPreviewWidget(QWidget):
 
         # Перетаскивание рамки мышью
         if self._dragging:
+            if self._drag_start_rect is not None and self._drag_start_pos is not None:
+                tab_key, row_idx, _name = self._dragging
+                w_dots, h_dots, dpi = self._label_size_dots()
+                bounds = text_bounds(w_dots, h_dots, dpi)
+                box = self._drag_start_rect
+                delta = pos - self._drag_start_pos
+                dx, dy = self._px_to_dots(delta.x()), self._px_to_dots(delta.y())
+                x, y = box.x() + dx, box.y() + dy
+                if self.snap_to_grid and not alt_pressed:
+                    x = self._snap_dots(x, dpi) if dx else box.x()
+                    y = self._snap_dots(y, dpi) if dy else box.y()
+                x = max(bounds.x(), min(bounds.x() + bounds.width() - box.width(), x))
+                y = max(bounds.y(), min(bounds.y() + bounds.height() - box.height(), y))
+                self._live_drag_pos = (tab_key, row_idx, x, y) if (x, y) != (box.x(), box.y()) else None
+                self.update()
+                return
             new_tl = pos - self._drag_offset
             x_dots, y_dots = self._screen_to_dots(new_tl.x(), new_tl.y())
             tab_key, row_idx, _name = self._dragging
@@ -1358,11 +1403,25 @@ class LabelPreviewWidget(QWidget):
             if self._live_drag_pos is not None:
                 tab_key, row_idx, x, y = self._live_drag_pos
                 try:
+                    box = self._drag_start_rect
+                    if box is not None:
+                        _, _, _, dpi, fields = self._get_active_tab_context()
+                        f = fields[row_idx]
+                        if not f.get("width") or not f.get("height"):
+                            w, h, _ = self._label_size_dots()
+                            after = layout_text(self._preview_field_text(f), f, x, y, text_bounds(w, h, dpi),
+                                                dpi, f.get("width"), f.get("height"))
+                            if after.rect.size() != box.size():
+                                # Keep a wrapped auto-box the same shape after dropping it
+                                # where more space would otherwise make it a single line.
+                                self.parent_admin._update_field_dimensions(tab_key, row_idx, box.width(), box.height())
                     self.parent_admin._update_field_position(tab_key, row_idx, x, y)
                 except Exception as e:
                     print("save pos error:", e)
             self._live_drag_pos = None
             self._dragging = None
+            self._drag_start_rect = None
+            self._drag_start_pos = None
             self._notify_selection_changed()
 
         self.setCursor(Qt.ArrowCursor)
@@ -1467,7 +1526,9 @@ class LabelPreviewWidget(QWidget):
                 act_italic.setChecked(bool(_f_data.get("italic", False)))
                 act_italic.triggered.connect(self.toggle_selected_italic)
 
-                act_lbl = m_font.addAction("✏ Изменить подпись поля...")
+                edit_text = ("Изменить постоянный текст…" if _f_data.get("static_text")
+                             else "Изменить подпись поля…")
+                act_lbl = m_font.addAction(edit_text)
                 act_lbl.triggered.connect(self.edit_selected_field_label)
 
                 m_font.addSeparator()
