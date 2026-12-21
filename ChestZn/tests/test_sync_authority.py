@@ -148,7 +148,7 @@ def sql(sync, db, profile):
     import mssql
     store = Mock()
     manager = Mock()
-    manager.export_supplier_statuses.side_effect = lambda rows: (rows, 0)
+    manager.export_supplier_statuses.side_effect = lambda rows: (rows, 0, 0)
     manager.export_code_statuses.return_value = {"updated": 3, "not_found": 0}
     path = sync.inbox_path(profile, "R-report")
     sync._write_json(path, {"printed": [

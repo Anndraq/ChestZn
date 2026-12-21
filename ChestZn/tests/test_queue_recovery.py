@@ -144,6 +144,25 @@ def exercise(profile):
         assert aggregation.batch_state(key)["pending"] == 0
         assert aggregation.finish_pallet(key, point, close_batch=True) == 1
 
+    # A quick copy of a prior-point item must never get relabelled as current.
+    with patch.object(engine, "print_readiness", return_value=(
+        "COM3", dict(configured, _operator_id=17, _operator_name="Test"), ""
+    )), patch.object(engine, "pump_print_queue") as pump:
+        item = dict(point_id="PREVIOUS", code="foreign-point", barcode="123",
+                    gtin="04612345678901", sn="TEST", template_code="layout")
+        ours = dict(item, point_id=point, code="current-point")
+        assert not engine.enqueue_reprints([ours, item], configured, scanner_key="COM3")
+        pump.assert_not_called()
+        with db.get_conn() as conn:
+            assert conn.execute(
+                "SELECT COUNT(*) FROM scan_events WHERE cz_code IN ('foreign-point','current-point')"
+            ).fetchone()[0] == 0
+        assert engine.enqueue_reprints([ours], configured, scanner_key="COM3") == 1
+        pump.assert_called_once()
+        job = print_jobs.take_next("windows:replacement queue")
+        assert job["cz_code"] == "current-point" and job["is_copy"]
+        assert print_jobs.finish(job["id"], True)
+
     # Uncertain and legacy failed attempts are not eligible for transfer.
     enqueue("unknown")
     job = print_jobs.take_next("windows:old queue")

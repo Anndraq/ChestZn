@@ -83,6 +83,7 @@ def workbook_has_marking_codes(path):
 def mapped_rows(path, sheet, header, code_column, key_column, fields, *, preserve_columns=False):
     """Вернуть только строки с валидным выбранным кодом/ключом, сохраняя GS."""
     records, rejected = [], 0
+    orders = []
     tail = islice(_rows(path, sheet, header), max(0, header - 1), None)
     headings = next(tail, ()) if header else ()
     for row in tail:
@@ -93,7 +94,10 @@ def mapped_rows(path, sheet, header, code_column, key_column, fields, *, preserv
         selected = {key: _text(value(index)) for index, key in fields.items() if key}
         external = _text(value(key_column))
         if code_column is not None:
-            code, parsed = marking_code(value(code_column))
+            raw_code = value(code_column)
+            if _text(raw_code):
+                orders.append(selected.get("order"))
+            code, parsed = marking_code(raw_code)
             if not parsed.get("sn"):
                 rejected += 1
                 continue
@@ -110,6 +114,9 @@ def mapped_rows(path, sheet, header, code_column, key_column, fields, *, preserv
             records.append({"external_key": external, "label_fields": selected})
         else:
             rejected += 1
+    if code_column is not None:
+        from cz_import import resolve_import_order
+        resolve_import_order(orders, Path(path).stem)
     return records, rejected
 
 

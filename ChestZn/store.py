@@ -649,24 +649,27 @@ class Store:
     def import_codes_from_file(self, path: str, point: str,
                                user: str = None, parsed_rows=None) -> dict:
         try:
-            from cz_import import parse_xlsx
+            from cz_import import MixedOrdersError, parse_xlsx, resolve_import_order
         except ImportError as e:
             return {"ok": False, "info": f"Модуль cz_import не найден: {e}"}
 
         try:
             rows = parsed_rows if parsed_rows is not None else parse_xlsx(path)
+            order_name = resolve_import_order((row.get("order") for row in rows), Path(path).stem)
+        except MixedOrdersError as e:
+            return {"ok": False, "info": str(e)}
         except Exception as e:
             return {"ok": False, "info": f"Ошибка чтения файла: {e}"}
 
         if not rows:
             return {"ok": False, "info": "Файл пуст или не распознан"}
 
-        order_name = rows[0].get("order") or Path(path).stem
-
         added = 0
         skipped = 0
         errors = []
         gtin_counts = {}
+
+        from json import dumps
 
         with db.get_conn() as conn:
             from product_catalog import save_fields
@@ -683,19 +686,29 @@ class Store:
                         errors.append(f"Строка {i}: пустой код ЧЗ")
                         continue
 
+                    fields = {key: value for key, value in (row.get("label_fields") or {}).items()
+                              if value is not None and str(value).strip()}
+                    for key in ("article", "size", "color"):
+                        value = row.get(key)
+                        if value is not None and str(value).strip():
+                            fields.setdefault(key, value)
+                    # Keep the order and attributes on each new code. Another
+                    # import of the same GTIN may change the shared catalog.
+                    fields["order"] = order_name
                     cur = conn.execute(
                         "INSERT OR IGNORE INTO pool_codes "
-                        "(gtin, code, sn, assigned_point, import_batch) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (gtin, code, sn, point, order_name)
+                        "(gtin, code, sn, assigned_point, import_batch, label_fields) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (gtin, code, sn, point, order_name, dumps(fields, ensure_ascii=False))
                     )
                     if cur.rowcount > 0:
                         added += 1
                         gtin_counts[gtin] = gtin_counts.get(gtin, 0) + 1
                     else:
                         skipped += 1
-                    if row.get("label_fields"):
-                        save_fields(conn, gtin, row["label_fields"])
+                    catalog_fields = {key: value for key, value in fields.items() if key != "order"}
+                    if catalog_fields:
+                        save_fields(conn, gtin, catalog_fields)
                     if row.get("external_key"):
                         conn.execute(
                             "INSERT INTO gtin_map(foreign_gtin,cz_gtin) VALUES (?,?) "

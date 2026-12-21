@@ -672,7 +672,7 @@ def render_template_section_to_qimage(
     from PySide6.QtCore import Qt, QRect
     from PySide6.QtGui import QImage, QPainter, QColor
     from label_text_layout import draw_text_frame, field_frame, label_size_dots, text_bounds
-    from barcode import render_datamatrix
+    from barcode import render_datamatrix_image
 
     if section.get("group_label"):
         from aggregation import label_image
@@ -689,16 +689,14 @@ def render_template_section_to_qimage(
     img = QImage(w_dots, h_dots, QImage.Format_RGB32)
     img.fill(QColor(255, 255, 255))
 
-    painter = QPainter(img)
-    painter.setRenderHint(QPainter.Antialiasing, False)
-    painter.setRenderHint(QPainter.TextAntialiasing, True)
-
     left_px = sm_dots
     right_px = w_dots - sm_dots
     top_px = sm_dots
     bottom_px = h_dots - sm_dots
 
-    # 1. Отрисовка DataMatrix (если присутствует в секции шаблона)
+    # Prepare and validate every required element before painting the raster.
+    symbols = []
+    text_frames = []
     for f in fields:
         if f.get("name") != "dataMatrix":
             continue
@@ -712,11 +710,9 @@ def render_template_section_to_qimage(
         sx = max(left_px, min(x_dots, max(left_px, right_px - ssz)))
         sy = max(top_px, min(y_dots, max(top_px, bottom_px - ssz)))
 
-        pix = render_datamatrix(code, size=ssz)
-        if not pix.isNull():
-            painter.drawPixmap(QRect(sx, sy, ssz, ssz), pix)
+        symbols.append((QRect(sx, sy, ssz, ssz), render_datamatrix_image(code, size=ssz)))
 
-    # 2. Отрисовка текстовых полей шаблона
+    # Preserve the same text fit rules as the label editor.
     bounds = text_bounds(w_dots, h_dots, dpi)
     for f in fields:
         if f.get("name") == "dataMatrix":
@@ -727,11 +723,21 @@ def render_template_section_to_qimage(
 
         frame = field_frame(text_str, f, bounds, dpi)
         if not frame.fits:
-            painter.end()
             raise ValueError(f"Текст поля «{f.get('label') or f.get('name')}» не помещается в рамку даже при 6 pt. Увеличьте рамку в шаблоне.")
-        draw_text_frame(painter, frame, QColor(0, 0, 0))
+        text_frames.append(frame)
 
-    painter.end()
+    if img.isNull():
+        raise ValueError("Не удалось выделить изображение для этикетки.")
+    painter = QPainter(img)
+    try:
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+        for rect, symbol in symbols:
+            painter.drawImage(rect, symbol)
+        for frame in text_frames:
+            draw_text_frame(painter, frame, QColor(0, 0, 0))
+    finally:
+        painter.end()
     return img
 
 
@@ -817,6 +823,15 @@ def _print_sections_via_windows_gdi(
     from PySide6.QtGui import QPageSize, QPageLayout, QPainter
     from PySide6.QtPrintSupport import QPrinter
 
+    try:
+        if not sections:
+            raise ValueError("Макет этикетки пуст.")
+        pages = [render_template_section_to_qimage(code, sec, field_values) for sec in sections]
+        if any(page.isNull() for page in pages):
+            raise ValueError("Не удалось построить страницу этикетки.")
+    except (TypeError, ValueError, RuntimeError, MemoryError) as exc:
+        return {"ok": False, "error_code": "LABEL_RENDER_ERROR", "info": f"Этикетка не отправлена: {exc}"}
+
     first_sec = sections[0]
     w_mm = float(first_sec.get("w") or 58.0)
     h_mm = float(first_sec.get("h") or 40.0)
@@ -852,7 +867,7 @@ def _print_sections_via_windows_gdi(
         }
 
     try:
-        for idx, sec in enumerate(sections):
+        for idx, (sec, img) in enumerate(zip(sections, pages)):
             if idx > 0:
                 sec_w = float(sec.get("w") or w_mm)
                 sec_h = float(sec.get("h") or h_mm)
@@ -866,7 +881,6 @@ def _print_sections_via_windows_gdi(
                 if not qprinter.newPage():
                     return {"ok": False, "uncertain": True, "info": "Не удалось создать страницу печати", "error_code": "SPOOLER_ERROR"}
 
-            img = render_template_section_to_qimage(code, sec, field_values)
             painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
             target_rect = painter.viewport()
             sec_w_mm = float(sec.get("w") or w_mm)
@@ -877,7 +891,7 @@ def _print_sections_via_windows_gdi(
             phys_h = sec_h_mm / 25.4 * qprinter.logicalDpiY()
             scale = min(1.0, target_rect.width() / phys_w, target_rect.height() / phys_h)
             if scale <= 0:
-                return {"ok": False, "uncertain": idx > 0, "info": "У принтера нет доступной области печати", "error_code": "PAGE_SIZE_ERROR"}
+                return {"ok": False, "uncertain": True, "info": "У принтера нет доступной области печати", "error_code": "PAGE_SIZE_ERROR"}
             draw_rect = QRectF(0, 0, phys_w * scale, phys_h * scale)
             painter.drawImage(draw_rect, img, QRectF(img.rect()))
     except Exception as exc:

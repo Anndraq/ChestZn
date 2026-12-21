@@ -56,6 +56,8 @@ class ImportCodesWindow(QDialog):
         self._uploading = False
         self.server_import_finished.connect(self._on_server_import_finished)
         self._parsed_rows = []
+        self._catalog_products = {}
+        self._rejected_rows = 0
         self._order_name = None
         self._file_path = None
 
@@ -204,19 +206,24 @@ class ImportCodesWindow(QDialog):
         if not path:
             return
 
-        self._file_path = path
-        self.file_input.setText(Path(path).name)
         self._load_preview(path)
 
     # ------------------------------------------------------------------
     def _load_preview(self, path: str):
         """Загрузить и распарсить файл, показать предпросмотр."""
+        from cz_import import MixedOrdersError, resolve_import_order
         from supplier_import import MappingDialog, mapped_rows, workbook_has_marking_codes
 
         self._parsed_rows = []
         self._catalog_products = {}
-        self.btn_import.setEnabled(False)
+        self._rejected_rows = 0
+        self._file_path = self._order_name = None
+        self.file_input.setText(Path(path).name)
+        self.summary_label.setText("Файл ещё не готов к импорту")
         self.gtin_table.setRowCount(0)
+        self.result_log.clear()
+        self.result_log.hide()
+        self.btn_import.setEnabled(False)
         try:
             if self.to_server and Path(path).suffix.lower() != ".csv":
                 types = ["Коды маркировки", "Данные товаров по GTIN"]
@@ -230,26 +237,32 @@ class ImportCodesWindow(QDialog):
                     self._catalog_products = parse_catalog(path)
                     if not self._catalog_products:
                         raise ValueError("В Excel не найден столбец Barcode, ШК или GTIN с данными товаров.")
+                    self._file_path = path
                     self.summary_label.setText(f"Данные товаров · {len(self._catalog_products)} GTIN\nФайл: {Path(path).name}")
                     self.btn_import.setEnabled(True)
                     return
             dialog = MappingDialog(self, path)
             if dialog.exec() != QDialog.Accepted:
                 return
-            rows, self._rejected_rows = mapped_rows(path, *dialog.mapping, preserve_columns=self.to_server)
+            rows, rejected = mapped_rows(path, *dialog.mapping, preserve_columns=self.to_server)
+            order_name = resolve_import_order((row.get("order") for row in rows), Path(path).stem)
+        except MixedOrdersError as exc:
+            self.summary_label.setText(str(exc))
+            QMessageBox.warning(self, "Импорт отменён", str(exc))
+            return
         except Exception as exc:
+            self.summary_label.setText("Не удалось прочитать файл")
             QMessageBox.critical(self, "Ошибка чтения файла", str(exc))
             return
 
-        self._parsed_rows = rows
-
         if not rows:
             self.summary_label.setText("⚠ Файл пуст или не распознан")
-            self.btn_import.setEnabled(False)
             return
 
-        # Заказ
-        self._order_name = rows[0].get("order") or Path(path).stem
+        self._parsed_rows = rows
+        self._rejected_rows = rejected
+        self._file_path = path
+        self._order_name = order_name
 
         # Группировка по GTIN
         gtins = {}
@@ -284,6 +297,8 @@ class ImportCodesWindow(QDialog):
 
     # ------------------------------------------------------------------
     def _do_import(self):
+        if not self._file_path or self._uploading:
+            return
         if self.to_server and getattr(self, "_catalog_products", None):
             self._upload_server(None)
             return

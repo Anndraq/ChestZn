@@ -952,13 +952,15 @@ def template_batch_products(store, batch_key):
     elif source == "local":
         with db.get_conn() as conn:
             records = [dict(row) for row in conn.execute("""
-                SELECT code,gtin,sn,COALESCE(
+                SELECT code,gtin,sn,label_fields,COALESCE(
                     (SELECT foreign_gtin FROM gtin_map WHERE cz_gtin=p.gtin ORDER BY length(foreign_gtin),foreign_gtin LIMIT 1),''
                 ) AS shk FROM (
-                    SELECT code,gtin,sn,ROW_NUMBER() OVER (PARTITION BY gtin ORDER BY used,id) AS choice
+                    SELECT code,gtin,sn,label_fields,ROW_NUMBER() OVER (PARTITION BY gtin ORDER BY used,id) AS choice
                     FROM pool_codes WHERE COALESCE(import_batch,'')=?
                 ) p WHERE choice=1
             """, (key,))]
+        for record in records:
+            record["label_fields"] = json.loads(record["label_fields"] or "{}")
     else:
         records = []
         for item in list_available_json_packages(store, include_outbox=False, auto_query_server=False):
@@ -1513,14 +1515,17 @@ def _deliver_pending_reports(store, folder):
         if len(records) < len(rows):
             lines.append(f"  {point_id}: пропущено записей без подтверждённой печати — {len(rows) - len(records)}")
         try:
+            scanner_rows = 0
             if pending and data.get("scanner_stats"):
-                _merge_remote_scanner_stats(data["scanner_stats"], point_id, strict=True, source_node=worker_id or "")
+                scanner_rows = _merge_remote_scanner_stats(
+                    data["scanner_stats"], point_id, strict=True, source_node=worker_id or "",
+                )
             if records and worker_id:
-                external, updated = mgr.export_supplier_statuses(records, worker_id=worker_id)
+                external, updated, unconfirmed = mgr.export_supplier_statuses(records, worker_id=worker_id)
             elif records:
-                external, updated = mgr.export_supplier_statuses(records)
+                external, updated, unconfirmed = mgr.export_supplier_statuses(records)
             else:
-                external, updated = [], 0
+                external, updated, unconfirmed = [], 0, 0
             sql_total += updated
             not_found = 0
             if external:
@@ -1529,9 +1534,15 @@ def _deliver_pending_reports(store, folder):
                 not_found = res_sql.get("not_found", 0)
                 if not_found:
                     lines.append(f"  {point_id}: кодов не найдено в SQL Server — {not_found}")
-            total += len(records)
-            lines.append(f"  {point_id}: записей передано в SQL Server — {len(records)}")
-            if not_found:
+            if unconfirmed:
+                lines.append(f"  {point_id}: марок без подтверждения в SQL Server — {unconfirmed}; отчёт сохранён для повтора")
+            delivered = max(0, len(records) - not_found - unconfirmed)
+            total += delivered
+            if records:
+                lines.append(f"  {point_id}: записей обработано в SQL Server — {delivered}")
+            if scanner_rows:
+                lines.append(f"  {point_id}: записей сканеров сохранено на Мастер-ПК — {scanner_rows}")
+            if not_found or unconfirmed:
                 failed = True  # keep unresolved records for the next retry
                 continue
             if worker_id and report_id:
@@ -1541,13 +1552,14 @@ def _deliver_pending_reports(store, folder):
                 done.mkdir(exist_ok=True)
                 archived = done / (path.name if pending else f"{path.stem}_{uuid4().hex}.json")
                 path.rename(archived)
-            store.set_setting(f"last_import_{point_id}", datetime.now().isoformat(timespec="seconds"))
+            if delivered:
+                store.set_setting(f"last_import_{point_id}", datetime.now().isoformat(timespec="seconds"))
         except Exception as e:
             log.error("Ошибка транзита в MS SQL (%s): %s", point_id, e)
             failed = True
             lines.append(f"  {point_id}: не удалось завершить отправку в SQL Server")
 
-    header = f"Записей передано в SQL Server: {total} (обновлено: {sql_total})"
+    header = f"Записей обработано в SQL Server: {total} (обновлено: {sql_total})"
     return {
         "ok": not failed,
         "total": total,
@@ -2658,9 +2670,11 @@ def _next_report(route, point, worker):
         stat_columns = {r[1] for r in conn.execute("PRAGMA table_info(scanner_stats)")}
         if stat_columns:
             operator_column = "operator_name" if "operator_name" in stat_columns else "'' AS operator_name"
+            # Do not re-attribute cached rows from other workers when a former Master changes role.
+            local_only = "AND s.source_node='' " if "source_node" in stat_columns else ""
             stats = conn.execute(
                 f"SELECT id AS source_seq,ts,date_str,point_id,scanner_name,printer_name,gtin,sn,status,{operator_column} "
-                "FROM scanner_stats s WHERE point_id=? "
+                f"FROM scanner_stats s WHERE point_id=? {local_only}"
                 "AND NOT EXISTS (SELECT 1 FROM sync_report_ack a WHERE a.route=? AND a.kind='scanner_stats' AND a.source_id=s.id) "
                 "ORDER BY s.id LIMIT ?", (point,route,_REPORT_ROWS_LIMIT)
             ).fetchall()

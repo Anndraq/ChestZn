@@ -441,52 +441,70 @@ def clear_cache():
     _PIXMAP_CACHE.clear()
 
 
+def render_datamatrix_image(code: str, size: int = 120, *, check_print_size: bool = True) -> QImage:
+    """Build a true raster or fail; a print job must never use preview artwork."""
+    target_size = max(16, int(size or 120))
+    clean_code = (code or "").strip()
+    if not clean_code:
+        raise ValueError("Пустая строка DataMatrix.")
+    matrix = encode_gs1_datamatrix_matrix(clean_code)
+    rows = len(matrix)
+    cols = len(matrix[0]) if rows else 0
+    if not rows or not cols:
+        raise ValueError("Не удалось построить DataMatrix.")
+    quiet = 1
+    total_modules = rows + 2 * quiet
+    if check_print_size and target_size < total_modules:
+        raise ValueError("DataMatrix слишком мал для выбранного размера и разрешения. Увеличьте поле DataMatrix.")
+
+    # Integer module width preserves the geometry; preview may scale down
+    # but printing never discards rows or columns at low resolution.
+    cell_px = max(1, target_size // total_modules)
+    img_px = total_modules * cell_px
+    img = QImage(img_px, img_px, QImage.Format_RGB32)
+    if img.isNull():
+        raise ValueError("Не удалось выделить изображение для DataMatrix.")
+    img.fill(QColor(255, 255, 255))
+    painter = QPainter(img)
+    try:
+        black = QColor(0, 0, 0)
+        for r, row_vals in enumerate(matrix):
+            y = (r + quiet) * cell_px
+            for c, value in enumerate(row_vals):
+                if value:
+                    painter.fillRect((c + quiet) * cell_px, y, cell_px, cell_px, black)
+    finally:
+        painter.end()
+
+    if img_px != target_size:
+        if check_print_size:
+            # Add whitespace rather than stretching modules to unequal pixel widths.
+            centered = QImage(target_size, target_size, QImage.Format_RGB32)
+            if centered.isNull():
+                raise ValueError("Не удалось выделить изображение для DataMatrix.")
+            centered.fill(QColor(255, 255, 255))
+            painter = QPainter(centered)
+            try:
+                offset = (target_size - img_px) // 2
+                painter.drawImage(offset, offset, img)
+            finally:
+                painter.end()
+            return centered
+        img = img.scaled(target_size, target_size, Qt.KeepAspectRatio, Qt.FastTransformation)
+    return img
+
+
 def render_datamatrix(code: str, size: int = 120) -> QPixmap:
-    """
-    Мгновенно рендерит настоящий GS1 DataMatrix ECC200 в QPixmap заданного размера.
-    Не вызывает внешний Ghostscript и не блокирует UI.
-    """
+    """Preview only: show a placeholder if the test data cannot be rendered."""
     target_size = max(16, int(size or 120))
     clean_code = (code or "").strip()
     if not clean_code:
         return _placeholder(target_size)
-
     cache_key = (clean_code, target_size)
     if cache_key in _PIXMAP_CACHE:
         return _PIXMAP_CACHE[cache_key]
-
     try:
-        matrix = encode_gs1_datamatrix_matrix(clean_code)
-        rows = len(matrix)
-        cols = len(matrix[0]) if rows else 0
-        if rows == 0 or cols == 0:
-            return _placeholder(target_size)
-
-        # Добавляем 1 модуль белой свободной зоны (quiet zone) вокруг матрицы
-        quiet = 1
-        total_modules = rows + 2 * quiet
-
-        # Выбираем целый масштаб модуля, затем масштабируем с чёткими гранями (FastTransformation)
-        cell_px = max(2, target_size // total_modules)
-        img_px = total_modules * cell_px
-
-        img = QImage(img_px, img_px, QImage.Format_RGB32)
-        img.fill(QColor(255, 255, 255))
-
-        painter = QPainter(img)
-        black = QColor(0, 0, 0)
-        for r in range(rows):
-            row_vals = matrix[r]
-            y = (r + quiet) * cell_px
-            for c in range(cols):
-                if row_vals[c]:
-                    painter.fillRect((c + quiet) * cell_px, y, cell_px, cell_px, black)
-        painter.end()
-
-        pix = QPixmap.fromImage(img)
-        if img_px != target_size:
-            pix = pix.scaled(target_size, target_size, Qt.KeepAspectRatio, Qt.FastTransformation)
-
+        pix = QPixmap.fromImage(render_datamatrix_image(clean_code, target_size, check_print_size=False))
         if len(_PIXMAP_CACHE) >= _CACHE_LIMIT:
             try:
                 _PIXMAP_CACHE.pop(next(iter(_PIXMAP_CACHE)))
@@ -494,9 +512,10 @@ def render_datamatrix(code: str, size: int = 120) -> QPixmap:
                 pass
         _PIXMAP_CACHE[cache_key] = pix
         return pix
-    except Exception as e:
-        print(f"[barcode] Ошибка генерации DataMatrix: {e}")
+    except Exception as exc:
+        print(f"[barcode] Ошибка генерации DataMatrix: {exc}")
         return _placeholder(target_size)
+
 
 def parse_datamatrix_gs1(code: str) -> Dict[str, Any]:
     """Разбор строки GS1 DataMatrix на GTIN, серийный номер и криптохвост."""

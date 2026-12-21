@@ -114,7 +114,7 @@ def reports(db, sync, folder):
         before = sync.import_results_at_master(store, folder)
         assert not before["ok"] and len(list(queue.glob("*.json"))) == 2
         store.set_setting.assert_not_called()
-        manager.export_supplier_statuses.side_effect = lambda rows, **kwargs: (rows, 0)
+        manager.export_supplier_statuses.side_effect = lambda rows, **kwargs: (rows, 0, 0)
         manager.export_code_statuses.return_value = {"updated": 1, "not_found": 0}
         after = sync.import_results_at_master(store, folder)
         assert after["ok"] and after["total"] == 2 and not list(queue.glob("*.json")), after

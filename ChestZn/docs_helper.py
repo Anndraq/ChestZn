@@ -35,17 +35,30 @@ def _guide_name(name: str) -> bool:
 def _guides():
     result = {}
     for folder in _project_docs_dirs():
-        if folder.is_dir():
+        try:
+            if not folder.is_dir():
+                continue
             for src in folder.iterdir():
                 if _guide_name(src.name) and not src.is_symlink() and src.is_file():
-                    result.setdefault(src.name.casefold(), src)
+                    result.setdefault(src.name.casefold(), []).append(src)
+        except OSError as e:
+            print(f"[docs] Не удалось прочитать папку справки: {e}")
     return result
 
 
-def _copy_guide(src: Path) -> Path:
+def _read_guide(sources):
+    """Choose the first readable version, falling back to the bundled guide."""
+    for src in sources:
+        try:
+            return src, src.read_bytes()
+        except OSError as e:
+            print(f"[docs] Не удалось прочитать {src.name}: {e}")
+    return None
+
+
+def _copy_guide(src: Path, data: bytes) -> Path:
     target = DOCS_DIR / src.name
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
-    data = src.read_bytes()
     if target.is_file() and not target.is_symlink() and target.read_bytes() == data:
         return target
     # Background startup copy and the first click on Help can overlap.
@@ -63,11 +76,14 @@ def _copy_guide(src: Path) -> Path:
 
 def ensure_docs_copied():
     """Copy text guides only; preserve user notes and never ship build tools as help."""
-    for src in _guides().values():
+    for candidates in _guides().values():
+        guide = _read_guide(candidates)
+        if guide is None:
+            continue
         try:
-            _copy_guide(src)
+            _copy_guide(*guide)
         except OSError as e:
-            print(f"[docs] Не удалось скопировать {src.name}: {e}")
+            print(f"[docs] Не удалось скопировать {guide[0].name}: {e}")
     return DOCS_DIR
 
 
@@ -75,13 +91,13 @@ def open_doc(name: str) -> bool:
     """Open a guide even before startup copying finishes or without an MD association."""
     if not _guide_name(name):
         return False
-    src = _guides().get(name.casefold())
+    guide = _read_guide(_guides().get(name.casefold(), ()))
     path = DOCS_DIR / name
-    if src is not None:
+    if guide is not None:
         try:
-            path = _copy_guide(src)
+            path = _copy_guide(*guide)
         except OSError:
-            path = src
+            path = guide[0]
     if path.is_symlink() or not path.is_file():
         print(f"[docs] Файл не найден: {name}")
         return False

@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -82,6 +83,12 @@ def _exercise(profile):
         def rect(widget):
             return QRect(widget.mapTo(window, QPoint(0, 0)), widget.size())
 
+        def wait_until(predicate, message):
+            deadline = monotonic() + 3
+            while not predicate() and monotonic() < deadline:
+                QTest.qWait(10)
+            assert predicate(), message
+
         try:
             window.show()
             window.btn_theme.setFocus()
@@ -95,10 +102,14 @@ def _exercise(profile):
                 before = tuple(map(rect, actions))
                 assert before[-1].width() < window.width() // 2, before[-1]
                 msg = "Партия загружена"
-                op.toast.show_message(msg, "ok", 400)
+                op.toast.show_message(msg, "ok", 5000)
+                first = toast._notices[0]
+                assert first.timer.isActive()
+                # The layout assertions should not depend on cloud CPU scheduling.
+                # Arm each real Qt expiry only after its visual assertions.
+                first.timer.stop()
                 app.processEvents()
                 assert toast.isVisible() and not op.toast.isVisible()
-                first = toast._notices[0]
                 assert first.text() == msg and first.property("state") == "ok"
                 assert rect(toast).top() > rect(window.tabs).bottom()
                 assert not any(rect(toast).intersects(box) for box in before)
@@ -107,25 +118,29 @@ def _exercise(profile):
 
                 long_message = "Сбой: <i>поиск</i> " * 70
                 op.toast.show_message(long_message, "warning", 50)
-                app.processEvents()
                 last = toast._notices[0]
+                assert last.timer.isActive() and last.timer.interval() == 50
+                last.timer.stop()
+                app.processEvents()
                 assert last.property("state") == "warn"
                 assert last.accessibleDescription() == long_message
                 assert "…" in last.text() and "&lt;i&gt;" in last.toolTip()
                 assert tuple(map(rect, actions)) == before
-                QTest.qWait(90)
-                assert toast._notices == [first], "short notice should expire independently"
-                QTest.qWait(360)
-                assert not toast.isVisible() and tuple(map(rect, actions)) == before
+                last.timer.start()
+                wait_until(lambda: toast._notices == [first], "short notice should expire independently")
+                first.timer.start(50)
+                wait_until(lambda: not toast.isVisible(), "remaining notice did not expire")
+                assert tuple(map(rect, actions)) == before
 
             op.toast.show_message("First", "ok")
             first = toast._notices[0]
             assert first.timer.interval() == 5000
-            QTest.qWait(210)
+            wait_until(lambda: first.slide.state() != QAbstractAnimation.Running, "first animation did not finish")
             op.toast.show_message("Second", "warn")
             assert first.slide.state() == QAbstractAnimation.Running
             op.toast.show_message("Third", "err")
-            QTest.qWait(210)
+            wait_until(lambda: all(card.slide.state() != QAbstractAnimation.Running for card in toast._notices),
+                       "stack animation did not finish")
             cards = toast._notices
             assert [card.text() for card in cards] == ["Third", "Second", "First"]
             assert all(cards[i].y() - cards[i + 1].y() == toast._ROW_HEIGHT + toast._GAP for i in (0, 1))

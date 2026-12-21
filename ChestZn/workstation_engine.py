@@ -2661,7 +2661,7 @@ class WorkstationEngine(QObject):
         config.update(name=route.get("printer_name", ""), ip=route.get("printer_ip", ""),
                       port=route.get("printer_port", 9100), lang=route.get("printer_lang", "auto"))
         point = getattr(self.store, "current_point", None)
-        if not point:
+        if not point or not items or any(item.get("point_id") != point for item in items):
             return 0
         with db.get_conn() as conn:
             for item in items:

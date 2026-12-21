@@ -33,7 +33,7 @@ def exercise(profile):
         import startup_check
         from admin_window import AdminWindow
         from device_dialogs import EditScannerDialog
-        from PySide6.QtWidgets import QApplication, QMessageBox, QTabWidget, QWidget
+        from PySide6.QtWidgets import QApplication, QDialog, QComboBox, QLineEdit, QMessageBox, QPushButton, QTableWidget, QTabWidget, QWidget
         assert profile in db.APP_DIR.resolve().parents
         app = QApplication([])
         try:
@@ -63,7 +63,6 @@ def exercise(profile):
 
             shutdown = SimpleNamespace(begin_shutdown=Mock(), shutdown_ready=Mock(side_effect=(False, True)),
                                        shutdown_warning=Mock(return_value=""))
-            main_calls = []
             host = SimpleNamespace(
                 operator=SimpleNamespace(engine=shutdown), _closing_started=False,
                 _device_poll_timer=Mock(), _hb_timer=Mock(), tabs=Mock(), toast=Mock(), _shutdown_timer=Mock(),
@@ -78,6 +77,78 @@ def exercise(profile):
             # the separate engine suite; this fixture checks close-event deferral.
 
             store = main.Store()
+            assert main._needs_first_run_setup(store)
+            with db.get_conn() as conn:
+                conn.execute(
+                    "CREATE TRIGGER reject_setup_completion BEFORE INSERT ON meta "
+                    "WHEN NEW.key='setup_completed' BEGIN SELECT RAISE(ABORT, 'fixture storage error'); END"
+                )
+
+            def wizard_click(dialog):
+                point = dialog.findChild(QComboBox)
+                point.setEditText("FIXTURE — POINT")
+                address = dialog.findChild(QLineEdit, "initialMasterAddress")
+                address.setText("master.invalid")
+                save, = [b for b in dialog.findChildren(QPushButton) if "Сохранить и запустить" in b.text()]
+                save.click()
+                return dialog.result()
+
+            with patch.object(QDialog, "exec", wizard_click), patch.object(QMessageBox, "warning") as warn:
+                assert not main._run_first_run_wizard(store)
+                warn.assert_called_once()
+                assert "Не удалось сохранить" in warn.call_args.args[-1]
+                assert main._needs_first_run_setup(store)
+                with db.get_conn() as conn:
+                    assert not conn.execute("SELECT 1 FROM points WHERE id=?", ("FIXTURE — POINT",)).fetchone()
+                    conn.execute("DROP TRIGGER reject_setup_completion")
+                assert main._run_first_run_wizard(store)
+                assert store.get_setting("worker_point_explicit") == "1"
+                assert store.get_setting("worker_point_id") == "FIXTURE — POINT"
+                assert not main._needs_first_run_setup(store)
+
+            from startup_problems_window import StartupProblemsWindow
+            with patch.object(StartupProblemsWindow, "_trigger_async_hardware_check", lambda *_: None):
+                diagnostics = [{"name":"Тест","message":"Синтетическая проверка","status":"ok","severity":None}]
+                at_start = StartupProblemsWindow(store, initial_problems=diagnostics)
+                later = StartupProblemsWindow(store, window, initial_problems=diagnostics)
+                assert at_start.btn_quit.text() == "Закрыть приложение"
+                assert later.btn_quit.text() == "Закрыть окно"
+                assert "Диагностика" in later.windowTitle()
+                window.show()
+                later.show()
+                later.btn_quit.click()
+                assert window.isVisible() and not later.isVisible()
+                window.hide()
+
+            import aggregation
+            from operator_window import OperatorWindow
+            def pallet(code, quantity):
+                return {"code":code, "name":"TEST pallet", "number":1, "quantity":quantity,
+                        "status":"open", "closed_at":None}
+            order = [pallet("A", 0), pallet("B", 2)]
+            with patch.object(aggregation, "history", side_effect=lambda query: order if query != "none" else []), patch.object(
+                aggregation, "contents", side_effect=lambda code: [{"sn": code, "cz_code": "fixture",
+                    "scanner_id": "", "printer_id": "", "operator": "", "printed_at": None}]
+            ) as contents:
+                def exercise_history(dialog):
+                    groups, items = dialog.findChildren(QTableWidget)
+                    assert groups.item(0, 3).text() == "0"
+                    assert contents.call_count == 1
+                    groups.selectRow(1)
+                    assert items.item(0, 0).text() == "B"
+                    order.reverse()
+                    contents.reset_mock()
+                    search = dialog.findChild(QLineEdit)
+                    search.returnPressed.emit()
+                    contents.assert_called_once_with("B")
+                    assert groups.currentRow() == 0 and items.item(0, 0).text() == "B"
+                    search.setText("none")
+                    search.returnPressed.emit()
+                    assert contents.call_count == 1 and groups.rowCount() == items.rowCount() == 0
+                    return QDialog.Rejected
+                with patch.object(QDialog, "exec", exercise_history):
+                    OperatorWindow._open_pallet_history(window)
+
             for i in range(32):
                 store.log("test audit export", point="TEST", operator="Synthetic", result=f"row {i}")
             store.log("excluded entry", point="ELSEWHERE", operator="Synthetic", result="should not appear")

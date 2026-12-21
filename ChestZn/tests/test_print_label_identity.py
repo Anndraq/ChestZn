@@ -81,6 +81,36 @@ def _exercise():
             # An explicitly requested Admin test may provide a structurally complete sample.
             assert printer.print_code(test_code, dict(thermal, _is_test_print=True))["ok"]
             assert build.call_args.args[0] == test_code
+    # Preview may explain an unrenderable code with an illustration. The
+    # printing path must never send that illustration as a successful label.
+    import barcode
+    sec = {"w": 58, "h": 40, "dpi": 203,
+           "fields": [{"name": "dataMatrix", "x": 16, "y": 16, "size": 20}]}
+    tpl = dict(sec, template_name="Synthetic DataMatrix")
+    raw_transport = Mock(return_value={"ok": True, "info": "Synthetic accepted"})
+    with patch.object(barcode, "encode_gs1_datamatrix_matrix", side_effect=ValueError("test encoding failure")):
+        assert not barcode.render_datamatrix(code, size=120).isNull(), "preview placeholder is still useful"
+        with patch.object(printer, "get_active_template_spec", return_value=tpl), patch.object(
+            printer, "resolve_label_field_values", return_value={"gtin": gtin}
+        ), patch.object(printer, "_send_raw_bytes_to_printer", raw_transport):
+            result = printer.print_code(code, {"printer_ip": "192.0.2.2", "printer_lang": "tspl"})
+        assert not result["ok"] and "test encoding failure" in result["info"], result
+        raw_transport.assert_not_called()
+        with patch("PySide6.QtPrintSupport.QPrinter") as spool:
+            result = printer._print_sections_via_windows_gdi("Synthetic queue", code, [sec], {})
+        assert not result["ok"] and result["error_code"] == "LABEL_RENDER_ERROR", result
+        assert not result.get("uncertain"), result
+        spool.assert_not_called()
+
+    # Confirm a valid marking code paints in a correctly sized frame, while a
+    # frame with fewer dots than modules is rejected before opening the driver.
+    assert not printer.render_template_section_to_qimage(code, sec, {}).isNull()
+    too_small = dict(sec, fields=[dict(sec["fields"][0], size=2)])
+    with patch("PySide6.QtPrintSupport.QPrinter") as spool:
+        result = printer._print_sections_via_windows_gdi("Synthetic queue", code, [sec, too_small], {})
+    assert not result["ok"] and result["error_code"] == "LABEL_RENDER_ERROR", result
+    assert "DataMatrix слишком мал" in result["info"], result
+    spool.assert_not_called()
     screen.close()
 
 

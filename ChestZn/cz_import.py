@@ -31,6 +31,24 @@ except ImportError:
 # ==========================================================
 # Парсер кода ЧЗ
 # ==========================================================
+class MixedOrdersError(ValueError):
+    """One supplier import may contain only one order."""
+
+
+def resolve_import_order(orders, fallback):
+    """Ignore blank cells; preserve the only nonblank order, or use the file name."""
+    names = set()
+    for value in orders:
+        name = str(value).strip() if value is not None else ""
+        if name:
+            names.add(name)
+            if len(names) > 1:
+                raise MixedOrdersError(
+                    "В файле несколько заказов. Разделите его: один заказ в каждом файле."
+                )
+    return next(iter(names), fallback)
+
+
 def parse_cz_code(raw: str) -> dict:
     """
     Разобрать код ЧЗ.
@@ -161,7 +179,7 @@ def parse_xlsx(path: str) -> list:
         "key":    headers.get("ключ"),
     }
 
-    rows = []
+    rows, orders = [], []
     for row in ws.iter_rows(min_row=header_idx + 1, values_only=True):
         if not row or not any(row):
             continue
@@ -176,6 +194,8 @@ def parse_xlsx(path: str) -> list:
         if not raw_code:
             continue
 
+        order = get("order")
+        orders.append(order)
         raw_code = str(raw_code).strip()
         parsed = parse_cz_code(raw_code)
 
@@ -192,18 +212,13 @@ def parse_xlsx(path: str) -> list:
             "article": str(get("article") or "").strip() or None,
             "size":    str(get("size") or "").strip() or None,
             "color":   str(get("color") or "").strip() or None,
-            "order":   str(get("order") or "").strip() or None,
+            "order":   (str(order).strip() or None) if order is not None else None,
         })
 
     wb.close()
 
-    # Проставляем order, если где-то пусто (берём самый частый)
-    orders = [r["order"] for r in rows if r["order"]]
-    if orders:
-        most_common = max(set(orders), key=orders.count)
-        for r in rows:
-            if not r["order"]:
-                r["order"] = most_common
+    # Check all marking rows, even ones skipped for an invalid code.
+    resolve_import_order(orders, p.stem)
 
     return rows
 

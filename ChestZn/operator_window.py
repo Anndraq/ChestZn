@@ -1222,23 +1222,35 @@ class OperatorWindow(QWidget):
             table.setRowCount(len(values))
             for row, fields in enumerate(values):
                 for column, value in enumerate(fields):
-                    item = QTableWidgetItem(str(value or ""))
-                    item.setToolTip(str(value or ""))
+                    text = "" if value is None else str(value)
+                    item = QTableWidgetItem(text)
+                    item.setToolTip(text)
                     table.setItem(row, column, item)
 
+        def selected_code():
+            item = groups.item(groups.currentRow(), 0)
+            return item.text() if item is not None and item.isSelected() else None
+
         def show_contents():
-            row = groups.currentRow()
-            code = groups.item(row, 0).text() if row >= 0 and groups.item(row, 0) else None
+            code = selected_code()
             records = aggregation.contents(code) if code else []
             render(items, [tuple(item[k] for k in ("sn", "cz_code", "scanner_id", "printer_id", "operator", "printed_at"))
                            for item in records])
 
         def refresh():
+            previous = selected_code()
             records = aggregation.history(search.text().strip())
-            render(groups, [(p["code"], p["name"], p["number"], p["quantity"],
-                             statuses.get(p["status"], p["status"]), p["closed_at"]) for p in records])
-            if records:
-                groups.selectRow(0)
+            was_blocked = groups.blockSignals(True)
+            try:
+                render(groups, [(p["code"], p["name"], p["number"], p["quantity"],
+                                 statuses.get(p["status"], p["status"]), p["closed_at"]) for p in records])
+                if records:
+                    row = next((index for index, row in enumerate(records) if row["code"] == previous), 0)
+                    groups.selectRow(row)
+                else:
+                    groups.setCurrentCell(-1, -1)
+            finally:
+                groups.blockSignals(was_blocked)
             show_contents()
 
         groups.itemSelectionChanged.connect(show_contents)
@@ -1466,9 +1478,11 @@ class OperatorWindow(QWidget):
         menu.exec(QCursor.pos())
 
     def _reprint_last_n(self, count: int):
-        items = list(reversed(self._last_printed_codes[:count]))
+        point = self.store.current_point
+        recent = [item for item in self._last_printed_codes if point and item.get("point_id") == point]
+        items = list(reversed(recent[:count]))
         if not items:
-            self.toast.show_message("История печати пуста", "warn")
+            self.toast.show_message("На этой точке пока нет недавних этикеток", "warn")
             return
         sources = {str(item.get("scanner_id") or "").strip().upper() for item in items}
         source = next(iter(sources)) if len(sources) == 1 else ""
@@ -1482,6 +1496,9 @@ class OperatorWindow(QWidget):
             "Если этикетка не вышла, используйте «Задания печати» для повтора конкретного задания. Продолжить?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         ) != QMessageBox.Yes:
+            return
+        if self.store.current_point != point:
+            self.toast.show_message("Точка изменилась. Повторите операцию.", "warn")
             return
         _, current, error = self._print_readiness(key)
         if error or print_jobs.printer_target(route) != print_jobs.printer_target(current):

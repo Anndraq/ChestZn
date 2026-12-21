@@ -31,7 +31,7 @@ class StartupProblemsWindow(QDialog):
     """
     Окно с проблемами при запуске.
     accept() — «Продолжить».
-    reject() — «Закрыть приложение».
+    reject() отменяет запуск либо закрывает окно диагностики.
     """
 
     problems_changed = Signal(list)
@@ -45,7 +45,8 @@ class StartupProblemsWindow(QDialog):
         self._manual_check_queued = False
         self.check_finished.connect(self._apply_check_result, Qt.QueuedConnection)
 
-        self.setWindowTitle("Dotmark · Проверка при запуске")
+        self.setWindowTitle("Dotmark · Проверка при запуске" if parent is None
+                            else "Dotmark · Диагностика рабочего места")
         base_dir = Path(__file__).resolve().parent
         for icon_name in ("app.ico", "logo.png"):
             ip = base_dir / icon_name
@@ -126,7 +127,7 @@ class StartupProblemsWindow(QDialog):
         buttons = QHBoxLayout()
         buttons.setSpacing(10)
 
-        self.btn_quit = QPushButton("Закрыть приложение")
+        self.btn_quit = QPushButton("Закрыть приложение" if parent is None else "Закрыть окно")
         self.btn_quit.setObjectName("quitButton")
         self.btn_quit.setMinimumHeight(42)
         self.btn_quit.setAutoDefault(False)

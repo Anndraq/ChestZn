@@ -287,7 +287,9 @@ class MSSQLManager:
     def import_supplier_batch(self, rows, *, title, source_name, point, rejected=0):
         """Сохраняет одну загрузку поставщика и её коды в одной транзакции."""
         from hashlib import sha256
+        from cz_import import resolve_import_order
 
+        title = resolve_import_order((row.get("order") for row in rows), Path(source_name).stem or title)
         items = {}
         for row in rows:
             code = row["code"]
@@ -590,39 +592,46 @@ class MSSQLManager:
             conn.close()
 
     def export_supplier_statuses(self, records, *, worker_id=None):
-        """Обрабатывает отчёты для кодов Dotmark. Возвращает записи внешнего источника."""
+        """Return external records, SQL updates, and still-unconfirmed managed prints."""
         from hashlib import sha256
 
         conn = self.connect()
         try:
             cursor = conn.cursor()
             if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkImportCodes', N'U')").fetchone()[0]:
-                return records, 0
+                return records, 0, 0
+            has_allocations = bool(worker_id and cursor.execute(
+                "SELECT OBJECT_ID(N'dbo.DotmarkCodeAllocations', N'U')"
+            ).fetchone()[0])
             external = []
-            updated = 0
+            updated = unconfirmed = 0
             for item in records:
-                code = str(item.get("code") or "")
-                digest = sha256(code.encode("utf-8")).digest()
-                row = cursor.execute(
-                    "SELECT printed_at FROM dbo.DotmarkImportCodes WHERE digest=?", digest
-                ).fetchone()
+                digest = sha256(str(item.get("code") or "").encode("utf-8")).digest()
+                read_status = "SELECT printed_at FROM dbo.DotmarkImportCodes WHERE digest=?"
+                row = cursor.execute(read_status, digest).fetchone()
                 if row is None:
                     external.append(item)
-                elif (worker_id and row[0] is None and item.get("printed", item.get("is_printed", False))
-                      and item.get("printed_at") and cursor.execute(
-                          "SELECT OBJECT_ID(N'dbo.DotmarkCodeAllocations', N'U')"
-                      ).fetchone()[0]):
+                    continue
+                if row[0] is not None:
+                    continue
+                if has_allocations and item.get("printed", item.get("is_printed", False)) and item.get("printed_at"):
                     cursor.execute(
                         "UPDATE dbo.DotmarkImportCodes SET printed_at=? WHERE digest=? AND printed_at IS NULL "
                         "AND EXISTS (SELECT 1 FROM dbo.DotmarkCodeAllocations a WHERE a.digest=? AND a.node_id=?)",
                         item["printed_at"], digest, digest, worker_id,
                     )
-                    updated += max(cursor.rowcount, 0)
+                    if cursor.rowcount > 0:
+                        updated += cursor.rowcount
+                        continue
+                    # Code history can confirm the same print between our SELECT and UPDATE.
+                    current = cursor.execute(read_status, digest).fetchone()
+                    if current is not None and current[0] is not None:
+                        continue
+                unconfirmed += 1
             conn.commit()
-            return external, updated
+            return external, updated, unconfirmed
         finally:
             conn.close()
-
 
     def post_batch_choices(self):
         """Партии и число свободных марок для назначения постам."""

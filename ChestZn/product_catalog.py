@@ -92,10 +92,11 @@ def parse_catalog(path):
                     if isinstance(value,(date,datetime)): value=value.strftime('%d.%m.%Y')
                     elif isinstance(value,float) and value.is_integer(): value=int(value)
                     text = str(value).strip()
-                    fields.setdefault(key, text)
+                    if text:
+                        fields.setdefault(key, text)
                 gtin=normalize_gtin(fields.pop('gtin',''))
                 if gtin:
-                    # Основной лист с описанием приоритетнее вспомогательного листа штрихкодов.
+                    # Для каждого поля оставляем первое непустое значение в порядке листов и строк.
                     target=products.setdefault(gtin,{})
                     for key,value in fields.items(): target.setdefault(key,value)
     finally: wb.close()

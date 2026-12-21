@@ -199,7 +199,9 @@ def _exercise(profile):
             operator.engine.handle_incoming_scan(b.pair_id, login_b["badge_code"])
             assert b.operator_id == login_b["id"] and not operator.btn_scan.isEnabled()
             assert not operator.post_operator_banner.isVisible()
-            operator._last_printed_codes = [{"sn": str(sn)} for sn in (59, 58, 57, 56, 55)]
+            operator._last_printed_codes = [{"sn": "wrong-point", "point_id": "OTHER"}] + [
+                {"sn": str(sn), "point_id": operator.store.current_point} for sn in (59, 58, 57, 56, 55)
+            ]
             with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes) as confirm:
                 operator._reprint_last_n(3)
                 reprints.assert_not_called()
@@ -216,6 +218,17 @@ def _exercise(profile):
                 items, config = reprints.call_args.args
                 assert [item["sn"] for item in items] == ["57", "58", "59"]
                 assert config["printer_name"] == "Device B" and reprints.call_args.kwargs["scanner_key"] == "COM4"
+                reprints.reset_mock()
+                original_point = operator.store.current_point
+                def change_point(*_, **__):
+                    operator.store.current_point = "OTHER"
+                    return QMessageBox.Yes
+                try:
+                    with patch.object(QMessageBox, "question", side_effect=change_point):
+                        operator._reprint_last_n(3)
+                    reprints.assert_not_called()
+                finally:
+                    operator.store.current_point = original_point
 
             verify_retry(operator, b, login_b, print_jobs, QDialog, QMessageBox, QPushButton, QTableWidget)
             verify_pallet(operator, a, b, login_a, login_b, aggregation, QMessageBox)

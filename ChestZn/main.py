@@ -28,7 +28,7 @@ from login_window import LoginWindow
 from security_question_window import SecurityQuestionWindow
 
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 ADMIN_LOGIN = "admin"
 
 
@@ -609,10 +609,66 @@ def _needs_first_run_setup(store) -> bool:
     return True
 
 
+def _save_first_run_workstation(store, role, point_id, pc_name, master_host):
+    """Commit the roster record and settings together, then mirror the legacy JSON."""
+    import db
+    from uuid import uuid4
+
+    settings = {
+        "pc_role": role, "pc_node_name": pc_name, "worker_point_id": point_id,
+        "worker_point_explicit": "1" if role == "worker" else "0", "current_point": point_id,
+        "master_host": master_host if role == "worker" else "",
+        "master_port": sync_mod.DEFAULT_SYNC_PORT, "setup_completed": True,
+    }
+    with db.get_conn() as conn:
+        if point_id:
+            conn.execute("INSERT OR IGNORE INTO points (id, name, address) VALUES (?, ?, ?)",
+                         (point_id, f"Пост {point_id}", ""))
+            existing = conn.execute(
+                "SELECT id FROM computers WHERE point_id = ? AND deleted = 0 "
+                "AND (LOWER(name) = LOWER(?) OR LOWER(sync_node) = LOWER(?)) LIMIT 1",
+                (point_id, pc_name, pc_name),
+            ).fetchone()
+            if existing is None:
+                comp_role = "Основной оператор" if role == "master" else "Рабочий пост"
+                conn.execute(
+                    "INSERT INTO computers (id, node_id, point_id, name, role, sync_node, sync_enabled, online) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 1, 1)",
+                    (uuid4().hex, db.get_node_id(conn), point_id, pc_name, comp_role, pc_name),
+                )
+        conn.executemany(
+            "INSERT INTO meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ((key, "1" if key == "setup_completed" else str(value)) for key, value in settings.items()),
+        )
+
+    from logger import get_logger
+    cfg_path = Path(os.environ.get("APPDATA", Path.home())) / "ChestZn" / "config.json"
+    try:
+        from tempfile import NamedTemporaryFile
+        scratch = None
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        saved = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+        if not isinstance(saved, dict):
+            raise ValueError("config.json is not an object")
+        try:
+            with NamedTemporaryFile("w", encoding="utf-8", dir=cfg_path.parent, prefix=".setup-",
+                                    suffix=".tmp", delete=False) as target:
+                scratch = Path(target.name)
+                json.dump({**saved, **settings}, target, ensure_ascii=False, indent=2)
+            scratch.replace(cfg_path)
+        finally:
+            if scratch is not None:
+                scratch.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        # The operational source of truth is already committed in the local DB.
+        get_logger("startup").warning("Начальная настройка сохранена в БД, но не обновлён config.json", exc_info=True)
+    store.current_point = point_id
+    store.reload_points()
+
+
 def _run_first_run_wizard(store) -> bool:
     """Мастер первичной настройки: роль ПК и явно выбранная точка, если она известна."""
     import socket
-    import sync as sync_mod
     from PySide6.QtWidgets import (
         QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
         QLineEdit, QPushButton, QFrame, QFormLayout, QRadioButton, QButtonGroup
@@ -672,9 +728,10 @@ def _run_first_run_wizard(store) -> bool:
     cmb_point.lineEdit().setPlaceholderText("Выберите точку или введите её код")
 
     ed_pc_name = QLineEdit(socket.gethostname().strip() or "POST-01")
-    lbl_master_ip = QLabel("IP-адрес Мастер-ПК:")
+    lbl_master_ip = QLabel("Адрес Мастер-ПК:")
     ed_master_ip = QLineEdit()
-    ed_master_ip.setPlaceholderText("Например: 192.168.1.10 (указан в окне Мастер-ПК)")
+    ed_master_ip.setObjectName("initialMasterAddress")
+    ed_master_ip.setPlaceholderText("IPv4 или имя, указанное в сертификате Мастер-ПК")
 
     form.addRow("Точка / пост работы:", cmb_point)
     form.addRow("Имя этого ПК:", ed_pc_name)
@@ -701,10 +758,18 @@ def _run_first_run_wizard(store) -> bool:
     def _on_save():
         role = "master" if rb_master.isChecked() else "worker"
         raw_pt = str(cmb_point.currentText() or "").strip()
-        pt_id = "" if raw_pt == unset_point else raw_pt.split("—", 1)[0].strip().upper()
-        pc_name = ed_pc_name.text().strip() or socket.gethostname().strip()
+        current_index = cmb_point.currentIndex()
+        if current_index >= 0 and raw_pt == cmb_point.itemText(current_index):
+            pt_id = str(cmb_point.itemData(current_index) or "")
+        else:
+            pt_id = "" if raw_pt == unset_point else raw_pt.upper()
+        pc_name = ed_pc_name.text().strip() or socket.gethostname().strip() or "POST-01"
         m_ip = ed_master_ip.text().strip()
 
+        if role == "worker" and m_ip and not AdminWindow._sync_valid_host(m_ip):
+            QMessageBox.warning(dlg, "Адрес Мастер-ПК", "Введите IPv4 или имя Мастер-ПК без порта и http://.")
+            ed_master_ip.setFocus()
+            return
         if role == "worker" and not m_ip:
             if QMessageBox.question(
                 dlg,
@@ -715,60 +780,14 @@ def _run_first_run_wizard(store) -> bool:
             ) != QMessageBox.Yes:
                 return
 
-        # No implicit demo point or cleanup of other locations on setup.
-        if pt_id:
-            try:
-                from uuid import uuid4
-                import db
-
-                with db.get_conn() as conn:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO points (id, name, address) VALUES (?, ?, ?)",
-                        (pt_id, f"Пост {pt_id}", ""),
-                    )
-                    comp_exists = conn.execute(
-                        "SELECT id FROM computers WHERE point_id = ? AND deleted = 0 "
-                        "AND (LOWER(name) = LOWER(?) OR LOWER(sync_node) = LOWER(?)) LIMIT 1",
-                        (pt_id, pc_name, pc_name),
-                    ).fetchone()
-                    if comp_exists is None:
-                        comp_role = "Основной оператор" if role == "master" else "Рабочий пост"
-                        conn.execute(
-                            "INSERT INTO computers (id, node_id, point_id, name, role, sync_node, sync_enabled, online) "
-                            "VALUES (?, ?, ?, ?, ?, ?, 1, 1)",
-                            (uuid4().hex, db.get_node_id(conn), pt_id, pc_name, comp_role, pc_name),
-                        )
-                if store is not None:
-                    store.reload_points()
-            except Exception:
-                QMessageBox.warning(dlg, "Первичная настройка", "Не удалось сохранить выбранную точку.")
-                return
-
-        sync_mod.set_pc_role(store, role, pc_name)
-        if role == "worker" and m_ip:
-            sync_mod.set_master_address(store, m_ip, sync_mod.DEFAULT_SYNC_PORT)
-
-        if store is not None and hasattr(store, "set_setting"):
-            try:
-                store.set_setting("worker_point_id", pt_id)
-                store.set_setting("setup_completed", "1")
-                store.current_point = pt_id
-            except Exception:
-                pass
-
         try:
-            cfg_p = Path(os.environ.get("APPDATA", Path.home())) / "ChestZn" / "config.json"
-            cfg_p.parent.mkdir(parents=True, exist_ok=True)
-            c_data = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.exists() else {}
-            c_data["worker_point_id"] = pt_id
-            c_data["current_point"] = pt_id
-            c_data["pc_role"] = role
-            c_data["pc_node_name"] = pc_name
-            c_data["setup_completed"] = True
-            cfg_p.write_text(json.dumps(c_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            _save_first_run_workstation(store, role, pt_id, pc_name, m_ip)
         except Exception:
-            pass
-
+            from logger import get_logger
+            get_logger("startup").exception("Не удалось сохранить первичную настройку")
+            QMessageBox.warning(dlg, "Первичная настройка",
+                                "Не удалось сохранить настройки рабочего места. Проверьте доступ к локальной базе.")
+            return
         dlg.accept()
 
     btn_ok.clicked.connect(_on_save)

@@ -61,6 +61,35 @@ class OfflineHelpTests(unittest.TestCase):
                 self.assertFalse(helpmod.open_doc(name))
             self.assertEqual(openfile.call_count, 1)
 
+    def test_unreadable_installed_directory_uses_bundle(self):
+        (self.bundled / "printer.md").write_text("embedded copy", encoding="utf-8")
+        iterdir = Path.iterdir
+
+        def list_directory(path):
+            if path == self.installed:
+                raise PermissionError("cannot list installed guides")
+            return iterdir(path)
+
+        with patch.object(Path, "iterdir", list_directory), patch.object(os, "startfile", create=True) as openfile:
+            self.assertTrue(helpmod.open_doc("printer.md"))
+            openfile.assert_called_once_with(str(self.cache / "printer.md"))
+        self.assertEqual((self.cache / "printer.md").read_text(encoding="utf-8"), "embedded copy")
+
+    def test_unreadable_installed_file_uses_bundle(self):
+        installed = self.installed / "printer.md"
+        installed.write_text("installed copy", encoding="utf-8")
+        (self.bundled / "printer.md").write_text("embedded copy", encoding="utf-8")
+        read_bytes = Path.read_bytes
+
+        def read_file(path):
+            if path == installed:
+                raise PermissionError("cannot read installed guide")
+            return read_bytes(path)
+
+        with patch.object(Path, "read_bytes", read_file):
+            self.assertEqual(helpmod.ensure_docs_copied(), self.cache)
+        self.assertEqual((self.cache / "printer.md").read_text(encoding="utf-8"), "embedded copy")
+
     def test_readonly_cache_and_no_markdown_association(self):
         src = self.installed / "printer.md"
         src.write_text("help", encoding="utf-8")
