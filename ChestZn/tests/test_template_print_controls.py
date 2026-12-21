@@ -82,6 +82,39 @@ def exercise():
             assert _gdi_exact_origin(saved, {}, QRectF(1,1,56,38)) == (1,1)
             with unittest.TestCase().assertRaisesRegex(ValueError, "не уменьшен"):
                 _gdi_exact_origin(saved, {}, QRectF(20,20,10,5))
+            # Exercise production QPainter/QPrinter logic, substituting an explicitly
+            # file-only device. Neither constructor nor setPrinterName selects hardware.
+            from PySide6.QtPrintSupport import QPrinter
+            from PySide6.QtPdf import QPdfDocument
+            from printer import _print_sections_via_windows_gdi
+            output = Path(os.environ["APPDATA"]) / "synthetic-label.pdf"
+
+            class PDFQueue(QPrinter):
+                def __init__(self, *args):
+                    super().__init__(*args)
+                    self.setOutputFormat(QPrinter.PdfFormat)
+                    self.setOutputFileName(str(output))
+
+                def setPrinterName(self, name):
+                    assert name == "isolated-pdf-test"
+
+            for sw, sh in ((58, 40), (40, 58)):
+                page = {"w": sw, "h": sh, "dpi": 203, "fields": [
+                    dict(dm, exact_dm_size=True, x=72, y=80)]}
+                with patch("PySide6.QtPrintSupport.QPrinter", PDFQueue):
+                    result = _print_sections_via_windows_gdi("isolated-pdf-test", code, [page], {})
+                assert result["ok"], result
+                pdf = QPdfDocument()
+                assert pdf.load(str(output)) == QPdfDocument.Error.None_
+                size = pdf.pagePointSize(0)
+                assert pdf.pageCount() == 1
+                # PDF page sizes are rounded to a whole PostScript point by Qt.
+                assert abs(size.width()*25.4/72 - sw) < .3 and abs(size.height()*25.4/72 - sh) < .3
+                pdf.close()
+                del pdf
+            tiny = dict(saved, fields=[dict(dm, size=4, exact_dm_size=True)])
+            with unittest.TestCase().assertRaisesRegex(ValueError, "слишком мал"):
+                render_template_section_to_qimage(code, tiny, {})
             select(1)
             with patch.object(QInputDialog, "getDouble", return_value=(80, True)):
                 w.tpl_dm_preset.activated.emit(2)
