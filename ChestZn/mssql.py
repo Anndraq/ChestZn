@@ -798,16 +798,20 @@ class MSSQLManager:
                         ts datetime2(0) NOT NULL, event varchar(16) NOT NULL, status varchar(16) NOT NULL,
                         point nvarchar(64), pc_name nvarchar(128), scanner nvarchar(256),
                         printer nvarchar(256), operator_name nvarchar(256), detail nvarchar(max),
-                        is_copy bit NOT NULL, barcode nvarchar(max) NULL, PRIMARY KEY (node_id,seq)
+                        is_copy bit NOT NULL, barcode nvarchar(max) NULL, operator_id bigint NULL, PRIMARY KEY (node_id,seq)
                     );
                     CREATE INDEX IX_DotmarkCodeHistory_Digest ON dbo.DotmarkCodeHistory(digest,is_copy,seq);
                 END;
             """)
-        if not cursor.execute("SELECT COL_LENGTH('dbo.DotmarkCodeHistory','barcode')").fetchone()[0]:
+        needs = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkCodeHistory','barcode'), "
+                               "COL_LENGTH('dbo.DotmarkCodeHistory','operator_id')").fetchone()
+        if not all(needs):
             self._transaction_lock(cursor, "Dotmark.CodeHistory")
             cursor.execute("""
                 IF COL_LENGTH('dbo.DotmarkCodeHistory','barcode') IS NULL
                     ALTER TABLE dbo.DotmarkCodeHistory ADD barcode nvarchar(max) NULL;
+                IF COL_LENGTH('dbo.DotmarkCodeHistory','operator_id') IS NULL
+                    ALTER TABLE dbo.DotmarkCodeHistory ADD operator_id bigint NULL;
             """)
 
     def save_code_history(self, node_id, pc_name, events):
@@ -827,8 +831,8 @@ class MSSQLManager:
                 self._ensure_code_history(cursor)
                 cursor.executemany("""
                     INSERT dbo.DotmarkCodeHistory
-                        (node_id,seq,digest,ts,event,status,point,pc_name,scanner,printer,operator_name,detail,is_copy,barcode)
-                    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                        (node_id,seq,digest,ts,event,status,point,pc_name,scanner,printer,operator_name,detail,is_copy,barcode,operator_id)
+                    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
                     WHERE EXISTS (SELECT 1 FROM dbo.DotmarkCodeAllocations WHERE digest=? AND node_id=?)
                       AND NOT EXISTS (SELECT 1 FROM dbo.DotmarkCodeHistory WITH (UPDLOCK,HOLDLOCK)
                                       WHERE node_id=? AND seq=?)
@@ -837,7 +841,7 @@ class MSSQLManager:
                         node_id, event["seq"], digest, event["ts"], event["event"], event["status"],
                         str(event.get("point") or "")[:64], pc_name[:128], str(event.get("scanner") or "")[:256],
                         str(event.get("printer") or "")[:256], str(event.get("operator") or "")[:256],
-                        str(event.get("detail") or ""), bool(event["is_copy"]), event.get("barcode"),
+                        str(event.get("detail") or ""), bool(event["is_copy"]), event.get("barcode"), event.get("operator_id"),
                         digest, node_id, node_id, event["seq"],
                     )
                     for event in accepted
@@ -881,21 +885,36 @@ class MSSQLManager:
                         batch_id bigint NOT NULL REFERENCES dbo.DotmarkImportBatches(id),
                         ts datetime2(0) NOT NULL, barcode nvarchar(max), pc_name nvarchar(128),
                         scanner nvarchar(256), operator_name nvarchar(256), detail nvarchar(max),
+                        point nvarchar(120) NULL,printer nvarchar(256) NULL, operator_id bigint NULL,
                         PRIMARY KEY (node_id,seq)
                     );
                     CREATE INDEX IX_DotmarkRejectedScans_Batch ON dbo.DotmarkRejectedScans(batch_id,ts);
                 END;
             """)
+        known = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkRejectedScans','point'), "
+                               "COL_LENGTH('dbo.DotmarkRejectedScans','printer'), "
+                               "COL_LENGTH('dbo.DotmarkRejectedScans','operator_id')").fetchone()
+        if not all(known):
+            self._transaction_lock(cursor, "Dotmark.RejectedScans")
+            cursor.execute("""
+                IF COL_LENGTH('dbo.DotmarkRejectedScans','point') IS NULL
+                    ALTER TABLE dbo.DotmarkRejectedScans ADD point nvarchar(120) NULL;
+                IF COL_LENGTH('dbo.DotmarkRejectedScans','printer') IS NULL
+                    ALTER TABLE dbo.DotmarkRejectedScans ADD printer nvarchar(256) NULL;
+                IF COL_LENGTH('dbo.DotmarkRejectedScans','operator_id') IS NULL
+                    ALTER TABLE dbo.DotmarkRejectedScans ADD operator_id bigint NULL;
+            """)
         cursor.executemany("""
-            INSERT dbo.DotmarkRejectedScans (node_id,seq,batch_id,ts,barcode,pc_name,scanner,operator_name,detail)
-            SELECT ?,?,?,?,?,?,?,?,?
+            INSERT dbo.DotmarkRejectedScans (node_id,seq,batch_id,ts,barcode,pc_name,scanner,operator_name,detail,point,printer,operator_id)
+            SELECT ?,?,?,?,?,?,?,?,?,?,?,?
             WHERE EXISTS (SELECT 1 FROM dbo.DotmarkCodeAllocations a
                           JOIN dbo.DotmarkImportCodes c ON c.digest=a.digest WHERE a.node_id=? AND c.batch_id=?)
               AND NOT EXISTS (SELECT 1 FROM dbo.DotmarkRejectedScans WITH (UPDLOCK,HOLDLOCK)
                               WHERE node_id=? AND seq=?)
         """, [(node_id, entry["seq"], entry["batch_id"], entry["ts"], entry["code"], pc_name[:128],
                 str(entry.get("scanner") or "")[:256], str(entry.get("operator") or "")[:256],
-                str(entry.get("detail") or ""), node_id, entry["batch_id"], node_id, entry["seq"])
+                str(entry.get("detail") or ""), str(entry.get("point") or "")[:120],
+                str(entry.get("printer") or "")[:256], entry.get("operator_id"), node_id, entry["batch_id"], node_id, entry["seq"])
                for entry in events])
 
     def _stock_select(self, cursor, *, with_barcode=False):
@@ -996,6 +1015,43 @@ class MSSQLManager:
             )
             columns = [col[0] for col in cursor.description]
             return [dict(zip(columns, row)) for row in rows]
+        finally:
+            conn.close()
+
+    def production_events(self, start, end):
+        """Read only already synchronised history. Older schema leaves unknown fields empty."""
+        from production_report import LIMIT, checked, period
+        start,end = period(start,end)
+        conn = self.connect()
+        try:
+            cur = conn.cursor()
+            def has_column(table,col):
+                return bool(cur.execute("SELECT COL_LENGTH(?,?)", "dbo."+table,col).fetchone()[0])
+            parts = []
+            if cur.execute("SELECT OBJECT_ID(N'dbo.DotmarkCodeHistory',N'U')").fetchone()[0]:
+                operator_id = "h.operator_id" if has_column("DotmarkCodeHistory","operator_id") else "NULL"
+                barcode = "h.barcode" if has_column("DotmarkCodeHistory","barcode") else "NULL"
+                parts.append(f"""SELECT h.seq,h.ts,h.node_id,h.pc_name,h.point,h.scanner,h.printer,h.operator_name AS operator,
+                            {operator_id} AS operator_id,b.title AS batch,c.gtin,c.sn,{barcode} AS barcode,
+                            h.event,h.status,h.is_copy,h.detail
+                     FROM dbo.DotmarkCodeHistory h LEFT JOIN dbo.DotmarkImportCodes c ON c.digest=h.digest
+                     LEFT JOIN dbo.DotmarkImportBatches b ON b.id=c.batch_id WHERE h.ts>=? AND h.ts<?""")
+            if cur.execute("SELECT OBJECT_ID(N'dbo.DotmarkRejectedScans',N'U')").fetchone()[0]:
+                snapshots = ",".join("r."+col if has_column("DotmarkRejectedScans",col) else "NULL AS "+col
+                                     for col in ("point","printer","operator_id"))
+                parts.append(f"""SELECT r.seq,r.ts,r.node_id,r.pc_name,r.scanner,r.operator_name AS operator,
+                            {snapshots},b.title AS batch,NULL AS gtin,NULL AS sn,r.barcode,
+                            'rejected' AS event,'rejected' AS status,0 AS is_copy,r.detail
+                     FROM dbo.DotmarkRejectedScans r LEFT JOIN dbo.DotmarkImportBatches b ON b.id=r.batch_id
+                     WHERE r.ts>=? AND r.ts<?""")
+            rows=[]
+            for statement in parts:
+                result = cur.execute("SELECT TOP (?) * FROM (" + statement + ") t ORDER BY ts DESC,node_id,seq DESC",
+                                     LIMIT+1,start,end)
+                names = [x[0] for x in result.description]
+                rows.extend(dict(zip(names,row)) for row in result)
+                checked(rows)
+            return sorted(rows, key=lambda row:(row["ts"],row["node_id"],row["seq"]), reverse=True)
         finally:
             conn.close()
 

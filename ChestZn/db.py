@@ -327,6 +327,8 @@ CREATE TABLE IF NOT EXISTS code_history (
     barcode TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_code_history_code ON code_history(code, seq);
+CREATE INDEX IF NOT EXISTS idx_code_history_job ON code_history(job_id);
+CREATE INDEX IF NOT EXISTS idx_code_history_ts ON code_history(ts);
 CREATE INDEX IF NOT EXISTS idx_code_history_unsent ON code_history(sent, seq);
 CREATE TABLE IF NOT EXISTS scanner_shift_snapshots (
     node_id TEXT PRIMARY KEY, pc_name TEXT NOT NULL, revision INTEGER NOT NULL, rows_json TEXT NOT NULL

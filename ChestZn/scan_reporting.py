@@ -22,22 +22,24 @@ def scanner_identity(scanner_key):
 def record_rejected(event, point, barcode, reason):
     with db.get_conn() as conn:
         node = db.get_node_id(conn)
+        cfg = event.get("config") or {}
+        printer = cfg.get("printer_name") or cfg.get("name") or cfg.get("printer_ip") or cfg.get("ip") or None
         row = conn.execute(
             "INSERT OR IGNORE INTO scan_events "
             "(id, node_id, computer_id, scanner_id, scanner_uid, point_id, operator, operator_id, "
-            "barcode, batch_name, package_id, status, error) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'rejected', ?)",
+            "barcode, batch_name, package_id, status, error, printer_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'rejected', ?, ?)",
             (event["id"], node, node, event["scanner"], event.get("scanner_uid"), point, event["operator"],
-             event.get("operator_id"), barcode, event["batch_name"], event["package_id"], reason),
+             event.get("operator_id"), barcode, event["batch_name"], event["package_id"], reason, printer),
         )
         if row.rowcount:
             conn.execute("UPDATE counters SET scans=scans+1, errors=errors+1 WHERE id=1")
             batch = re.fullmatch(r"assigned_([0-9]+)_[0-9a-f]{32}\.json", event["package_id"])
             if batch:
                 conn.execute(
-                    "INSERT INTO code_history(code,job_id,event,status,point,scanner,operator,detail,batch_id) "
-                    "VALUES (?,?,'rejected','rejected',?,?,?,?,?)",
-                    (barcode, event["id"], point, event["scanner"], event["operator"], reason, int(batch[1])),
+                    "INSERT INTO code_history(code,job_id,event,status,point,scanner,operator,detail,batch_id,printer) "
+                    "VALUES (?,?,'rejected','rejected',?,?,?,?,?,?)",
+                    (barcode, event["id"], point, event["scanner"], event["operator"], reason, int(batch[1]), printer),
                 )
         return bool(row.rowcount)
 

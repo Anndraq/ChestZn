@@ -433,6 +433,9 @@ class AdminWindow(QWidget):
         self.dash_operator_export.setToolTip("Выгрузить CSV по сканам, ошибкам и печати за выбранную смену")
         self.dash_operator_export.clicked.connect(self._export_operator_shift_report)
         head.addWidget(self.dash_operator_export)
+        report_button = QPushButton("История и отчёт по печати")
+        report_button.clicked.connect(self._open_print_report)
+        head.addWidget(report_button)
         btn_refresh_dash = QPushButton("Обновить")
         btn_refresh_dash.clicked.connect(self._refresh_dashboard)
         head.addWidget(btn_refresh_dash)
@@ -524,6 +527,12 @@ class AdminWindow(QWidget):
         v.addWidget(self.dash_scanner_totals, stretch=1)
 
         return w
+
+    def _open_print_report(self):
+        from production_report_ui import PrintReportDialog
+        from mssql import load_mssql_config
+        PrintReportDialog(self, sync_mod.get_pc_node_name(self.store),
+                          lambda: load_mssql_config(self.store), self._can_export_operator_shift_report).exec()
 
     def _can_export_operator_shift_report(self):
         """Экспорт доступен только явно настроенному Мастер-ПК."""
@@ -6186,6 +6195,9 @@ class AdminWindow(QWidget):
         head.addStretch(1)
         head.setSpacing(8)
 
+        print_history_btn = QPushButton("История и отчёт по печати")
+        print_history_btn.clicked.connect(self._open_print_report)
+        head.addWidget(print_history_btn)
         self.journal_export_btn = QPushButton("Экспорт CSV")
         self.journal_export_btn.clicked.connect(self._export_journal)
         head.addWidget(self.journal_export_btn)

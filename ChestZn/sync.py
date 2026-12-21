@@ -2324,6 +2324,7 @@ def start_master_http_server(store=None, port: int = DEFAULT_SYNC_PORT) -> bool:
                                 or (e["event"] == e["status"] == "rejected" and type(e.get("batch_id")) is int
                                     and 0 < e["batch_id"] < 2**63 and e.get("is_copy") == 0)
                             )
+                            and (e.get("operator_id") is None or (type(e["operator_id"]) is int and 0 < e["operator_id"] < 2**63))
                             and e.get("is_copy") in (0,1)
                             for e in events
                         ):
@@ -2521,8 +2522,9 @@ def send_pending_code_history(store, host, port):
     for _ in range(4):
         with db.get_conn() as conn:
             events = [dict(row) for row in conn.execute(
-                "SELECT seq,code,event,status,point,scanner,printer,operator,detail,is_copy,ts,batch_id,barcode "
-                "FROM code_history WHERE sent=0 AND seq>? ORDER BY seq LIMIT 200", (_HISTORY_CURSOR,)
+                "SELECT h.seq,h.code,h.event,h.status,h.point,h.scanner,h.printer,h.operator,h.detail,h.is_copy,"
+                "h.ts,h.batch_id,h.barcode,CASE WHEN j.operator_id>0 THEN j.operator_id END AS operator_id "
+                "FROM code_history h LEFT JOIN scan_events j ON j.id=h.job_id WHERE h.sent=0 AND h.seq>? ORDER BY h.seq LIMIT 200", (_HISTORY_CURSOR,)
             )]
         if not events:
             _HISTORY_CURSOR = 0

@@ -1,0 +1,61 @@
+"""Isolated SQLite and Qt checks for the customer-visible print report."""
+import csv
+import os
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+
+class ProductionReportTests(unittest.TestCase):
+    def test_journal_preview_filter_and_csv_are_one_snapshot(self):
+        import db
+        import production_report as r
+        from production_report_ui import PrintReportDialog
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        self.addCleanup(conn.close)
+        conn.executescript("""
+            CREATE TABLE scan_events(id TEXT PRIMARY KEY, scanned_at TEXT, printed_at TEXT,status TEXT,
+                 scanner_id TEXT, printer_id TEXT, operator TEXT, operator_id INT,point_id TEXT,batch_name TEXT,
+                 gtin TEXT,sn TEXT,barcode TEXT,print_config TEXT,is_copy INT,error TEXT,node_id TEXT);
+            CREATE TABLE code_history(seq INTEGER PRIMARY KEY,ts TEXT,point TEXT,scanner TEXT,printer TEXT,operator TEXT,
+                 job_id TEXT,code TEXT,barcode TEXT,event TEXT,status TEXT,is_copy INT,detail TEXT);
+            CREATE TABLE pool_codes(code TEXT PRIMARY KEY,gtin TEXT,sn TEXT);
+            INSERT INTO scan_events VALUES ('j','2008-01-01 08:00:00',NULL,'printed','COM1','P1','OLD',4,'T1','Batch','002','003','004','{}',0,NULL,'worker1');
+            INSERT INTO scan_events VALUES ('bad','2008-01-01 08:55:00',NULL,'rejected','COM2','P2','=User',5,'T2','Batch','','','005',NULL,0,'Ошибка','worker1');
+            INSERT INTO scan_events VALUES ('later','2008-01-01 09:00:00',NULL,'rejected','COM2','P2','OLD',4,'T1','Batch','','','006',NULL,0,'Вне периода','worker1');
+        """)
+        for i,(event,state,copy) in enumerate([("queued","queued",0),("printing","printing",0),("failed","failed",0),
+            ("retry","queued",0),("uncertain","uncertain",0),("confirmed","printed",0),("queued","queued",1),("printed","printed",1)]):
+            conn.execute("INSERT INTO code_history VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (i+1,"2008-01-01 08:30:00","T1","COM1","P1","OLD","j","x","004",event,state,copy,""))
+        start,end=datetime(2008,1,1,8),datetime(2008,1,1,9)
+        with patch.object(db,"get_conn",return_value=conn),patch.object(db,"get_node_id",return_value="worker1"):
+            data=r.local_events(start,end,"Pskov")
+        self.assertEqual(len(data),9)
+        dialog=PrintReportDialog(None,"Pskov"); self.addCleanup(dialog.close)
+        dialog.finish(dialog.generation,("local",start,end,data),"")
+        groups=r.grouped(dialog.visible_rows)
+        self.assertEqual(sum(row["scans"] for row in groups),2)
+        self.assertEqual(sum(row["errors"] for row in groups),2)
+        self.assertEqual(sum(row["accepted"] for row in groups),0)
+        self.assertEqual(sum(row["confirmed"] for row in groups),1)
+        self.assertEqual(sum(row["copies"] for row in groups),1)
+        chooser=dialog.selectors["operator"]
+        chooser.setCurrentIndex(next(i for i in range(1,chooser.count()) if chooser.itemText(i).startswith("=User")))
+        self.assertEqual([row["event"] for row in dialog.visible_rows],["rejected"])
+        with tempfile.TemporaryDirectory() as f:
+            path=Path(f)/"report.csv"
+            from PySide6.QtWidgets import QFileDialog
+            with patch.object(QFileDialog,"getSaveFileName",return_value=(str(path),"")): dialog.save.click()
+            with path.open(encoding="utf-8-sig",newline="") as h: lines=list(csv.reader(h,delimiter=";"))
+            detail=lines[lines.index(list(r.DETAIL_LABELS))+1:]
+            self.assertEqual(len(detail),1)
+            self.assertIn("'=User",detail[0]);self.assertIn("Ошибка",detail[0])
+        dialog.start.setDate(dialog.start.date().addDays(-1))
+        self.assertFalse(dialog.save.isEnabled())
