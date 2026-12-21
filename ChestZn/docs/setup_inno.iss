@@ -91,7 +91,9 @@ begin
   Result := (RegQueryStringValue(HKLM64, 'SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers',
     'ODBC Driver 17 for SQL Server', State) and (CompareText(State, 'Installed') = 0)) or
     (RegQueryStringValue(HKLM64, 'SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers',
-    'ODBC Driver 18 for SQL Server', State) and (CompareText(State, 'Installed') = 0));
+    'ODBC Driver 18 for SQL Server', State) and (CompareText(State, 'Installed') = 0)) or
+    (RegQueryStringValue(HKLM64, 'SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers',
+    'SQL Server Native Client 11.0', State) and (CompareText(State, 'Installed') = 0));
 end;
 
 function HasGsConsole(Path: String): Boolean;
@@ -269,12 +271,12 @@ begin
   if WizardSilent then
   begin
     if WizardIsTaskSelected('sqlclient') and not OdbcInstalled then
-      Result := 'Для выбранной поддержки SQL заранее установите Microsoft ODBC Driver 17 или 18 (x64).';
+      Result := 'Для прямой SQL-интеграции установите ODBC Driver 17/18 x64; на существующем посту также определяется Native Client 11.0 x64.';
     Exit;
   end;
 
   if WizardIsTaskSelected('sqlclient') and not OdbcInstalled then
-    if MsgBox('Не найден Microsoft ODBC Driver 17/18 x64. Загрузить и установить Driver 17 с сайта Microsoft?',
+    if MsgBox('Не найден установленный SQL-драйвер x64 (ODBC 17/18 либо Native Client 11.0). Загрузить и установить Driver 17 с сайта Microsoft?',
       mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
     begin
       if not InstallDependency(OdbcUrl, 'msodbcsql17.msi', '', True, NeedsRestart) then

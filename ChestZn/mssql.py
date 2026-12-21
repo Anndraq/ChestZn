@@ -644,6 +644,9 @@ class MSSQLManager:
                 unconfirmed += 1
             conn.commit()
             return external, updated, unconfirmed
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -812,7 +815,7 @@ class MSSQLManager:
                     CREATE TABLE dbo.DotmarkCodeHistory (
                         node_id char(32) NOT NULL, seq bigint NOT NULL, digest binary(32) NOT NULL,
                         ts datetime2(0) NOT NULL, event varchar(16) NOT NULL, status varchar(16) NOT NULL,
-                        point nvarchar(64), pc_name nvarchar(128), scanner nvarchar(256),
+                        point nvarchar(120), pc_name nvarchar(128), scanner nvarchar(256),
                         printer nvarchar(256), operator_name nvarchar(256), detail nvarchar(max),
                         is_copy bit NOT NULL, barcode nvarchar(max) NULL, operator_id bigint NULL, PRIMARY KEY (node_id,seq)
                     );
@@ -820,14 +823,17 @@ class MSSQLManager:
                 END;
             """)
         needs = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkCodeHistory','barcode'), "
-                               "COL_LENGTH('dbo.DotmarkCodeHistory','operator_id')").fetchone()
-        if not all(needs):
+                               "COL_LENGTH('dbo.DotmarkCodeHistory','operator_id'), "
+                               "COL_LENGTH('dbo.DotmarkCodeHistory','point')").fetchone()
+        if not needs[0] or not needs[1] or (needs[2] or 0) < 240:
             self._transaction_lock(cursor, "Dotmark.CodeHistory")
             cursor.execute("""
                 IF COL_LENGTH('dbo.DotmarkCodeHistory','barcode') IS NULL
                     ALTER TABLE dbo.DotmarkCodeHistory ADD barcode nvarchar(max) NULL;
                 IF COL_LENGTH('dbo.DotmarkCodeHistory','operator_id') IS NULL
                     ALTER TABLE dbo.DotmarkCodeHistory ADD operator_id bigint NULL;
+                IF COL_LENGTH('dbo.DotmarkCodeHistory','point') < 240
+                    ALTER TABLE dbo.DotmarkCodeHistory ALTER COLUMN point nvarchar(120) NULL;
             """)
 
     def save_code_history(self, node_id, pc_name, events):
@@ -855,7 +861,7 @@ class MSSQLManager:
                 """, [
                     (
                         node_id, event["seq"], digest, event["ts"], event["event"], event["status"],
-                        str(event.get("point") or "")[:64], pc_name[:128], str(event.get("scanner") or "")[:256],
+                        str(event.get("point") or "")[:120], pc_name[:128], str(event.get("scanner") or "")[:256],
                         str(event.get("printer") or "")[:256], str(event.get("operator") or "")[:256],
                         str(event.get("detail") or ""), bool(event["is_copy"]), event.get("barcode"), event.get("operator_id"),
                         digest, node_id, node_id, event["seq"],
