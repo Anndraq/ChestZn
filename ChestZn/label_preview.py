@@ -544,10 +544,7 @@ class LabelPreviewWidget(QWidget):
 
         if self._explicit_preview_lookup:
             return ""
-        res = self.set_shk_for_preview("")
-        if res.get("ok") and self._demo_code:
-            return self._demo_code
-
+        # Painting must not open SQLite or schedule another repaint on an empty profile.
         return DEFAULT_REALISTIC_CZ_CODE
 
     def _resolve_sample_dm(self) -> Tuple[str, str, str, str]:
@@ -562,7 +559,7 @@ class LabelPreviewWidget(QWidget):
         """Мгновенно возвращает QPixmap настоящего GS1 DataMatrix ECC200."""
         code = self._resolve_active_code()
         if not code:
-            return None
+            return QPixmap()
         if self._cached_base_pixmap is None or self._cached_base_code != code:
             self._cached_base_code = code
             self._cached_base_pixmap = render_datamatrix(code, size=360)
@@ -953,6 +950,9 @@ class LabelPreviewWidget(QWidget):
 
         pix = self._get_fast_dm_pixmap(ssz)
         if not pix.isNull():
+            if f.get("rotation"):
+                from PySide6.QtGui import QTransform
+                pix = pix.transformed(QTransform().rotate(int(f["rotation"])), Qt.FastTransformation)
             painter.drawPixmap(rect, pix)
         else:
             painter.setPen(QPen(QColor("#dc2626"), 1, Qt.DashLine))
@@ -970,7 +970,7 @@ class LabelPreviewWidget(QWidget):
             painter.drawText(
                 rect.left(),
                 max(off_y + 11, rect.top() - 4),
-                f"ДМ {int(round(size_mm))}×{int(round(size_mm))} мм (X:{x_dots} Y:{y_dots})"
+                f"ДМ {size_mm:g}×{size_mm:g} мм (X:{x_dots} Y:{y_dots})"
             )
             self._add_resize_handles(rect, tab_key, row_idx, "dataMatrix", painter)
 

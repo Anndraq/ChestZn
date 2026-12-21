@@ -72,6 +72,7 @@ class TextFrame:
     ascent: int
     line_height: int
     fits: bool
+    rotation: int = 0
 
 
 def _wrap(paragraphs, font, width):
@@ -104,6 +105,23 @@ def _wrap(paragraphs, font, width):
 
 def layout_text(text: str, field: dict, x: int, y: int, bounds: QRect, dpi: int,
                 width: Optional[int] = None, height: Optional[int] = None) -> TextFrame:
+    angle = int(field.get("rotation") or 0) % 360
+    if angle not in (0, 90, 180, 270):
+        raise ValueError("Поворот поля должен быть кратен 90°.")
+    if angle:
+        sideways = angle in (90, 270)
+        bw, bh = bounds.width(), bounds.height()
+        ax = min(max(0, x - bounds.x()), bw - 1)
+        ay = min(max(0, y - bounds.y()), bh - 1)
+        box = QRect(0, 0, bh if sideways else bw, bw if sideways else bh)
+        local = layout_text(text, dict(field, rotation=0), ay if sideways else ax,
+                            ax if sideways else ay, box, dpi, height if sideways else width,
+                            width if sideways else height)
+        r = local.rect
+        local.rect = (QRect(bounds.x() + r.y(), bounds.y() + r.x(), r.height(), r.width())
+                      if sideways else r.translated(bounds.topLeft()))
+        local.rotation = angle
+        return local
     paragraphs = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     right, bottom = bounds.x() + bounds.width(), bounds.y() + bounds.height()
     x, y = max(bounds.x(), x), max(bounds.y(), y)
@@ -141,10 +159,17 @@ def draw_text_frame(painter, frame: TextFrame, color: QColor) -> None:
         painter.setClipRect(frame.rect, Qt.IntersectClip)
         painter.setFont(frame.font)
         painter.setPen(QPen(color))
-        x = frame.rect.x() + 3
-        y = frame.rect.y() + 2 + frame.ascent
+        box = frame.rect
+        if frame.rotation:
+            x, y, w, h = box.x(), box.y(), box.width(), box.height()
+            ox, oy = {90: (x+w, y), 180: (x+w, y+h), 270: (x, y+h)}[frame.rotation]
+            painter.translate(ox, oy)
+            painter.rotate(frame.rotation)
+            box = QRect(0, 0, h, w) if frame.rotation in (90, 270) else QRect(0, 0, w, h)
+        x = box.x() + 3
+        y = box.y() + 2 + frame.ascent
         for line in frame.lines:
-            if y - frame.ascent >= frame.rect.y() + frame.rect.height():
+            if y - frame.ascent >= box.y() + box.height():
                 break
             painter.drawText(x, y, line)
             y += frame.line_height

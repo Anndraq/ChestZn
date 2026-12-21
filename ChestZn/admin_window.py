@@ -2379,6 +2379,13 @@ class AdminWindow(QWidget):
         dpi_combo.currentIndexChanged.connect(self._tpl_refresh_preview)
         size_row.addWidget(dpi_combo)
 
+        orientation = QComboBox()
+        orientation.addItems(["Альбомная", "Книжная"])
+        orientation.setAccessibleName("Ориентация этикетки")
+        orientation.setToolTip("Повернуть весь макет вместе с полями и поменять ширину и высоту местами.")
+        orientation.activated.connect(lambda index: self._tpl_set_orientation(tab_key, index))
+        size_row.addWidget(orientation)
+
         size_row.addStretch(1)
         hint_lbl = QLabel("Выберите поле на этикетке, чтобы изменить шрифт и положение")
         hint_lbl.setObjectName("caption")
@@ -2395,7 +2402,7 @@ class AdminWindow(QWidget):
         if not hasattr(self, "_tpl_tab_widgets"):
             self._tpl_tab_widgets = {}
         self._tpl_tab_widgets[tab_key] = {
-            "w": w_spin, "h": h_spin, "dpi": dpi_combo, "fields": t,
+            "w": w_spin, "h": h_spin, "dpi": dpi_combo, "fields": t, "orientation": orientation,
         }
         return tab
 
@@ -2602,7 +2609,7 @@ class AdminWindow(QWidget):
 
                 spin_size = QDoubleSpinBox()
                 spin_size.setRange(0, 200)
-                spin_size.setDecimals(0)
+                spin_size.setDecimals(1)
                 spin_size.setSuffix(" мм")
                 spin_size.setValue(float(f.get("size", 20)))
                 spin_size.setAlignment(Qt.AlignCenter)
@@ -2687,7 +2694,7 @@ class AdminWindow(QWidget):
 
         spin_size = QDoubleSpinBox()
         spin_size.setRange(0, 200)
-        spin_size.setDecimals(0)
+        spin_size.setDecimals(1)
         spin_size.setSuffix(" мм")
         spin_size.setValue(20 if is_dm else 0)
         spin_size.setAlignment(Qt.AlignCenter)
@@ -2845,6 +2852,9 @@ class AdminWindow(QWidget):
         if row_idx < 0 or row_idx >= t.rowCount():
             return
 
+        item = t.item(row_idx, 0)
+        if item is not None:
+            item.setData(Qt.UserRole, dict(item.data(Qt.UserRole) or {}, exact_dm_size=True))
         spin = t.cellWidget(row_idx, 4)
         if spin:
             spin.blockSignals(True)
@@ -3029,6 +3039,22 @@ class AdminWindow(QWidget):
         return True
 
     def _tpl_text_fits(self, section):
+        from label_text_layout import label_size_dots, text_bounds
+        from barcode import render_datamatrix_image
+        dpi = int(section.get("dpi") or 203)
+        bounds = text_bounds(*label_size_dots(float(section["w"]), float(section["h"]), dpi), dpi)
+        for f in section.get("fields", []):
+            if f.get("name") != "dataMatrix":
+                continue
+            side = round(float(f.get("size") or 19) * dpi / 25.4)
+            try:
+                if side < 16 or side > min(bounds.width(), bounds.height()):
+                    raise ValueError("DataMatrix слишком мал или не помещается на этикетке с полями.")
+                if self.label_preview._demo_code:
+                    render_datamatrix_image(self.label_preview._demo_code, side)
+            except ValueError as error:
+                self.toast.show_message(str(error), "warn")
+                return False
         name = self.label_preview.first_text_overflow(section)
         if name:
             self.toast.show_message(
@@ -3628,6 +3654,22 @@ class AdminWindow(QWidget):
         options.addStretch(1)
         tools.addLayout(options)
 
+        geom = QHBoxLayout()
+        geom.addWidget(QLabel("Код, мм:"))
+        self.tpl_dm_preset = QComboBox()
+        self.tpl_dm_preset.setAccessibleName("Размер DataMatrix")
+        self.tpl_dm_preset.addItems(["10×10", "20×20", "Свой размер…"])
+        self.tpl_dm_preset.activated.connect(self._tpl_set_dm_size)
+        geom.addWidget(self.tpl_dm_preset)
+        geom.addWidget(QLabel("Поворот поля:"))
+        self.tpl_field_angle = QComboBox()
+        self.tpl_field_angle.setAccessibleName("Поворот выбранного поля")
+        self.tpl_field_angle.addItems(["0°", "90°", "180°", "270°"])
+        self.tpl_field_angle.activated.connect(self._tpl_set_field_angle)
+        geom.addWidget(self.tpl_field_angle)
+        geom.addStretch(1)
+        tools.addLayout(geom)
+
         tp_lay = QHBoxLayout()
         tp_lay.setSpacing(6)
         lbl_font = QLabel("Размер")
@@ -3725,6 +3767,63 @@ class AdminWindow(QWidget):
 
         return card
 
+    def _tpl_set_dm_size(self, index):
+        selected = self.label_preview._ensure_selected_field(prefer_text=False)
+        if not selected or selected[2].get("name") != "dataMatrix":
+            return
+        key, row, field = selected
+        if index == 2:
+            size, ok = QInputDialog.getDouble(self, "Размер DataMatrix", "Сторона квадрата с полями, мм:",
+                                              float(field.get("size") or 19), 1, 200, 1)
+            if not ok:
+                self._tpl_sync_selected_field_ui(field)
+                return
+        else:
+            size = (10, 20)[index]
+        self._update_field_size(key, row, size)
+        self._tpl_refresh_preview_now()
+
+    def _tpl_set_field_angle(self, index):
+        selected = self.label_preview._ensure_selected_field(prefer_text=False)
+        if not selected:
+            return
+        key, row, field = selected
+        item = self._tpl_tab_widgets[key]["fields"].item(row, 0)
+        opts = dict(item.data(Qt.UserRole) or {})
+        angle = index * 90
+        if (angle - int(opts.get("rotation") or 0)) % 180:
+            opts["width"], opts["height"] = opts.get("height"), opts.get("width")
+        opts["rotation"] = angle
+        item.setData(Qt.UserRole, opts)
+        self._tpl_refresh_preview_now()
+
+    def _tpl_set_orientation(self, key, index):
+        from label_text_layout import field_frame, label_size_dots, text_bounds
+        section = self._collect_all_config()[key]
+        w, h = float(section["w"]), float(section["h"])
+        if w == h or (w < h) == (index == 1):
+            self._tpl_refresh_preview_now()
+            return
+        dpi = int(section["dpi"])
+        W, H = label_size_dots(w, h, dpi)
+        bounds = text_bounds(W, H, dpi)
+        clockwise = index == 1
+        for f in section["fields"]:
+            if f.get("name") == "dataMatrix":
+                side = round(float(f.get("size") or 19) * dpi / 25.4)
+                fw = fh = side
+                x = max(bounds.x(), min(int(f.get("x") or 0), bounds.right() + 1 - side))
+                y = max(bounds.y(), min(int(f.get("y") or 0), bounds.bottom() + 1 - side))
+            else:
+                r = field_frame(self.label_preview._preview_field_text(f), f, bounds, dpi).rect
+                x, y, fw, fh = r.getRect()
+                f["width"], f["height"] = f.get("height"), f.get("width")
+            f["x"], f["y"] = ((H-y-fh, x) if clockwise else (y, W-x-fw))
+            f["rotation"] = (int(f.get("rotation") or 0) + (90 if clockwise else -90)) % 360
+        section["w"], section["h"] = h, w
+        self._fill_template_tab(key, section)
+        self._tpl_refresh_preview_now()
+
     def _tpl_on_grid_changed(self, idx: int):
         steps = [1.0, 2.0, 5.0, 0.0]
         if hasattr(self, "label_preview") and 0 <= idx < len(steps):
@@ -3738,6 +3837,13 @@ class AdminWindow(QWidget):
 
     def _tpl_sync_selected_field_ui(self, f: Optional[ dict ]):
         """Синхронизирует панель инструментов с выбранным полем."""
+        if hasattr(self, "tpl_dm_preset"):
+            dm = bool(f and f.get("name") == "dataMatrix")
+            self.tpl_dm_preset.setEnabled(dm)
+            size = float(f.get("size") or 19) if dm else 0
+            self.tpl_dm_preset.setCurrentIndex({10: 0, 20: 1}.get(size, 2) if dm else -1)
+            self.tpl_field_angle.setEnabled(bool(f))
+            self.tpl_field_angle.setCurrentIndex(int(f.get("rotation") or 0) // 90 if f else -1)
         if hasattr(self, "tpl_edit_field_btn"):
             self.tpl_edit_field_btn.setEnabled(bool(f and f.get("static_text") and f.get("name") != "dataMatrix"))
         if not f:
@@ -3750,9 +3856,9 @@ class AdminWindow(QWidget):
             return
 
         if f.get("name") == "dataMatrix":
-            sz = int(round(float(f.get("size") or 19)))
+            sz = float(f.get("size") or 19)
             if hasattr(self, "tpl_font_size_lbl"):
-                self.tpl_font_size_lbl.setText(f"ДМ {sz}мм")
+                self.tpl_font_size_lbl.setText(f"ДМ {sz:g}мм")
             if hasattr(self, "tpl_bold_btn"):
                 self.tpl_bold_btn.setChecked(False)
             if hasattr(self, "tpl_italic_btn"):
@@ -3929,6 +4035,7 @@ class AdminWindow(QWidget):
                 w_mm = widgets["w"].value()
                 h_mm = widgets["h"].value()
                 dpi = widgets["dpi"].currentText()
+                widgets["orientation"].setCurrentIndex(int(w_mm < h_mm))
                 self.tpl_preview_size.setText(
                     f"{int(w_mm)} × {int(h_mm)} мм · {dpi} DPI · Перетаскивание — мышь · Размер шрифта — колёсико или кнопки сверху"
                 )

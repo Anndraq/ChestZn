@@ -616,40 +616,28 @@ def build_ezpl_from_template(
     field_values: Dict[str, str],
     copies: int = 1
 ) -> bytes:
-    """Формирует команды языка EZPL (Godex) по координатам и размерам из шаблона."""
-    w_mm = int(round(float(section.get("w") or 58.0)))
-    h_mm = int(round(float(section.get("h") or 40.0)))
-    dpi = int(section.get("dpi") or 203)
-    fields = section.get("fields") or []
+    """GoDEX EZPL pattern rows: MSB first, one bit per dot, no firmware fonts.
 
-    lines: List[str] = [
-        f"^Q{h_mm},2",
-        f"^W{w_mm}",
-        "^H10",
-        f"^P{max(1, int(copies or 1))}",
-        "^S4",
-        "^L",
-    ]
-    clean_code = (code or "").strip().lstrip("\x1d")
-    for f in fields:
-        fname = str(f.get("name") or "").strip()
-        x_dots = max(0, int(f.get("x", 16)))
-        y_dots = max(0, int(f.get("y", 16)))
-        if fname == "dataMatrix":
-            size_mm = float(f.get("size") or 19.0)
-            size_dots = max(24, int(round(size_mm / 25.4 * dpi)))
-            mul = max(3, min(10, round(size_dots / 26)))
-            lines.append(f"XRB{x_dots},{y_dots},{mul},0,{len(clean_code)}")
-            lines.append(clean_code)
-        else:
-            text_val = _format_field_text(f, field_values)
-            if not text_val:
-                continue
-            safe_t = text_val.replace("\r", " ").replace("\n", " ")
-            lines.append(f"AC,{x_dots},{y_dots},1,1,0,0,{safe_t}")
-
-    lines.append("E")
-    return ("\r\n".join(lines) + "\r\n").encode("utf-8")
+    Each Q pattern is exactly one row. This avoids ambiguities between a top
+    and bottom anchor across firmware generations, and does not assume a
+    one-byte graphic-mode width. Source: EZPL Programmer's Manual, Q pattern.
+    """
+    image = render_template_section_to_qimage(code, section, field_values)
+    stride, height, pixels, zero_white = _qimage_to_mono_raster(image)
+    if not zero_white:
+        pixels = bytes(b ^ 255 for b in pixels)
+    w, h = (float(section.get(k) or default) for k, default in (("w", 58), ("h", 40)))
+    header = f"^Q{h:g},2\r^W{w:g}\r^H10\r^P{max(1, int(copies))}\r^S4\r^R0\r^L\r".encode("ascii")
+    out = bytearray(header)
+    for y in range(height):
+        row = bytearray(pixels[y * stride:(y + 1) * stride])
+        if image.width() % 8:
+            row[-1] &= (255 << (8 - image.width() % 8)) & 255
+        if any(row):
+            out.extend(f"Q0,{y},{stride},1\r".encode("ascii"))
+            out.extend(row)
+            out.extend(b"\r")
+    return bytes(out) + b"E\r"
 
 
 # ==============================================================================
@@ -670,7 +658,7 @@ def render_template_section_to_qimage(
       начертанием, межстрочным интервалом и переносом строк внутри рамки.
     """
     from PySide6.QtCore import Qt, QRect
-    from PySide6.QtGui import QImage, QPainter, QColor
+    from PySide6.QtGui import QImage, QPainter, QColor, QTransform
     from label_text_layout import draw_text_frame, field_frame, label_size_dots, text_bounds
     from barcode import render_datamatrix_image
 
@@ -703,14 +691,19 @@ def render_template_section_to_qimage(
         x_dots = int(f.get("x", 16))
         y_dots = int(f.get("y", 16))
         size_mm = float(f.get("size") or 19.0)
-        size_dots = max(20, int(round(size_mm / 25.4 * dpi)))
+        size_dots = int(round(size_mm / 25.4 * dpi))
+        if not (16 <= size_dots <= min(right_px - left_px, bottom_px - top_px)):
+            raise ValueError(f"DataMatrix {size_mm:g}×{size_mm:g} мм не помещается на этикетке с полями. Измените размер кода или этикетки.")
 
-        max_dm = max(20, min(right_px - left_px, bottom_px - top_px))
-        ssz = max(20, min(max_dm, size_dots))
+        ssz = size_dots
         sx = max(left_px, min(x_dots, max(left_px, right_px - ssz)))
         sy = max(top_px, min(y_dots, max(top_px, bottom_px - ssz)))
 
-        symbols.append((QRect(sx, sy, ssz, ssz), render_datamatrix_image(code, size=ssz)))
+        symbol = render_datamatrix_image(code, size=ssz)
+        angle = int(f.get("rotation") or 0) % 360
+        if angle:
+            symbol = symbol.transformed(QTransform().rotate(angle), Qt.FastTransformation)
+        symbols.append((QRect(sx, sy, ssz, ssz), symbol))
 
     # Preserve the same text fit rules as the label editor.
     bounds = text_bounds(w_dots, h_dots, dpi)
@@ -977,11 +970,11 @@ def print_pallet_label(code, cfg):
     lang = _configured_language(cfg, name, ip)
     if lang == "windows" and ip:
         return _windows_raw_conflict()
-    if lang in ("windows", "ezpl") and name and not ip:
+    if lang == "windows" and name and not ip:
         return _print_sections_via_windows_gdi(name, code, [section], {})
-    if lang not in ("zpl", "tspl"):
+    if lang not in ("zpl", "tspl", "ezpl"):
         return {"ok": False, "info": "Для этого режима используйте принтер с драйвером Windows."}
-    builder = build_wysiwyg_zpl_from_template if lang == "zpl" else build_wysiwyg_tspl_from_template
+    builder = {"zpl": build_wysiwyg_zpl_from_template, "tspl": build_wysiwyg_tspl_from_template, "ezpl": build_ezpl_from_template}[lang]
     return _send_raw_bytes_to_printer(name, ip, int(cfg.get("printer_port") or 9100), builder(code, section, {}))
 
 
@@ -1072,7 +1065,9 @@ def print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs)
 
         # 4. Для термопринтеров в режимах ZPL / TSPL / EZPL формируем команды принтера:
         #    для ZPL и TSPL по умолчанию используем WYSIWYG-битмап 1-в-1 (гарантирует кириллицу и точные отступы)
-        use_wysiwyg = bool(cfg.get("wysiwyg_bitmap", True))
+        use_wysiwyg = bool(cfg.get("wysiwyg_bitmap", True)) or any(
+            field.get("rotation") or field.get("exact_dm_size") for sec in sections for field in sec["fields"]
+        )
         payload_parts: List[bytes] = []
         for sec in sections:
             if lang == "zpl":
