@@ -38,6 +38,8 @@ def _connection_hint(message):
         return "Проверьте режим входа, учётные данные и доступ к базе."
     if "certificate" in lower or "сертификат" in lower:
         return "Проверьте сертификат SQL Server и совпадение имени сервера."
+    if "tls" in lower or "протокол" in lower or "handshake" in lower:
+        return "Проверьте поддержку TLS 1.2 сервером и драйвером, обновления Windows и сертификат SQL Server."
     if any(code.startswith("08") or code in {"HYT00", "HYT01"} for code in codes):
         return "Проверьте адрес и экземпляр SQL Server, сеть и брандмауэр."
     return "Проверьте адрес, доступ к базе и выбранный драйвер ODBC."
@@ -51,7 +53,7 @@ def _probe_sql(config, callback):
         try:
             manager = MSSQLManager(config)
             ok, message = manager.test_connection()
-            result = (ok, "" if ok else _connection_hint(message))
+            result = (ok, message if ok else _connection_hint(message))
         except Exception as exc:
             result = (False, _connection_hint(exc))
         finally:
@@ -259,7 +261,7 @@ class SQLServerConfigDialog(QDialog):
         self._probe_pending = False
         self._update_driver_state()
         if ok:
-            _status_label(self.lbl_test_result, "ok", f"Тестовый SQL-запрос выполнен · {elapsed_ms} мс")
+            _status_label(self.lbl_test_result, "ok", f"Тестовый SQL-запрос выполнен · {elapsed_ms} мс · {message}")
         else:
             _status_label(self.lbl_test_result, "error", message)
 
@@ -380,7 +382,7 @@ class SQLServerAdminPage(QWidget):
         checked = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
         self.lbl_last_check.setText(f"Последняя проверка: {checked} · {elapsed_ms} мс")
         if ok:
-            _status_label(self.lbl_conn_status, "ok", "Тестовый SQL-запрос выполнен")
+            _status_label(self.lbl_conn_status, "ok", f"Тестовый SQL-запрос выполнен · {message}")
         else:
             _status_label(self.lbl_conn_status, "error", "Нет подтверждённой связи. " + message)
 

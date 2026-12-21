@@ -1,4 +1,5 @@
 from datetime import datetime
+from contextlib import closing
 r"""
 Dotmark — Модуль интеграции с Microsoft SQL Server (mssql.py).
 Обеспечивает двухсторонний обмен между Мастер-ПК и сервером БД MS SQL:
@@ -46,7 +47,7 @@ def quote_identifier(name: str) -> str:
     quoted_parts = []
     for part in parts:
         clean_part = part.strip().strip("[]")
-        if not IDENTIFIER_REGEX.match(clean_part):
+        if len(clean_part)>128 or not IDENTIFIER_REGEX.fullmatch(clean_part):
             raise ValueError(f"Недопустимые символы в имени идентификатора: {part}")
         quoted_parts.append(f"[{clean_part}]")
 
@@ -249,39 +250,39 @@ class MSSQLManager:
 
     def test_connection(self) -> Tuple[bool, str]:
         try:
-            conn = self.connect()
-            cursor = conn.cursor()
-            cursor.execute("SELECT @@VERSION")
-            row = cursor.fetchone()
-            version_str = str(row[0]) if row else "OK"
-            return True, f"Успешное подключение! Сервер: {version_str[:90]}"
+            with closing(self.connect()) as conn:
+                row = conn.cursor().execute(
+                    "SELECT CAST(SERVERPROPERTY('ProductVersion') AS varchar(40)), "
+                    "compatibility_level FROM sys.databases WHERE database_id=DB_ID()"
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError("Не удалось определить версию сервера и уровень базы.")
+                version, level = str(row[0]), int(row[1])
+                family = ("2008 R2" if version.startswith("10.50.") else "2008") if version.startswith("10.") else version
+                return True, f"SQL Server {family} · сборка {version} · уровень базы {level}"
         except Exception as e:
             logger.exception("Сбой проверки подключения к SQL Server")
             return False, f"Ошибка подключения: {str(e)}"
 
     def get_tables(self) -> List[Tuple[str, str]]:
-        conn = self.connect()
-        cursor = conn.cursor()
         query = """
             SELECT TABLE_SCHEMA, TABLE_NAME 
             FROM INFORMATION_SCHEMA.TABLES 
             WHERE TABLE_TYPE = 'BASE TABLE'
             ORDER BY TABLE_SCHEMA, TABLE_NAME
         """
-        cursor.execute(query)
-        return cursor.fetchall()
+        with closing(self.connect()) as conn:
+            return conn.cursor().execute(query).fetchall()
 
     def get_columns(self, schema_name: str, table_name: str) -> List[Tuple[str, str]]:
-        conn = self.connect()
-        cursor = conn.cursor()
         query = """
             SELECT COLUMN_NAME, DATA_TYPE 
             FROM INFORMATION_SCHEMA.COLUMNS 
             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
             ORDER BY ORDINAL_POSITION
         """
-        cursor.execute(query, [schema_name, table_name])
-        return cursor.fetchall()
+        with closing(self.connect()) as conn:
+            return conn.cursor().execute(query, schema_name, table_name).fetchall()
 
 
     @staticmethod
@@ -297,6 +298,21 @@ class MSSQLManager:
         """, resource).fetchone()
         if row is None or row[0] not in (0, 1):
             raise RuntimeError(f"SQL Server: не удалось получить блокировку {resource}. Изменения отменены.")
+
+    @staticmethod
+    def _updated_rows(cursor, sql, *params):
+        # ODBC SQLRowCount can be 0 or -1 for successful writes with NOCOUNT/triggers.
+        # SELECT immediately after the UPDATE, in one batch; ignore earlier trigger rowsets.
+        cursor.execute("SET NOCOUNT ON; " + sql + "; SELECT @@ROWCOUNT AS dotmark_rows_affected;", *params)
+        while True:
+            desc = cursor.description
+            if desc and len(desc)==1 and str(desc[0][0]).lower()=="dotmark_rows_affected":
+                row = cursor.fetchone()
+                if row is not None and isinstance(row[0],int) and row[0] >= 0:
+                    return row[0]
+                break
+            if not cursor.nextset(): break
+        raise RuntimeError("SQL Server не подтвердил число обновлённых строк.")
 
     def import_supplier_batch(self, rows, *, title, source_name, rejected=0):
         """Сохраняет одну загрузку поставщика и её коды в одной транзакции."""
@@ -467,9 +483,9 @@ class MSSQLManager:
             if not cursor.execute("SELECT COL_LENGTH('dbo.DotmarkImportBatches','template_code')").fetchone()[0]:
                 cursor.execute("ALTER TABLE dbo.DotmarkImportBatches ADD template_code nvarchar(128) NULL")
             active_only = " AND archived_at IS NULL" if self._supplier_archive_enabled(cursor) else ""
-            cursor.execute("UPDATE dbo.DotmarkImportBatches SET template_code=? WHERE id=?" + active_only,
-                           template_code, batch_id)
-            if cursor.rowcount == 0:
+            count = self._updated_rows(cursor, "UPDATE dbo.DotmarkImportBatches SET template_code=? WHERE id=?" + active_only,
+                                       template_code, batch_id)
+            if count == 0:
                 raise ValueError("Партия не найдена или находится в архиве.")
             if cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkPostOrders', N'U')").fetchone()[0]:
                 cursor.execute("UPDATE dbo.DotmarkPostOrders SET revision=? WHERE batch_id=?",
@@ -613,13 +629,13 @@ class MSSQLManager:
                 if row[0] is not None:
                     continue
                 if has_allocations and item.get("printed", item.get("is_printed", False)) and item.get("printed_at"):
-                    cursor.execute(
+                    count = self._updated_rows(cursor,
                         "UPDATE dbo.DotmarkImportCodes SET printed_at=? WHERE digest=? AND printed_at IS NULL "
                         "AND EXISTS (SELECT 1 FROM dbo.DotmarkCodeAllocations a WHERE a.digest=? AND a.node_id=?)",
                         item["printed_at"], digest, digest, worker_id,
                     )
-                    if cursor.rowcount > 0:
-                        updated += cursor.rowcount
+                    if count:
+                        updated += count
                         continue
                     # Code history can confirm the same print between our SELECT and UPDATE.
                     current = cursor.execute(read_status, digest).fetchone()
@@ -870,6 +886,9 @@ class MSSQLManager:
         if not events:
             return []
         values = [e["seq"] for e in events]
+        if len(values) > 1000:
+            return [seq for n in range(0,len(events),1000)
+                    for seq in MSSQLManager._history_ack(cursor, table, node_id, events[n:n+1000])]
         placeholders = ",".join("?" for _ in values)
         return [int(row[0]) for row in cursor.execute(
             f"SELECT seq FROM dbo.{table} WHERE node_id=? AND seq IN ({placeholders})", node_id, *values
@@ -1149,7 +1168,7 @@ class MSSQLManager:
         """
         Генерация безопасного SELECT-запроса для выгрузки кодов ДМ и связанных ШК с MS SQL Server.
         """
-        quoted_table = quote_identifier(table or mapping.get("table") or "dbo.ChestnyZnakCodes")
+        quoted_table = quote_identifier(table or mapping.get("table") or mapping.get("source_table") or "dbo.ChestnyZnakCodes")
         code_col = quote_identifier(mapping.get("code_col") or "mark_code")
         gtin_col = quote_identifier(mapping["gtin_col"]) if mapping.get("gtin_col") else "NULL"
         sn_col = quote_identifier(mapping["sn_col"]) if mapping.get("sn_col") else "NULL"
@@ -1162,6 +1181,8 @@ class MSSQLManager:
                 clean_where = f"WHERE {clean_where}"
             where_part = f" {clean_where}"
 
+        if not 1 <= int(limit) <= 1000000:
+            raise ValueError("Укажите лимит от 1 до 1 000 000 строк.")
         sql = (
             f"SELECT TOP {int(limit)} "
             f"{code_col} AS code, {gtin_col} AS gtin, {sn_col} AS sn, {order_col} AS order_id "
@@ -1170,7 +1191,7 @@ class MSSQLManager:
         return sql, ["code", "gtin", "sn", "order_id"]
 
     def build_status_update_sql(self, mapping: Dict[str, str], table: str) -> str:
-        quoted_table = quote_identifier(table or mapping.get("table") or "dbo.ChestnyZnakCodes")
+        quoted_table = quote_identifier(table or mapping.get("table") or mapping.get("target_table") or "dbo.ChestnyZnakCodes")
         code_col = quote_identifier(mapping.get("code_col") or "mark_code")
 
         set_clauses = []
@@ -1195,11 +1216,13 @@ class MSSQLManager:
         field_keys = []
 
         for key, target_col in mapping.items():
-            if target_col and key not in ("event_id_check", "table"):
+            if target_col and key not in ("event_id_check", "table", "target_table", "source_table"):
                 cols.append(quote_identifier(target_col))
                 placeholders.append("?")
                 field_keys.append(key)
 
+        if not cols or len(cols)>1024:
+            raise ValueError("Задайте от 1 до 1024 столбцов таблицы событий.")
         cols_str = ", ".join(cols)
         placeholders_str = ", ".join(placeholders)
         sql = f"INSERT INTO {quoted_table} ({cols_str}) VALUES ({placeholders_str})"
@@ -1218,12 +1241,11 @@ class MSSQLManager:
         если в колонке gtin передан 13-значный EAN-13 штрихкод товара (ШК).
         """
         sql, _ = self.build_import_sql(mapping, table, limit, where_clause)
-        conn = self.connect()
-        cursor = conn.cursor()
-        cursor.execute(sql)
+        with closing(self.connect()) as conn:
+            rows=conn.cursor().execute(sql).fetchall()
 
         records: List[Dict[str, Any]] = []
-        for row in cursor.fetchall():
+        for row in rows:
             code_dm = str(row[0]).strip() if row[0] is not None else ""
             if not code_dm:
                 continue
@@ -1271,33 +1293,38 @@ class MSSQLManager:
 
         sql = self.build_status_update_sql(mapping, table)
         conn = self.connect()
-        cursor = conn.cursor()
+        try:
+            cursor = conn.cursor()
 
-        updated_count = 0
-        not_found_count = 0
-        for item in codes_data:
-            params = []
-            if mapping.get("is_printed_col"):
-                is_pr = item.get("is_printed", True)
-                if item.get("printed") == 0:
-                    is_pr = False
-                params.append(1 if is_pr else 0)
-            if mapping.get("printed_at_col"):
-                params.append(item.get("printed_at"))
-            if mapping.get("status_col"):
-                params.append(item.get("status", "printed"))
+            updated_count = 0
+            not_found_count = 0
+            for item in codes_data:
+                params = []
+                if mapping.get("is_printed_col"):
+                    is_pr = item.get("is_printed", True)
+                    if item.get("printed") == 0:
+                        is_pr = False
+                    params.append(1 if is_pr else 0)
+                if mapping.get("printed_at_col"):
+                    params.append(item.get("printed_at"))
+                if mapping.get("status_col"):
+                    params.append(item.get("status", "printed"))
 
-            params.append(item.get("code"))
-            cursor.execute(sql, params)
-            if cursor.rowcount > 0:
-                updated_count += 1
-            else:
-                not_found_count += 1
+                params.append(item.get("code"))
+                if self._updated_rows(cursor,sql,*params) > 0:
+                    updated_count += 1
+                else:
+                    not_found_count += 1
 
-        conn.commit()
+            conn.commit()
 
-        logger.info("Выгрузка статусов кодов в MS SQL: обновлено %d, не найдено %d", updated_count, not_found_count)
-        return {"updated": updated_count, "not_found": not_found_count}
+            logger.info("Выгрузка статусов кодов в MS SQL: обновлено %d, не найдено %d", updated_count, not_found_count)
+            return {"updated": updated_count, "not_found": not_found_count}
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def export_marking_events(
         self,
@@ -1309,36 +1336,27 @@ class MSSQLManager:
         if not events_data:
             return {"inserted": 0}
 
-        table_name = table or mapping.get("table") or "dbo.MarkingEvents"
+        table_name = table or mapping.get("table") or mapping.get("target_table") or "dbo.MarkingEvents"
         sql, field_keys = self.build_event_insert_sql(mapping, table_name)
         conn = self.connect()
-        cursor = conn.cursor()
+        try:
+            cursor = conn.cursor()
 
-        inserted_count = 0
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        for ev in events_data:
-            params = []
-            for k in field_keys:
-                val = ev.get(k)
-                if val is None:
-                    if "time" in k or "date" in k or "at" in k:
-                        val = now_str
-                    elif "status" in k:
-                        val = "OK"
-                    else:
-                        val = ""
-                params.append(val)
-            try:
-                cursor.execute(sql, params)
+            inserted_count = 0
+            for ev in events_data:
+                # Do not invent timestamps or OK status when the original event omits a field.
+                cursor.execute(sql, [ev.get(key) for key in field_keys])
                 inserted_count += 1
-            except Exception as e:
-                logger.warning("Ошибка вставки события в MS SQL: %s", e)
 
-        conn.commit()
+            conn.commit()
 
-        logger.info("Выгрузка событий в MS SQL: успешно добавлено %d записей", inserted_count)
-        return {"inserted": inserted_count}
+            logger.info("Выгрузка событий в MS SQL: успешно добавлено %d записей", inserted_count)
+            return {"inserted": inserted_count}
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     @staticmethod
     def export_structure_template(filepath: str):

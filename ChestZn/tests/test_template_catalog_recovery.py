@@ -323,8 +323,9 @@ def _check(profile):
             cx = MagicMock()
             cursor = cx.cursor.return_value
             cursor.execute.return_value = cursor
-            cursor.fetchone.side_effect = [(1,), (1,), (1,)]
-            cursor.rowcount = 1
+            cursor.fetchone.side_effect = [(1,), (1,), (1,), (1,)]
+            cursor.description = [("dotmark_rows_affected",)]
+            cursor.rowcount = -1
             with patch.object(manager, "connect", return_value=cx):
                 manager.bind_supplier_template(7, "coat_actual")
             statements = [call.args for call in cursor.execute.call_args_list]
