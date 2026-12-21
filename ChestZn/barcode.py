@@ -441,7 +441,7 @@ def clear_cache():
     _PIXMAP_CACHE.clear()
 
 
-def render_datamatrix_image(code: str, size: int = 120, *, check_print_size: bool = True) -> QImage:
+def render_datamatrix_image(code: str, size: int = 120, *, check_print_size: bool = True, min_module_px: int = 1) -> QImage:
     """Build a true raster or fail; a print job must never use preview artwork."""
     target_size = max(16, int(size or 120))
     clean_code = (code or "").strip()
@@ -454,8 +454,9 @@ def render_datamatrix_image(code: str, size: int = 120, *, check_print_size: boo
         raise ValueError("Не удалось построить DataMatrix.")
     quiet = 1
     total_modules = rows + 2 * quiet
-    if check_print_size and target_size < total_modules:
-        raise ValueError("DataMatrix слишком мал для выбранного размера и разрешения. Увеличьте поле DataMatrix.")
+    if check_print_size and target_size < total_modules * min_module_px:
+        raise ValueError(f"DataMatrix слишком мал для выбранного размера и разрешения: нужно не меньше "
+                         f"{total_modules * min_module_px} точек с белыми полями. Увеличьте поле DataMatrix.")
 
     # Integer module width preserves the geometry; preview may scale down
     # but printing never discards rows or columns at low resolution.

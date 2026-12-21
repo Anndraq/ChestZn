@@ -3051,7 +3051,7 @@ class AdminWindow(QWidget):
                 if side < 16 or side > min(bounds.width(), bounds.height()):
                     raise ValueError("DataMatrix слишком мал или не помещается на этикетке с полями.")
                 if self.label_preview._demo_code:
-                    render_datamatrix_image(self.label_preview._demo_code, side)
+                    render_datamatrix_image(self.label_preview._demo_code, side, min_module_px=2 if f.get("exact_dm_size") else 1)
             except ValueError as error:
                 self.toast.show_message(str(error), "warn")
                 return False

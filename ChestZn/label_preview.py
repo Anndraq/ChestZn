@@ -35,9 +35,9 @@ def _is_light_theme() -> bool:
 
 
 try:
-    from barcode import render_datamatrix
+    from barcode import render_datamatrix_image
 except ImportError:
-    from ChestZn.barcode import render_datamatrix
+    from ChestZn.barcode import render_datamatrix_image
 
 DEFAULT_REALISTIC_CZ_CODE = (
     "010460700123456721A1B2C3D4E5F6G\x1d91EE06\x1d92dGVzdGNyeXB0b3RhaWx2ZXJ5bG9uZ3N0cmluZ2hlcmU="
@@ -107,7 +107,7 @@ class LabelPreviewWidget(QWidget):
         self.product_fields: Dict[str, str] = {}
         self.field_captions: Dict[str, str] = {}
         self._explicit_preview_lookup = False
-        self._cached_base_code: str = ""
+        self._cached_base_code = None
         self._cached_base_pixmap: Optional[QPixmap] = None
 
         self._field_rects: List[Tuple[QRect, str, int, str, str]] = []
@@ -555,20 +555,21 @@ class LabelPreviewWidget(QWidget):
         shk_val = self._current_shk or gtin_val
         return code, sn_val, gtin_val, shk_val
 
-    def _get_fast_dm_pixmap(self, target_px: int) -> QPixmap:
-        """Мгновенно возвращает QPixmap настоящего GS1 DataMatrix ECC200."""
+    def _get_fast_dm_pixmap(self, target_px: int, print_dots: int, min_module: int) -> QPixmap:
+        """Scale the validated print raster for display, not the payload or its modules."""
         code = self._resolve_active_code()
         if not code:
             return QPixmap()
-        if self._cached_base_pixmap is None or self._cached_base_code != code:
-            self._cached_base_code = code
-            self._cached_base_pixmap = render_datamatrix(code, size=360)
-
-        if self._cached_base_pixmap is None or self._cached_base_pixmap.isNull():
+        key = (code, print_dots, min_module)
+        if self._cached_base_pixmap is None or self._cached_base_code != key:
+            self._cached_base_code = key
+            try:
+                self._cached_base_pixmap = QPixmap.fromImage(render_datamatrix_image(code, size=print_dots, min_module_px=min_module))
+            except (ValueError, RuntimeError):
+                self._cached_base_pixmap = QPixmap()
+        if self._cached_base_pixmap.isNull():
             return QPixmap()
-
-        sz = max(16, int(target_px))
-        return self._cached_base_pixmap.scaled(sz, sz, Qt.KeepAspectRatio, Qt.FastTransformation)
+        return self._cached_base_pixmap.scaled(target_px, target_px, Qt.KeepAspectRatio, Qt.FastTransformation)
 
     # ------------------------------------------------------------
     # Получение параметров активной вкладки шаблона из AdminWindow
@@ -948,7 +949,8 @@ class LabelPreviewWidget(QWidget):
         self._field_rects.append((rect, tab_key, row_idx, "dataMatrix", "dm"))
         self._dm_screen_rects.append(rect)
 
-        pix = self._get_fast_dm_pixmap(ssz)
+        too_large = round(size_dots * scale) > max_dm_px + 1
+        pix = QPixmap() if too_large else self._get_fast_dm_pixmap(ssz, size_dots, 2 if f.get("exact_dm_size") else 1)
         if not pix.isNull():
             if f.get("rotation"):
                 from PySide6.QtGui import QTransform
@@ -957,7 +959,9 @@ class LabelPreviewWidget(QWidget):
         else:
             painter.setPen(QPen(QColor("#dc2626"), 1, Qt.DashLine))
             painter.drawRect(rect)
-            painter.drawText(rect, Qt.AlignCenter, "DM")
+            reason = "Код не помещается" if too_large else (
+                "Нет образца ДМ" if not self._resolve_active_code() else "Проверьте код и размер")
+            painter.drawText(rect, Qt.AlignCenter | Qt.TextWordWrap, reason)
 
         is_sel = (self._selected == (tab_key, row_idx))
         if is_sel:

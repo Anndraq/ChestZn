@@ -699,7 +699,7 @@ def render_template_section_to_qimage(
         sx = max(left_px, min(x_dots, max(left_px, right_px - ssz)))
         sy = max(top_px, min(y_dots, max(top_px, bottom_px - ssz)))
 
-        symbol = render_datamatrix_image(code, size=ssz)
+        symbol = render_datamatrix_image(code, size=ssz, min_module_px=2 if f.get("exact_dm_size") else 1)
         angle = int(f.get("rotation") or 0) % 360
         if angle:
             symbol = symbol.transformed(QTransform().rotate(angle), Qt.FastTransformation)
@@ -801,6 +801,41 @@ def build_wysiwyg_tspl_from_template(
     return header + raw + footer
 
 
+def _gdi_exact_origin(section, field_values, printable_mm):
+    """Protect both glyph boxes and the entire mark (including its quiet zone).
+
+    Hardware margins are relative to the page; GDI's viewport starts at the
+    printable origin. Never shrink a label with a user-selected physical size.
+    """
+    from PySide6.QtCore import QRectF
+    from label_text_layout import field_frame, label_size_dots, text_bounds
+    fields = section.get("fields", ())
+    if not any(f.get("rotation") or f.get("exact_dm_size") for f in fields):
+        return None
+    dpi = int(section.get("dpi") or 203)
+    w, h = float(section.get("w") or 58), float(section.get("h") or 40)
+    bounds = text_bounds(*label_size_dots(w, h, dpi), dpi)
+    # Qt/driver rounds physical geometry to the nearest device pixel.
+    tol = 12.7 / dpi
+    available = printable_mm.adjusted(-tol, -tol, tol, tol)
+    for f in fields:
+        if f.get("name") == "dataMatrix":
+            side = round(float(f.get("size") or 19) * dpi / 25.4)
+            x = max(bounds.x(), min(int(f.get("x", 16)), bounds.right() + 1 - side))
+            y = max(bounds.y(), min(int(f.get("y", 16)), bounds.bottom() + 1 - side))
+            dims = (x, y, side, side)
+        else:
+            text = _format_field_text(f, field_values)
+            if not text:
+                continue
+            dims = field_frame(text, f, bounds, dpi).rect.getRect()
+        box = QRectF(*(d * 25.4 / dpi for d in dims))
+        if not available.contains(box):
+            raise ValueError("Поля макета выходят за печатную область драйвера. "
+                             "Выберите правильный носитель или переместите поля. Масштаб не уменьшен.")
+    return printable_mm.x(), printable_mm.y()
+
+
 def _print_sections_via_windows_gdi(
     printer_name: str,
     code: str,
@@ -851,6 +886,21 @@ def _print_sections_via_windows_gdi(
             "error_code": "PRINTER_INVALID",
         }
 
+    origins = []
+    try:
+        for sec in sections:
+            sw, sh = float(sec.get("w") or w_mm), float(sec.get("h") or h_mm)
+            if len(sections) > 1:
+                qprinter.setPageSize(QPageSize(QSizeF(sw, sh), QPageSize.Millimeter, "Dotmark", QPageSize.ExactMatch))
+                qprinter.setPageMargins(qprinter.pageLayout().minimumMargins(), QPageLayout.Millimeter)
+            area = qprinter.pageLayout().paintRect(QPageLayout.Millimeter)
+            origins.append(_gdi_exact_origin(sec, field_values, area))
+        if len(sections) > 1:
+            qprinter.setPageSize(page_size)
+            qprinter.setPageMargins(layout.minimumMargins(), QPageLayout.Millimeter)
+    except (ValueError, RuntimeError) as exc:
+        return {"ok": False, "error_code": "PAGE_SIZE_ERROR", "info": str(exc)}
+
     painter = QPainter()
     if not painter.begin(qprinter):
         return {
@@ -886,6 +936,10 @@ def _print_sections_via_windows_gdi(
             if scale <= 0:
                 return {"ok": False, "uncertain": True, "info": "У принтера нет доступной области печати", "error_code": "PAGE_SIZE_ERROR"}
             draw_rect = QRectF(0, 0, phys_w * scale, phys_h * scale)
+            if origins[idx] is not None:
+                mx, my = origins[idx]
+                draw_rect = QRectF(-mx * qprinter.logicalDpiX() / 25.4, -my * qprinter.logicalDpiY() / 25.4,
+                                   phys_w, phys_h)
             painter.drawImage(draw_rect, img, QRectF(img.rect()))
     except Exception as exc:
         return {"ok": False, "uncertain": True, "info": f"Не удалось завершить задание печати: {exc}"}
