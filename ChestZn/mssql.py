@@ -284,6 +284,20 @@ class MSSQLManager:
         return cursor.fetchall()
 
 
+    @staticmethod
+    def _transaction_lock(cursor, resource):
+        """Hold the application lock through the caller's commit or rollback (SQL 2008 R2+)."""
+        row = cursor.execute("""
+            SET NOCOUNT ON;
+            IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
+            DECLARE @result int;
+            EXEC @result=sys.sp_getapplock @Resource=?, @LockMode='Exclusive',
+                 @LockOwner='Transaction', @LockTimeout=10000;
+            SELECT @result;
+        """, resource).fetchone()
+        if row is None or row[0] not in (0, 1):
+            raise RuntimeError(f"SQL Server: не удалось получить блокировку {resource}. Изменения отменены.")
+
     def import_supplier_batch(self, rows, *, title, source_name, point, rejected=0):
         """Сохраняет одну загрузку поставщика и её коды в одной транзакции."""
         from hashlib import sha256
@@ -308,14 +322,8 @@ class MSSQLManager:
         conn = self.connect()
         try:
             cursor = conn.cursor()
+            self._transaction_lock(cursor, "Dotmark.SupplierImport")
             cursor.execute("""
-                SET NOCOUNT ON;
-                IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
-                DECLARE @result int;
-                EXEC @result = sys.sp_getapplock
-                    @Resource=N'Dotmark.SupplierImport', @LockMode='Exclusive',
-                    @LockOwner='Transaction', @LockTimeout=10000;
-                IF @result < 0 THROW 50001, N'Не удалось получить блокировку импорта Dotmark.', 1;
                 IF OBJECT_ID(N'dbo.DotmarkImportBatches', N'U') IS NULL
                     CREATE TABLE dbo.DotmarkImportBatches (
                         id bigint IDENTITY PRIMARY KEY,
@@ -381,13 +389,8 @@ class MSSQLManager:
         conn = self.connect()
         try:
             cursor = conn.cursor()
+            self._transaction_lock(cursor, "Dotmark.SupplierCatalog")
             cursor.execute("""
-                IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
-                DECLARE @result int;
-                EXEC @result = sys.sp_getapplock
-                    @Resource=N'Dotmark.SupplierCatalog', @LockMode='Exclusive',
-                    @LockOwner='Transaction', @LockTimeout=10000;
-                IF @result < 0 THROW 50001, N'Не удалось получить блокировку каталога Dotmark.', 1;
                 IF OBJECT_ID(N'dbo.DotmarkSupplierCatalog', N'U') IS NULL
                     CREATE TABLE dbo.DotmarkSupplierCatalog (
                         gtin varchar(14) PRIMARY KEY, fields nvarchar(max) NOT NULL
@@ -412,6 +415,9 @@ class MSSQLManager:
                            source_name, len(records))
             conn.commit()
             return len(records)
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -486,15 +492,7 @@ class MSSQLManager:
         conn = self.connect()
         try:
             cursor = conn.cursor()
-            cursor.execute("""
-                SET NOCOUNT ON;
-                IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
-                DECLARE @result int;
-                EXEC @result = sys.sp_getapplock
-                    @Resource=N'Dotmark.PostOrders', @LockMode='Exclusive',
-                    @LockOwner='Transaction', @LockTimeout=10000;
-                IF @result < 0 THROW 50001, N'Назначение партий занято. Повторите позже.', 1;
-            """)
+            self._transaction_lock(cursor, "Dotmark.PostOrders")
             if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkImportBatches', N'U')").fetchone()[0]:
                 raise ValueError("Партия не найдена.")
             if not self._supplier_archive_enabled(cursor):
@@ -667,14 +665,8 @@ class MSSQLManager:
         conn = self.connect()
         try:
             cursor = conn.cursor()
+            self._transaction_lock(cursor, "Dotmark.PostOrders")
             cursor.execute("""
-                SET NOCOUNT ON;
-                IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
-                DECLARE @result int;
-                EXEC @result = sys.sp_getapplock
-                    @Resource=N'Dotmark.PostOrders', @LockMode='Exclusive',
-                    @LockOwner='Transaction', @LockTimeout=10000;
-                IF @result < 0 THROW 50001, N'Не удалось получить блокировку назначения партии.', 1;
                 IF OBJECT_ID(N'dbo.DotmarkPostOrders', N'U') IS NULL
                     CREATE TABLE dbo.DotmarkPostOrders (
                         node_id char(32) PRIMARY KEY, revision char(32) NOT NULL,
@@ -795,14 +787,9 @@ class MSSQLManager:
 
 
     def _ensure_code_history(self, cursor):
-        cursor.execute("""
-            IF OBJECT_ID(N'dbo.DotmarkCodeHistory', N'U') IS NULL BEGIN
-                IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
-                DECLARE @result int;
-                EXEC @result = sys.sp_getapplock
-                    @Resource=N'Dotmark.CodeHistory', @LockMode='Exclusive',
-                    @LockOwner='Transaction', @LockTimeout=10000;
-                IF @result < 0 THROW 50001, N'Не удалось подготовить журнал кодов Dotmark.', 1;
+        if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkCodeHistory', N'U')").fetchone()[0]:
+            self._transaction_lock(cursor, "Dotmark.CodeHistory")
+            cursor.execute("""
                 IF OBJECT_ID(N'dbo.DotmarkCodeHistory', N'U') IS NULL BEGIN
                     CREATE TABLE dbo.DotmarkCodeHistory (
                         node_id char(32) NOT NULL, seq bigint NOT NULL, digest binary(32) NOT NULL,
@@ -813,16 +800,10 @@ class MSSQLManager:
                     );
                     CREATE INDEX IX_DotmarkCodeHistory_Digest ON dbo.DotmarkCodeHistory(digest,is_copy,seq);
                 END;
-            END;
-        """)
+            """)
         if not cursor.execute("SELECT COL_LENGTH('dbo.DotmarkCodeHistory','barcode')").fetchone()[0]:
+            self._transaction_lock(cursor, "Dotmark.CodeHistory")
             cursor.execute("""
-                IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
-                DECLARE @result int;
-                EXEC @result = sys.sp_getapplock
-                    @Resource=N'Dotmark.CodeHistory', @LockMode='Exclusive',
-                    @LockOwner='Transaction', @LockTimeout=10000;
-                IF @result < 0 THROW 50001, N'Не удалось обновить журнал кодов Dotmark.', 1;
                 IF COL_LENGTH('dbo.DotmarkCodeHistory','barcode') IS NULL
                     ALTER TABLE dbo.DotmarkCodeHistory ADD barcode nvarchar(max) NULL;
             """)
@@ -872,6 +853,9 @@ class MSSQLManager:
             ack += self._history_ack(cursor, "DotmarkRejectedScans", node_id, rejected)
             conn.commit()
             return ack
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -886,14 +870,9 @@ class MSSQLManager:
         ).fetchall()]
 
     def _save_rejected_scans(self, cursor, node_id, pc_name, events):
-        cursor.execute("""
-            IF OBJECT_ID(N'dbo.DotmarkRejectedScans', N'U') IS NULL BEGIN
-                IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
-                DECLARE @result int;
-                EXEC @result = sys.sp_getapplock
-                    @Resource=N'Dotmark.RejectedScans', @LockMode='Exclusive',
-                    @LockOwner='Transaction', @LockTimeout=10000;
-                IF @result < 0 THROW 50001, N'Не удалось подготовить журнал сканов Dotmark.', 1;
+        if not cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkRejectedScans', N'U')").fetchone()[0]:
+            self._transaction_lock(cursor, "Dotmark.RejectedScans")
+            cursor.execute("""
                 IF OBJECT_ID(N'dbo.DotmarkRejectedScans', N'U') IS NULL BEGIN
                     CREATE TABLE dbo.DotmarkRejectedScans (
                         node_id char(32) NOT NULL, seq bigint NOT NULL,
@@ -904,8 +883,7 @@ class MSSQLManager:
                     );
                     CREATE INDEX IX_DotmarkRejectedScans_Batch ON dbo.DotmarkRejectedScans(batch_id,ts);
                 END;
-            END
-        """)
+            """)
         cursor.executemany("""
             INSERT dbo.DotmarkRejectedScans (node_id,seq,batch_id,ts,barcode,pc_name,scanner,operator_name,detail)
             SELECT ?,?,?,?,?,?,?,?,?

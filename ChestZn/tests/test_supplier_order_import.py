@@ -88,7 +88,7 @@ def exercise(profile):
         connection = Mock()
         cursor = connection.cursor.return_value
         cursor.execute.return_value = cursor
-        cursor.fetchone.side_effect = [None, (41,), (len(rows),)]
+        cursor.fetchone.side_effect = [(0,), None, (41,), (len(rows),)]
         with patch.object(manager, "connect", return_value=connection):
             result = manager.import_supplier_batch(rows, title="placeholder", source_name=source, point=point)
         assert result["added"] == len(rows)
