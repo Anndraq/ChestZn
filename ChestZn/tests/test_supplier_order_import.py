@@ -79,7 +79,7 @@ def exercise(profile):
     manager = MSSQLManager({})
     with patch.object(manager, "connect", side_effect=AssertionError("No SQL connection for mixed rows")):
         try:
-            manager.import_supplier_batch(raw_mixed, title="A", source_name="mixed.xlsx", point=point)
+            manager.import_supplier_batch(raw_mixed, title="A", source_name="mixed.xlsx")
         except MixedOrdersError:
             pass
         else:
@@ -90,10 +90,10 @@ def exercise(profile):
         cursor.execute.return_value = cursor
         cursor.fetchone.side_effect = [(0,), None, (41,), (len(rows),)]
         with patch.object(manager, "connect", return_value=connection):
-            result = manager.import_supplier_batch(rows, title="placeholder", source_name=source, point=point)
+            result = manager.import_supplier_batch(rows, title="placeholder", source_name=source)
         assert result["added"] == len(rows)
         insert = next(call for call in cursor.execute.call_args_list if "OUTPUT INSERTED.id" in call.args[0])
-        assert insert.args[2] == title, insert
+        assert insert.args[2] == title and insert.args[4] == "", insert
         connection.commit.assert_called_once()
 
     def accept_mapping(mapping):
@@ -120,6 +120,21 @@ def exercise(profile):
             dialog.btn_choose.click()
             assert dialog.btn_import.isEnabled() and dialog._order_name == "Order A"
             assert "Заказ: Order A" in dialog.summary_label.text()
+            if to_server:
+                # No point or scanner/printer assignment exists in a fresh Master profile.
+                assert dialog.point_combo is None
+                assert "только SQL Server" in dialog.summary_label.text()
+                from types import SimpleNamespace
+                sql_result = {"batch_id": 10, "added": 3, "skipped": 0}
+                with patch("sync.upload_supplier_batch", return_value=sql_result) as upload, patch(
+                    "import_codes_window.Thread",
+                    side_effect=lambda target, daemon: SimpleNamespace(start=target)
+                ), patch.object(store, "import_codes_from_file", side_effect=AssertionError("local write")):
+                    dialog.btn_import.click()
+                    upload.assert_called_once()
+                    assert "point" not in upload.call_args.kwargs
+                    assert dialog.result() == 1
+                confirms.reset_mock()
             dialog.result_log.setPlainText("Previous file summary")
             chosen = mixed
             dialog.btn_choose.click()

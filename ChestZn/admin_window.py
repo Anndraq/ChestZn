@@ -3971,7 +3971,7 @@ class AdminWindow(QWidget):
         self.pool_show_archived = QCheckBox("Показывать архив")
         self.pool_show_archived.toggled.connect(self._refresh_pool)
         layout.addWidget(self.pool_show_archived)
-        self.pool_batch_table = table(["Партия", "Файл", "Точка", "Загружена", "Всего", "Свободно", "Принято на печать"])
+        self.pool_batch_table = table(["Партия", "Файл", "Куда загружена", "Загружена", "Всего", "Свободно", "Принято на печать"])
         self.pool_batch_table.doubleClicked.connect(self._open_batch_codes)
         self.pool_batch_table.itemSelectionChanged.connect(self._update_pool_actions)
         layout.addWidget(self.pool_batch_table, 1)
@@ -4140,6 +4140,8 @@ class AdminWindow(QWidget):
         for index, row in enumerate(rows):
             for column, key in enumerate(("title", "source_name", "point", "imported_at", "total", "free", "printed")):
                 value = row[key]
+                if key == "point":
+                    value = "SQL Server" if not value else f"SQL Server · ранее: {value}"
                 if column == 0 and row.get("archived_at"):
                     value = f"{value} · Архив"
                 item = cell(value)

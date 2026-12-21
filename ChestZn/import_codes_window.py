@@ -6,10 +6,8 @@
 2. Приложение парсит его и показывает предпросмотр:
    - заказ, количество GTIN, количество кодов;
    - список GTIN с количеством.
-3. Админ выбирает точку (T-01 / T-02 / T-03).
-4. Нажимает «Импорт» — коды записываются в pool_codes
-   с assigned_point = выбранной точки.
-5. Показывается отчёт: добавлено / пропущено / ошибки.
+3. На Мастер-ПК импорт сохраняется только в SQL Server. До явного назначения кодов посту нет.
+4. У автономного локального импорта отдельное подтверждение точки.
 """
 from pathlib import Path
 from threading import Thread
@@ -87,7 +85,7 @@ class ImportCodesWindow(QDialog):
             "выберите точку и подтвердите импорт."
         )
         if self.to_server:
-            subtitle.setText("Загрузите коды маркировки или данные товаров из Excel.")
+            subtitle.setText("Сначала загрузите Excel на сервер. Чтобы выдать коды, затем выберите партию и нажмите «Назначить посту».")
         subtitle.setAlignment(Qt.AlignCenter)
         subtitle.setObjectName("caption")
         subtitle.setWordWrap(True)
@@ -122,28 +120,30 @@ class ImportCodesWindow(QDialog):
         root.addWidget(file_card)
 
         # ---------- Выбор точки ----------
-        point_card = QFrame()
-        point_card.setObjectName("card")
-        pv = QHBoxLayout(point_card)
-        pv.setContentsMargins(16, 12, 16, 12)
-        pv.setSpacing(12)
+        self.point_combo = None
+        if not self.to_server:
+            point_card = QFrame()
+            point_card.setObjectName("card")
+            pv = QHBoxLayout(point_card)
+            pv.setContentsMargins(16, 12, 16, 12)
+            pv.setSpacing(12)
 
-        pv.addWidget(QLabel("Точка (линия):"))
+            pv.addWidget(QLabel("Точка (линия):"))
 
-        self.point_combo = QComboBox()
-        self.point_combo.setMinimumWidth(240)
-        for p in self.store.points:
-            self.point_combo.addItem(
-                f"{p['id']} — {p['name']}", p["id"]
-            )
-        # По умолчанию — текущая точка
-        idx = self.point_combo.findData(self.store.current_point)
-        if idx >= 0:
-            self.point_combo.setCurrentIndex(idx)
-        pv.addWidget(self.point_combo)
+            self.point_combo = QComboBox()
+            self.point_combo.setMinimumWidth(240)
+            for p in self.store.points:
+                self.point_combo.addItem(
+                    f"{p['id']} — {p['name']}", p["id"]
+                )
+            # По умолчанию — текущая точка
+            idx = self.point_combo.findData(self.store.current_point)
+            if idx >= 0:
+                self.point_combo.setCurrentIndex(idx)
+            pv.addWidget(self.point_combo)
 
-        pv.addStretch(1)
-        root.addWidget(point_card)
+            pv.addStretch(1)
+            root.addWidget(point_card)
 
         # ---------- Сводка ----------
         self.summary_label = QLabel("Выберите файл для предпросмотра")
@@ -283,12 +283,13 @@ class ImportCodesWindow(QDialog):
             t.setItem(r, 2, _cell(info["count"], mono=True))
 
         # Сводка
-        point = self.point_combo.currentData()
+        destination = ("Назначение: только SQL Server" if self.to_server
+                       else f"Точка импорта: {self.point_combo.currentData()}")
         self.summary_label.setText(
             f"Заказ: {self._order_name}\n"
             f"GTIN: {len(gtins)}   ·   Всего кодов: {len(rows)}\n"
             f"Файл: {Path(path).name}\nПропущено при чтении: {self._rejected_rows}\n"
-            f"Точка импорта: {point}"
+            f"{destination}"
         )
 
         self.btn_import.setEnabled(True)
@@ -300,18 +301,17 @@ class ImportCodesWindow(QDialog):
         if not self._file_path or self._uploading:
             return
         if self.to_server and getattr(self, "_catalog_products", None):
-            self._upload_server(None)
+            self._upload_server()
             return
         if not self._parsed_rows:
             return
 
+        if self.to_server:
+            self._upload_server()
+            return
         point = self.point_combo.currentData()
         if not point:
             QMessageBox.warning(self, "Ошибка", "Не выбрана точка")
-            return
-
-        if self.to_server:
-            self._upload_server(point)
             return
 
         # Подтверждение
@@ -373,13 +373,13 @@ class ImportCodesWindow(QDialog):
         else:
             super().closeEvent(event)
 
-    def _upload_server(self, point):
+    def _upload_server(self):
         from sync import upload_supplier_batch
 
         products = self._catalog_products
         message = (f"Записать данные {len(products)} товаров в SQL Server?" if products else
                    f"Записать в SQL Server {len(self._parsed_rows)} кодов?\n\n"
-                   f"Партия: {self._order_name}\nТочка: {point}")
+                   f"Партия: {self._order_name}\nКоды не будут отправлены на посты.")
         reply = QMessageBox.question(
             self, "Загрузить Excel на сервер", message,
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
@@ -388,7 +388,7 @@ class ImportCodesWindow(QDialog):
             return
 
         self._uploading = True
-        for widget in (self.btn_import, self.btn_choose, self.point_combo, self.btn_cancel):
+        for widget in (self.btn_import, self.btn_choose, self.btn_cancel):
             widget.setEnabled(False)
         self.summary_label.setText("Запись данных в SQL Server…")
 
@@ -403,7 +403,7 @@ class ImportCodesWindow(QDialog):
                     return
                 result = upload_supplier_batch(
                     self.store, self._parsed_rows, title=self._order_name,
-                    source_name=Path(self._file_path).name, point=point, rejected=self._rejected_rows,
+                    source_name=Path(self._file_path).name, rejected=self._rejected_rows,
                 )
                 self.server_import_finished.emit(result, "")
             except Exception as exc:
@@ -414,7 +414,7 @@ class ImportCodesWindow(QDialog):
 
     def _on_server_import_finished(self, result, error):
         self._uploading = False
-        for widget in (self.btn_import, self.btn_choose, self.point_combo, self.btn_cancel):
+        for widget in (self.btn_import, self.btn_choose, self.btn_cancel):
             widget.setEnabled(True)
         if error:
             self.summary_label.setText("Данные не загружены в SQL Server")
@@ -434,9 +434,7 @@ class ImportCodesWindow(QDialog):
             info += "\n\nЭти коды уже есть на сервере, новой партии нет."
         if result["batch_id"] is not None:
             info += f"\nНомер партии на сервере: {result['batch_id']}"
-        if result["publish_error"]:
-            info += "\n\nПартия сохранена. Обновление списка повторит публикацию."
-            QMessageBox.warning(self, "Партия записана в SQL Server", info)
-        else:
-            QMessageBox.information(self, "Импорт завершён", info)
+        if result["added"]:
+            info += "\nДля выдачи кодов выберите партию и нажмите «Назначить посту»."
+        QMessageBox.information(self, "Импорт завершён", info)
         self.accept()

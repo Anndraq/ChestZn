@@ -14,7 +14,7 @@ class LegacyLocks(unittest.TestCase):
                 cur = conn.cursor.return_value
                 cur.execute.return_value.fetchone.return_value = reply
                 with patch.object(manager, "connect", return_value=conn), self.assertRaises(RuntimeError):
-                    manager.import_supplier_batch([record], title="Test", source_name="Test.xlsx", point="")
+                    manager.import_supplier_batch([record], title="Test", source_name="Test.xlsx")
                 conn.rollback.assert_called_once()
                 conn.commit.assert_not_called()
                 cur.execute.assert_called_once()

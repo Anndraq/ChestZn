@@ -605,38 +605,13 @@ def generate_packages_from_master_db(
 _SUPPLIER_PUBLISH_LOCK = threading.Lock()
 
 
-def publish_supplier_batches(manager, folder: Path, batch_id=None) -> None:
-    """Восстанавливает доступные пакеты из серверных партий Dotmark."""
-    with _SUPPLIER_PUBLISH_LOCK:
-        batches = manager.supplier_batches(batch_id)
-        for key, batch in batches.items():
-            path = packages_dir(folder) / f"sql_dotmark_batch_{key}.json"
-            previous = _read_json(path) or {}
-            batch["version"] = SYNC_VERSION
-            batch["direction"] = "server_via_master_to_worker"
-            for name in ("claimed_by", "claimed_at", "template_code", "template_name"):
-                if name in previous:
-                    batch[name] = previous[name]
-            if previous != batch:
-                _write_json(path, batch, enrich=False)
-
-
-def upload_supplier_batch(store, rows, *, title, source_name, point, rejected=0):
-    """Импортирует Excel на настроенный SQL Server и делает партию видимой в обмене."""
+def upload_supplier_batch(store, rows, *, title, source_name, rejected=0):
+    """Импорт на SQL Server. Выдача кодов происходит только по отдельному назначению."""
     from mssql import MSSQLManager, load_mssql_config
 
-    manager = MSSQLManager(load_mssql_config(store))
-    result = manager.import_supplier_batch(rows, title=title, source_name=source_name,
-                                           point=point, rejected=rejected)
-    result["publish_error"] = ""
-    if result["batch_id"] is not None:
-        try:
-            publish_supplier_batches(manager, get_sync_folder(store), result["batch_id"])
-        except Exception as exc:
-            log.exception("Партия сохранена в SQL Server, публикация пока не выполнена")
-            result["publish_error"] = str(exc)
-    return result
-
+    return MSSQLManager(load_mssql_config(store)).import_supplier_batch(
+        rows, title=title, source_name=source_name, rejected=rejected
+    )
 
 
 def uses_assigned_orders(store) -> bool:
@@ -862,13 +837,6 @@ def list_available_json_packages(
     ensure_layout(folder)
 
     if auto_query_server:
-        from mssql import MSSQLManager, load_mssql_config
-        config = load_mssql_config(store)
-        if config.get("server"):
-            try:
-                publish_supplier_batches(MSSQLManager(config), folder)
-            except Exception as e:
-                log.debug("Не удалось обновить партии Dotmark из SQL Server: %s", e)
         try:
             pull_packages_from_mssql_via_master(store=store, folder=folder, save_to_master_db=False)
         except Exception as e:

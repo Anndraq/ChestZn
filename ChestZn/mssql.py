@@ -298,7 +298,7 @@ class MSSQLManager:
         if row is None or row[0] not in (0, 1):
             raise RuntimeError(f"SQL Server: не удалось получить блокировку {resource}. Изменения отменены.")
 
-    def import_supplier_batch(self, rows, *, title, source_name, point, rejected=0):
+    def import_supplier_batch(self, rows, *, title, source_name, rejected=0):
         """Сохраняет одну загрузку поставщика и её коды в одной транзакции."""
         from hashlib import sha256
         from cz_import import resolve_import_order
@@ -360,7 +360,7 @@ class MSSQLManager:
 
             batch_id = cursor.execute(
                 "INSERT dbo.DotmarkImportBatches (fingerprint,title,source_name,point,rejected) "
-                "OUTPUT INSERTED.id VALUES (?,?,?,?,?)", fingerprint, title, source_name, point, rejected,
+                "OUTPUT INSERTED.id VALUES (?,?,?,?,?)", fingerprint, title, source_name, "", rejected,
             ).fetchone()[0]
             cursor.executemany(
                 "INSERT dbo.DotmarkImportCodes (digest,batch_id,code,gtin,sn,shk,label_fields,source_fields) "
@@ -685,6 +685,8 @@ class MSSQLManager:
                     );
                 IF COL_LENGTH('dbo.DotmarkCodeAllocations','allocated_at') IS NULL
                     ALTER TABLE dbo.DotmarkCodeAllocations ADD allocated_at datetime2(0) NULL, pc_name nvarchar(128) NULL;
+                IF COL_LENGTH('dbo.DotmarkCodeAllocations','point_id') IS NULL
+                    ALTER TABLE dbo.DotmarkCodeAllocations ADD point_id nvarchar(120) NULL;
             """)
             archive_condition = " AND archived_at IS NULL" if self._supplier_archive_enabled(cursor) else ""
             if not cursor.execute(
@@ -708,8 +710,8 @@ class MSSQLManager:
                 raise ValueError("У этого поста нет неиспользованных кодов в выбранной партии.")
             if candidates:
                 cursor.executemany(
-                    "INSERT dbo.DotmarkCodeAllocations (digest,node_id,allocated_at,pc_name) VALUES (?,?,SYSDATETIME(),?)",
-                    [(row.digest, node_id, pc_name[:128]) for row in candidates],
+                    "INSERT dbo.DotmarkCodeAllocations (digest,node_id,allocated_at,pc_name,point_id) VALUES (?,?,SYSDATETIME(),?,?)",
+                    [(row.digest, node_id, pc_name[:128], point_id) for row in candidates],
                 )
             if template and template.get("gtin_templates"):
                 from product_catalog import normalize_gtin
@@ -919,10 +921,15 @@ class MSSQLManager:
                     "WHERE h.digest=c.digest AND h.is_copy=0 AND h.event='queued' "
                     "AND NULLIF(h.barcode,'') IS NOT NULL ORDER BY h.ts DESC,h.node_id,h.seq DESC) observed "
                 )
-        return ("SELECT c.batch_id,c.digest,c.gtin,c.code,c.sn,b.point" + barcode_columns
+        alloc_join = ""
+        point_expr = "b.point"
+        if allocations and cursor.execute("SELECT COL_LENGTH('dbo.DotmarkCodeAllocations','point_id')").fetchone()[0]:
+            alloc_join = "LEFT JOIN dbo.DotmarkCodeAllocations ap ON ap.digest=c.digest "
+            point_expr = "COALESCE(ap.point_id,b.point)"
+        return ("SELECT c.batch_id,c.digest,c.gtin,c.code,c.sn," + point_expr + " AS point" + barcode_columns
                 + ",CASE WHEN c.printed_at IS NOT NULL THEN 'printed' "
                 + status + alloc_expr + "ELSE 'free' END state FROM dbo.DotmarkImportCodes c "
-                "JOIN dbo.DotmarkImportBatches b ON b.id=c.batch_id " + hist_join + barcode_join)
+                "JOIN dbo.DotmarkImportBatches b ON b.id=c.batch_id " + hist_join + barcode_join + alloc_join)
 
     def supplier_stock(self, *, batch_id=None, point=None, gtin=None, state=None, search=""):
         conn = self.connect()
