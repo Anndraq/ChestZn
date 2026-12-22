@@ -73,6 +73,9 @@ def _exercise():
         assert build.call_args.args[2] == values
         assert build.call_args.args[1]["fields"] == original["fields"]
 
+        # Reject a foreign layout even if the code still matches.
+        assert not printer.print_code(code, dict(saved, template_code="T2", _history_job_id="copy"))["ok"]
+        assert send.call_count == 2
         # Invalid identity or a stale original cannot slip through to transport.
         bad = deepcopy(snapshot)
         bad["code"] = "different"
@@ -96,6 +99,9 @@ def _exercise():
         for bad_job, bad_route in ((dict(job, sn="wrong"), route), (job, dict(route, template_code=""))):
             with unittest.TestCase().assertRaises(ValueError):
                 printer.legacy_history_snapshot(bad_job, bad_route)
+        conn.execute("UPDATE pool_codes SET label_fields=?", (json.dumps({"name_ru": "   "}),))
+        with unittest.TestCase().assertRaises(ValueError):
+            printer.legacy_history_snapshot(job, route)
         conn.execute("UPDATE pool_codes SET label_fields='{}'")
         conn.commit()
         with unittest.TestCase().assertRaises(ValueError):
@@ -195,7 +201,14 @@ def _integration(profile):
             assert copy["id"] == copy_id
             assert copy["operator_id"] == current_operator
             assert copy["operator"] == "Current operator" and copy["cz_code"] == code and copy["is_copy"] == 1
-            engine_mod._PrintJobTask(copy, finished).run()
+            deferred = Mock()
+            with patch.object(print_jobs, "finish", side_effect=OSError("synthetic storage failure")):
+                engine_mod._PrintJobTask(copy, finished, defer_completion=deferred).run()
+            deferred.assert_called_once()
+            assert send.call_count == 2 and print_jobs.take_next(target) is None
+            with unittest.TestCase().assertRaises(ValueError):
+                printed_history.prepare(engine, "P1", rows[0])
+            engine_mod._PrintJobTask(copy, finished, completion=deferred.call_args.args[1]).run()
             assert finished.emit.call_args.args[0]["status"] == "printed"
             assert send.call_count == 2
             assert printed_payloads[0] == printed_payloads[1], "copy no longer matches the first rendered label"
@@ -208,12 +221,59 @@ def _integration(profile):
                 assert tuple(conn.execute("SELECT COUNT(*),SUM(used),SUM(printed) FROM pool_codes").fetchone()) == (1, 1, 1)
             assert [r["id"] for r in printed_history.page("P1")[0]] == ["orig"]
             assert print_jobs.take_next(target) is None
+            with unittest.TestCase().assertRaises(ValueError):
+                printed_history.enqueue_confirmed(engine, rows[0], approved)
+            assert print_jobs.take_next(target) is None
+
+            # Same COM port, different scanner during the confirmation.
+            with db.get_conn() as conn:
+                conn.execute("UPDATE scan_events SET scanner_uid='usb:1:2:A' WHERE id='orig'")
+            port = SimpleNamespace(device="COM3", vid=1, pid=2, serial_number="A")
+            with patch("serial.tools.list_ports.comports", return_value=[port]):
+                approved = printed_history.prepare(engine, "P1", rows[0])
+                port.serial_number = "B"
+                with unittest.TestCase().assertRaises(ValueError):
+                    printed_history.enqueue_confirmed(engine, rows[0], approved)
+                port.serial_number = "A"
+                another = printed_history.enqueue_confirmed(engine, rows[0], approved)
+                pending = print_jobs.take_next(target)
+                assert pending["id"] == another
+                port.serial_number = "B"
+                error = engine_mod.WorkstationEngine._print_dispatch_error(engine, pending)
+                assert "сканер" in error
+                engine_mod._PrintJobTask(pending, finished, error).run()
+                assert print_jobs.retry(another)
+                port.serial_number = "A"
+                pending = print_jobs.take_next(target)
+                # A crash during transport must require explicit reconciliation.
+                db.close_all_connections()
+                with patch.object(print_jobs, "_process_is_running", return_value=False):
+                    print_jobs.recover_interrupted()
+                    print_jobs.recover_interrupted()
+                assert print_jobs.take_next(target) is None
+                with unittest.TestCase().assertRaises(ValueError):
+                    printed_history.prepare(engine, "P1", rows[0])
+                assert not print_jobs.retry(another)
+                assert print_jobs.finish(another, True, confirmed=True)
+                assert not print_jobs.retry(another, confirmed_not_printed=True)
+                assert send.call_count == 2
+                with db.get_conn() as conn:
+                    assert tuple(conn.execute("SELECT scans,prints,errors FROM counters").fetchone()) == (1, 1, 0)
+                    assert conn.execute("SELECT COUNT(*) FROM code_history WHERE job_id=? AND event='failed'",
+                                        (another,)).fetchone()[0] == 1
     finally:
         db.close_all_connections()
         app.quit()
 
 
 class LabelHistorySnapshot(unittest.TestCase):
+    def test_legacy_short_gtin_preserves_exact_code(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = subprocess.run([sys.executable, "-B", __file__, "--short-gtin"], cwd=ROOT,
+                                    env=dict(os.environ, APPDATA=folder, LOCALAPPDATA=folder),
+                                    capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_actual_queue_renders_original_and_one_identical_history_copy(self):
         with tempfile.TemporaryDirectory(prefix="dotmark-snapshot-integration-") as profile:
             env = dict(os.environ, APPDATA=profile, LOCALAPPDATA=profile,
@@ -234,7 +294,23 @@ class LabelHistorySnapshot(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if "--exercise" in sys.argv:
+    if "--short-gtin" in sys.argv:
+        sys.path.insert(0, str(ROOT))
+        import db
+        import printer
+        db.init_db()
+        gtin, sn = "04612345678901", "SN000001"
+        code = f"01{gtin}21{sn}"
+        with db.get_conn() as conn:
+            conn.execute("INSERT INTO scan_events(id,status,cz_code,gtin,sn,print_config) "
+                         "VALUES('old','printing',?,?,?,'{}')", (code, " " + gtin[1:] + " ", sn))
+        with unittest.TestCase().assertRaises(ValueError):
+            printer._save_label_snapshot("old", code, ("04612345678902", sn), {}, None)
+        printer._save_label_snapshot("old", code, (gtin, sn), {"code": code}, None)
+        with db.get_conn() as conn:
+            assert json.loads(conn.execute("SELECT print_config FROM scan_events").fetchone()[0])["_label_snapshot"]["code"] == code
+        db.close_all_connections()
+    elif "--exercise" in sys.argv:
         _exercise()
     elif "--integration" in sys.argv:
         _integration(Path(sys.argv[-1]).resolve())

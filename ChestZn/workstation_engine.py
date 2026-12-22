@@ -2367,6 +2367,8 @@ class WorkstationEngine(QObject):
             _, route, error = self.print_readiness(key)
         if error:
             return error
+        if config.get("_original_job_id") and not print_jobs.scanner_matches(job):
+            return "Изменился сканер исходного поста. Копия не отправлена."
         if config.get("_original_job_id") and route.get("_operator_id") != job.get("operator_id"):
             return "Оператор исходного поста изменился. Копия не отправлена."
         if print_jobs.printer_target(route) != job["printer_id"]:
@@ -2659,7 +2661,8 @@ class WorkstationEngine(QObject):
             return 0
         key, route, error = (self.print_readiness(scanner_key) if scanner_key
                              else self._print_readiness_for_target(config))
-        if error or print_jobs.printer_target(config) != print_jobs.printer_target(route):
+        if (error or print_jobs.printer_target(config) != print_jobs.printer_target(route)
+                or config.get("_operator_id", route["_operator_id"]) != route["_operator_id"]):
             return 0
         config = dict(config, **route)
         config.update(name=route.get("printer_name", ""), ip=route.get("printer_ip", ""),

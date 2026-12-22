@@ -1,7 +1,7 @@
 """The operator's completed-original tab, not a retry of a failed job."""
 from html import escape
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLabel, QMessageBox,
     QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
@@ -62,9 +62,34 @@ class PrintedHistory(QWidget):
         self.next.clicked.connect(self.next_page)
         self.table.itemSelectionChanged.connect(self.selection_changed)
         self.copy.clicked.connect(self.copy_selected)
+        self.point_timer = QTimer(self)
+        self.point_timer.setInterval(250)
+        self.point_timer.timeout.connect(self._check_point)
         self.refresh()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._check_point():
+            self.point_timer.start()
+
+    def hideEvent(self, event):
+        self.point_timer.stop()
+        super().hideEvent(event)
+
+    def _check_point(self):
+        if self.point and self.owner.store.current_point == self.point:
+            return True
+        self.point_timer.stop()
+        self.point = None
+        self.employee.blockSignals(True)
+        self.employee.clear()
+        self.employee.blockSignals(False)
+        self._failed("Точка не назначена или изменилась. Откройте историю заново.")
+        return False
+
     def refresh(self):
+        if not self._check_point():
+            return
         previous = self.employee.currentData()
         self.employee.blockSignals(True)
         try:
@@ -112,8 +137,7 @@ class PrintedHistory(QWidget):
         self.hint.setText(message)
 
     def load(self):
-        if not self.point or self.owner.store.current_point != self.point:
-            self._failed("Точка не назначена или изменилась. Откройте историю заново.")
+        if not self._check_point():
             return
         try:
             rows, self.following = history.page(self.point, self.employee.currentData(), self.cursors[-1])
@@ -147,6 +171,8 @@ class PrintedHistory(QWidget):
 
     def selection_changed(self):
         self.copy.setEnabled(False)
+        if self.point is None or not self._check_point():
+            return
         row = self.selected()
         if row is None:
             self.hint.setText("Выберите оригинал. Копии не входят в этот список."
@@ -180,6 +206,8 @@ class PrintedHistory(QWidget):
                        f"{warning}\nНовый код не будет выделен.")
             if QMessageBox.question(self, "Копия выбранной этикетки", "<p>" + escape(message).replace("\n", "<br>") + "</p>",
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            if not self._check_point():
                 return
             if self.selected() != row:
                 raise ValueError("Выбранная строка изменилась. Выберите этикетку заново.")

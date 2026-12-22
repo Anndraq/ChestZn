@@ -219,6 +219,15 @@ def _exercise(profile):
                 assert [item["sn"] for item in items] == ["57", "58", "59"]
                 assert config["printer_name"] == "Device B" and reprints.call_args.kwargs["scanner_key"] == "COM4"
                 reprints.reset_mock()
+                def switch_employee(*args):
+                    b.operator_id = login_a["id"]
+                    return QMessageBox.Yes
+                try:
+                    with patch.object(QMessageBox, "question", side_effect=switch_employee):
+                        operator._reprint_last_n(3)
+                    reprints.assert_not_called()
+                finally:
+                    b.operator_id = login_b["id"]
                 original_point = operator.store.current_point
                 def change_point(*_, **__):
                     operator.store.current_point = "OTHER"

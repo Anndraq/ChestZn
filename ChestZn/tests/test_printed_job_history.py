@@ -173,6 +173,14 @@ def _exercise(profile):
                     assert confirmation.call_args.args[-1] == QMessageBox.No, "confirmation must default to No"
                 assert persisted() == baseline
 
+                def change_row(*args):
+                    table.clearSelection()
+                    return QMessageBox.Yes
+                with patch.object(QMessageBox, "question", side_effect=change_row), patch.object(QMessageBox, "warning"):
+                    copy.click()
+                assert persisted() == baseline
+                table.selectRow(rows(table)["second-original"])
+
                 # Rebinding the source scanner during confirmation must not silently reroute the copy.
                 def change_printer(*args, **kwargs):
                     b.printer_name = "Different printer"
@@ -191,6 +199,7 @@ def _exercise(profile):
                     return QMessageBox.Yes
                 with patch.object(QMessageBox, "question", side_effect=change_point), patch.object(QMessageBox, "warning"):
                     copy.click()
+                assert table.rowCount() == combo.count() == 0 and not copy.isEnabled()
                 store.current_point = "T-01"
                 assert persisted() == baseline
 

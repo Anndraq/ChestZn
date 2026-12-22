@@ -1501,6 +1501,9 @@ class OperatorWindow(QWidget):
             self.toast.show_message("Точка изменилась. Повторите операцию.", "warn")
             return
         _, current, error = self._print_readiness(key)
+        if not error and current.get("_operator_id") != route.get("_operator_id"):
+            self.toast.show_message("Оператор поста изменился. Повторите операцию.", "warn")
+            return
         if error or print_jobs.printer_target(route) != print_jobs.printer_target(current):
             self.toast.show_message(error or "Принтер поста изменился. Повторите операцию.", "warn")
             return

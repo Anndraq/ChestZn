@@ -10,7 +10,16 @@ from tempfile import NamedTemporaryFile
 import db
 
 
-def scanner_identity(scanner_key):
+def scanner_identity(scanner_key, *, fresh=False):
+    if fresh and scanner_key.upper().startswith("COM"):
+        # During copy confirmation the discovery cache may still describe
+        # a previous device on this port. Query only serial ports.
+        from serial.tools.list_ports import comports
+        for port in comports():
+            if (port.device.upper() == scanner_key.upper() and port.serial_number
+                    and port.vid is not None and port.pid is not None):
+                return f"usb:{port.vid}:{port.pid}:{port.serial_number}"
+        return scanner_key
     if scanner_key.upper().startswith("COM"):
         from device_discovery import detect_local_scanners
         for scanner in detect_local_scanners():

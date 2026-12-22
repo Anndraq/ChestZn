@@ -416,19 +416,29 @@ def resolve_label_field_values(
 
 
 
-def is_valid_label_snapshot(snapshot, code, gtin, sn):
+def _matches_marking(identity, gtin, sn):
+    # Older pools can store the same GTIN without leading zeroes.
+    from product_catalog import normalize_gtin
+    return identity == (normalize_gtin(gtin), sn)
+
+
+def is_valid_label_snapshot(snapshot, code, gtin, sn, template_code=None):
     """A history snapshot belongs to exactly one original marking code."""
     if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
         return False
     try:
         actual = _marking_identity(code)
-        if actual != (gtin, sn) or (snapshot.get("code"), snapshot.get("gtin"), snapshot.get("sn")) != (code, gtin, sn):
+        if not _matches_marking(actual, gtin, sn):
+            return False
+        gtin = actual[0]
+        if (snapshot.get("code"), snapshot.get("gtin"), snapshot.get("sn")) != (code, gtin, sn):
             return False
         template = snapshot["template"]
         values = snapshot["fields"]
         return (
             isinstance(template, dict)
             and bool(template.get("template_code"))
+            and (not template_code or template["template_code"] == template_code)
             and isinstance(template.get("template_code"), str)
             and isinstance(template.get("template_name"), str)
             and all(math.isfinite(float(template[k])) and float(template[k]) > 0 for k in ("w", "h", "dpi"))
@@ -460,11 +470,10 @@ def _save_label_snapshot(job_id, code, identity, snapshot, previous):
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         job = conn.execute(
-            "SELECT print_config FROM scan_events WHERE id=? AND status='printing' "
-            "AND cz_code=? AND gtin=? AND sn=?",
-            (job_id, code, identity[0], identity[1]),
+            "SELECT print_config,gtin,sn FROM scan_events WHERE id=? AND status='printing' AND cz_code=?",
+            (job_id, code),
         ).fetchone()
-        if job is None:
+        if job is None or not _matches_marking(identity, job[1], job[2]):
             raise ValueError("Сохранённое задание больше не соответствует коду маркировки.")
         original = json.loads(job[0])
         if (not isinstance(original, dict) or original.get("_label_snapshot") != previous
@@ -490,13 +499,13 @@ def legacy_history_snapshot(job, config):
 
     code = job.get("cz_code")
     identity = _marking_identity(code)
-    if identity != (job.get("gtin"), job.get("sn")) or not config.get("template_code"):
+    if not _matches_marking(identity, job.get("gtin"), job.get("sn")) or not config.get("template_code"):
         raise ValueError("Нет исходного кода маркировки или шаблона.")
     with db.get_conn() as conn:
         record = conn.execute(
             "SELECT gtin,sn,label_fields FROM pool_codes WHERE code=?", (code,),
         ).fetchone()
-    if not record or tuple(record[:2]) != identity:
+    if not record or not _matches_marking(identity, record[0], record[1]):
         raise ValueError("Исходная запись товара недоступна.")
     try:
         product = json.loads(record[2]) if record[2] else {}
@@ -520,11 +529,11 @@ def legacy_history_snapshot(job, config):
         name = str(field.get("name") or "").strip().lower()
         if name == "datamatrix" or field.get("static_text"):
             continue
-        if name and fields.get(name):
+        if name and str(fields.get(name) or "").strip():
             continue
         caption = str(field.get("label") or "")
         references = [ref for _, ref, _, _ in Formatter().parse(caption) if ref is not None]
-        if not references or any(not fields.get(ref) for ref in references):
+        if not references or any(not str(fields.get(ref) or "").strip() for ref in references):
             raise ValueError("Не удалось восстановить поле этикетки из исходных данных товара.")
     printer_name = str(config.get("printer_name") or config.get("name") or "").strip()
     printer_ip = str(config.get("printer_ip") or config.get("ip") or "").strip()
@@ -1215,7 +1224,7 @@ def print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs)
         if lang not in ("windows", "zpl", "ezpl"):
             lang = "tspl"
         if previous_snapshot is not None:
-            if not is_valid_label_snapshot(previous_snapshot, code, *identity):
+            if not is_valid_label_snapshot(previous_snapshot, code, *identity, cfg.get("template_code")):
                 raise ValueError("Сохранённый снимок этикетки повреждён или относится к другому коду.")
             if cfg.get("_history_exact_copy") and previous_snapshot["language"] != lang:
                 raise ValueError("Изменился язык команд исходного принтера.")

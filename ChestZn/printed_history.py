@@ -68,7 +68,7 @@ def _active_copy(conn, source_id):
     ).fetchone()
 
 
-def prepare(engine, point, view):
+def prepare(engine, point, view, *, request_id=None):
     """Prepare the exact payload displayed/approved by the operator. Never allocate or send."""
     from printer import is_valid_label_snapshot, legacy_history_snapshot
     if not point or getattr(engine.store, "current_point", None) != point or engine._shutdown_started is not None:
@@ -82,6 +82,8 @@ def prepare(engine, point, view):
     key = str(job["scanner_id"] or "").strip().upper()
     if key in ("", "РУЧНОЙ ВВОД"):
         raise ValueError("У оригинала не указан исходный сканер. Автоматический выбор поста запрещён.")
+    if not print_jobs.scanner_matches(job):
+        raise ValueError("На исходном порту другой сканер или устройство недоступно.")
     key, route, error = engine.print_readiness(key)
     if error:
         raise ValueError(error)
@@ -97,15 +99,15 @@ def prepare(engine, point, view):
         raise ValueError("Назначьте оператора исходному сканеру.")
     legacy = "_label_snapshot" not in config
     snapshot = legacy_history_snapshot(job, config) if legacy else config["_label_snapshot"]
-    if not is_valid_label_snapshot(snapshot, job["cz_code"], job["gtin"], job["sn"]):
+    if not is_valid_label_snapshot(snapshot, job["cz_code"], job["gtin"], job["sn"], config.get("template_code")):
         raise ValueError("Не удалось проверить сохранённый макет и данные кода. Копия недоступна.")
-    return dict(job=job, point=point, key=key, target=job["printer_id"], operator_id=route["_operator_id"],
-                operator=route["_operator_name"], snapshot=snapshot, legacy=legacy)
+    return dict(request_id=request_id or uuid4().hex, job=job, point=point, key=key, target=job["printer_id"],
+                operator_id=route["_operator_id"], operator=route["_operator_name"], snapshot=snapshot, legacy=legacy)
 
 
 def enqueue_confirmed(engine, view, approved):
     """Re-read after the modal confirmation. Insert one independent copy, without modifying the original."""
-    current = prepare(engine, approved["point"], view)
+    current = prepare(engine, approved["point"], view, request_id=approved["request_id"])
     if current != approved:
         raise ValueError("С момента подтверждения изменились оператор, задание или макет. Выберите этикетку заново.")
     job = current["job"]
@@ -120,7 +122,11 @@ def enqueue_confirmed(engine, view, approved):
         if not conn.execute("SELECT 1 FROM operators WHERE active=1 AND id=? AND full_name=?",
                             (current["operator_id"], current["operator"])).fetchone():
             raise ValueError("Оператор больше не активен. Проверьте назначение поста.")
-        new_id = uuid4().hex
+        # A second callback for the same consent must not create another job,
+        # even if the first copy has already completed.
+        new_id = approved["request_id"]
+        if conn.execute("SELECT 1 FROM scan_events WHERE id=?", (new_id,)).fetchone():
+            raise ValueError("Эта копия уже зарегистрирована. Проверьте очередь.")
         conn.execute(
             "INSERT INTO scan_events (id,node_id,computer_id,scanner_id,scanner_uid,printer_id,point_id,"
             "operator,operator_id,cz_code,gtin,sn,barcode,batch_name,package_id,assignment_id,print_config,status,is_copy) "

@@ -80,6 +80,8 @@ def exercise(profile):
         job = print_jobs.take_next(target)
         assert job["id"] == jobs[1]["id"]
         print_jobs.finish(job["id"], False, "Test printer unavailable")
+        with db.get_conn() as conn:
+            assert conn.execute("SELECT errors FROM counters WHERE id=1").fetchone()[0] == 1
         assert print_jobs.retry(job["id"])
         assert print_jobs.take_next(target)["id"] == job["id"]
         assert print_jobs.finish(job["id"], True)

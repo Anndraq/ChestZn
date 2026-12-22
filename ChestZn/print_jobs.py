@@ -111,6 +111,16 @@ def local_stock_history(code):
         return events
 
 
+def scanner_matches(job):
+    """Check stable hardware IDs when available. Legacy records only have a port."""
+    uid = job.get("scanner_uid")
+    key = str(job.get("scanner_id") or "").strip().upper()
+    if not uid or uid == key:
+        return True
+    import scan_reporting
+    return scan_reporting.scanner_identity(key, fresh=True) == uid
+
+
 def printer_target(config):
     ip = str(config.get("printer_ip") or config.get("ip") or "").strip().lower()
     if ip:
@@ -217,7 +227,8 @@ def finish(job_id, success, error="", *, confirmed=False, known_unsent=False):
             if row["pallet_batch_key"]:
                 from aggregation import add_printed_product
                 add_printed_product(conn, row)
-        elif not success:
+        elif not success and (not row["is_copy"] or job_id.startswith("pallet:")):
+            # Pallet labels also use is_copy to skip product accounting.
             conn.execute("UPDATE counters SET errors = errors + 1 WHERE id = 1")
         return dict(row, status=status, error=error)
 
@@ -343,7 +354,7 @@ def recover_interrupted():
 def unfinished():
     with db.get_conn() as conn:
         return [dict(row) for row in conn.execute(
-            "SELECT id, scanner_id, printer_id, point_id, operator_id, sn, barcode, batch_name, "
+            "SELECT id, scanner_id, scanner_uid, printer_id, point_id, operator_id, sn, barcode, batch_name, "
             "print_config, status, error, retry_count "
             "FROM scan_events WHERE print_config IS NOT NULL "
             "AND status IN ('queued', 'printing', 'failed', 'uncertain') ORDER BY rowid",
