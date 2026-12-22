@@ -8,7 +8,6 @@ Dotmark (ChestZn) — PyInstaller Spec файл для сборки единог
 import os
 import sys
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_all
 
 sys.path.insert(0, SPECPATH)
 from release_build import check_environment, check_sqlcipher, version_resource
@@ -17,10 +16,9 @@ check_environment()
 check_sqlcipher()
 block_cipher = None
 
-# Сбор всех необходимых модулей и плагинов PySide6 (стили, платформы, qwindows.dll)
-pyside6_datas, pyside6_binaries, pyside6_hidden = collect_all('PySide6')
-
-# Скрытые импорты для аппаратных библиотек, шифрования и баз данных
+# Let PyInstaller's Qt hooks collect transitive Qt libraries, platform, image,
+# style and printing plugins, and translations for the modules actually used.
+# QtSvg is explicit because the QSS references SVG files without a Python import.
 hidden_imports = [
     'win32print',
     'win32api',
@@ -41,7 +39,13 @@ hidden_imports = [
     'shutil',
     'tempfile',
     'concurrent.futures',
-] + pyside6_hidden
+    'PySide6.QtCore',
+    'PySide6.QtGui',
+    'PySide6.QtWidgets',
+    'PySide6.QtNetwork',
+    'PySide6.QtPrintSupport',
+    'PySide6.QtSvg',
+]
 
 hidden_imports += ['sqlcipher3', 'sqlcipher3.dbapi2', 'cryptography']
 
@@ -60,8 +64,8 @@ for name in guide_names:
     if guide.is_file():
         asset_files.append((str(guide), 'docs'))
 
-datas = asset_files + pyside6_datas
-binaries = [] + pyside6_binaries
+datas = asset_files
+binaries = []
 
 a = Analysis(
     ['main.py'],
