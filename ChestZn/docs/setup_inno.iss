@@ -39,6 +39,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 Name: "sqlclient"; Description: "Проверить драйвер для прямого подключения к MS SQL Server"; Flags: unchecked
 
 [Files]
+Source: "dotmark-setup-header.png"; Flags: dontcopy
 Source: "{#PayloadDir}\Dotmark.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "Dotmark_Руководство_по_эксплуатации.pdf"; DestDir: "{app}\docs"; Flags: ignoreversion
@@ -70,8 +71,40 @@ const
 var
   DownloadPage: TDownloadWizardPage;
 
+procedure InitializeDotmarkHeader;
+var
+  Header: TPanel;
+  Artwork: TBitmapImage;
+  HeaderHeight, ArtworkHeight: Integer;
+begin
+  ExtractTemporaryFile('dotmark-setup-header.png');
+  Header := TPanel.Create(WizardForm);
+  Header.Parent := WizardForm;
+  Header.BevelOuter := bvNone;
+  Header.Color := $002C1D17;
+  Header.ParentBackground := False;
+
+  Artwork := TBitmapImage.Create(WizardForm);
+  Artwork.Parent := Header;
+  Artwork.PngImage.LoadFromFile(ExpandConstant('{tmp}\dotmark-setup-header.png'));
+  Artwork.Stretch := True;
+
+  { The logo and code sit in the central band. Clip only the empty margins,
+    preserving the source aspect ratio and leaving native page titles in place. }
+  HeaderHeight := (WizardForm.ClientWidth * 280) div Artwork.PngImage.Width;
+  ArtworkHeight := (WizardForm.ClientWidth * Artwork.PngImage.Height) div Artwork.PngImage.Width;
+  WizardForm.ClientHeight := WizardForm.ClientHeight + HeaderHeight;
+  WizardForm.IncTopDecHeight(WizardForm.OuterNotebook, HeaderHeight);
+
+  Header.SetBounds(0, 0, WizardForm.ClientWidth, HeaderHeight);
+  Header.Anchors := [akLeft, akTop, akRight];
+  Artwork.SetBounds(0, (HeaderHeight - ArtworkHeight) div 2, Header.Width, ArtworkHeight);
+  Artwork.Anchors := [akTop];
+end;
+
 procedure InitializeWizard;
 begin
+  InitializeDotmarkHeader;
   DownloadPage := CreateDownloadPage('Загрузка компонентов',
     'Файл будет загружен с сайта производителя.', nil);
 end;
