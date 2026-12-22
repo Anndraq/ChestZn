@@ -51,6 +51,36 @@ class OfflineHelpTests(unittest.TestCase):
         with patch.object(helpmod.webbrowser, "open", return_value=False):
             self.assertFalse(helpmod.open_url("https://example.invalid"))
 
+    def test_pdf_guide_is_copied_with_working_contents_and_readable_labels(self):
+        from PySide6.QtCore import QModelIndex
+        from PySide6.QtPdf import QPdfDocument, QPdfLinkModel
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        root = Path(__file__).resolve().parents[1]
+        name = helpmod.MANUAL_PDF
+        for manifest in (root / "ChestZn.spec", root / "docs/setup_inno.iss"):
+            self.assertIn(name, manifest.read_text(encoding="utf-8-sig"))
+        shutil.copyfile(root / "docs" / name, self.bundled / name)
+        (self.installed / "other.pdf").write_bytes(b"unrelated")
+        helpmod.ensure_docs_copied()
+        self.assertFalse((self.cache / "other.pdf").exists())
+        pdf = QPdfDocument()
+        self.addCleanup(pdf.close)
+        self.assertEqual(pdf.load(str(self.cache / name)), QPdfDocument.Error.None_)
+        self.assertEqual(pdf.pageCount(), 10)
+        links = QPdfLinkModel()
+        links.setDocument(pdf)
+        links.setPage(0)
+        app.processEvents()
+        pages = [links.data(links.index(i, 0), QPdfLinkModel.Role.Page.value)
+                 for i in range(links.rowCount(QModelIndex()))]
+        self.assertEqual(pages, list(range(1, 10)))
+        for i in pages:
+            self.assertIn(f"РАЗДЕЛ {i:02}", pdf.getAllText(i).text())
+        self.assertIn("+ Поле", " ".join(pdf.getAllText(5).text().split()))
+        self.assertIn("Повтор печати → Задания печати", " ".join(pdf.getAllText(7).text().split()))
+
     def test_first_click_before_background_copy_and_restricted_names(self):
         (self.installed / "printer.md").write_text("правки", encoding="utf-8")
         with patch.object(os, "startfile", create=True) as openfile:

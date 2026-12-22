@@ -697,15 +697,21 @@ class MSSQLManager:
                     ALTER TABLE dbo.DotmarkPostOrders ADD template_json nvarchar(max) NULL;
                 IF COL_LENGTH('dbo.DotmarkPostOrders','point_id') IS NULL
                     ALTER TABLE dbo.DotmarkPostOrders ADD point_id nvarchar(120) NULL;
+                ELSE IF COL_LENGTH('dbo.DotmarkPostOrders','point_id') BETWEEN 1 AND 239
+                    ALTER TABLE dbo.DotmarkPostOrders ALTER COLUMN point_id nvarchar(120) NULL;
                 IF OBJECT_ID(N'dbo.DotmarkCodeAllocations', N'U') IS NULL
                     CREATE TABLE dbo.DotmarkCodeAllocations (
                         digest binary(32) PRIMARY KEY REFERENCES dbo.DotmarkImportCodes(digest),
                         node_id char(32) NOT NULL
                     );
                 IF COL_LENGTH('dbo.DotmarkCodeAllocations','allocated_at') IS NULL
-                    ALTER TABLE dbo.DotmarkCodeAllocations ADD allocated_at datetime2(0) NULL, pc_name nvarchar(128) NULL;
+                    ALTER TABLE dbo.DotmarkCodeAllocations ADD allocated_at datetime2(0) NULL;
+                IF COL_LENGTH('dbo.DotmarkCodeAllocations','pc_name') IS NULL
+                    ALTER TABLE dbo.DotmarkCodeAllocations ADD pc_name nvarchar(128) NULL;
                 IF COL_LENGTH('dbo.DotmarkCodeAllocations','point_id') IS NULL
                     ALTER TABLE dbo.DotmarkCodeAllocations ADD point_id nvarchar(120) NULL;
+                ELSE IF COL_LENGTH('dbo.DotmarkCodeAllocations','point_id') BETWEEN 1 AND 239
+                    ALTER TABLE dbo.DotmarkCodeAllocations ALTER COLUMN point_id nvarchar(120) NULL;
             """)
             archive_condition = " AND archived_at IS NULL" if self._supplier_archive_enabled(cursor) else ""
             if not cursor.execute(
@@ -825,14 +831,16 @@ class MSSQLManager:
         needs = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkCodeHistory','barcode'), "
                                "COL_LENGTH('dbo.DotmarkCodeHistory','operator_id'), "
                                "COL_LENGTH('dbo.DotmarkCodeHistory','point')").fetchone()
-        if not needs[0] or not needs[1] or (needs[2] or 0) < 240:
+        if not all(needs) or 0 < needs[2] < 240:
             self._transaction_lock(cursor, "Dotmark.CodeHistory")
             cursor.execute("""
                 IF COL_LENGTH('dbo.DotmarkCodeHistory','barcode') IS NULL
                     ALTER TABLE dbo.DotmarkCodeHistory ADD barcode nvarchar(max) NULL;
                 IF COL_LENGTH('dbo.DotmarkCodeHistory','operator_id') IS NULL
                     ALTER TABLE dbo.DotmarkCodeHistory ADD operator_id bigint NULL;
-                IF COL_LENGTH('dbo.DotmarkCodeHistory','point') < 240
+                IF COL_LENGTH('dbo.DotmarkCodeHistory','point') IS NULL
+                    ALTER TABLE dbo.DotmarkCodeHistory ADD point nvarchar(120) NULL;
+                ELSE IF COL_LENGTH('dbo.DotmarkCodeHistory','point') BETWEEN 1 AND 239
                     ALTER TABLE dbo.DotmarkCodeHistory ALTER COLUMN point nvarchar(120) NULL;
             """)
 
@@ -919,11 +927,13 @@ class MSSQLManager:
         known = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkRejectedScans','point'), "
                                "COL_LENGTH('dbo.DotmarkRejectedScans','printer'), "
                                "COL_LENGTH('dbo.DotmarkRejectedScans','operator_id')").fetchone()
-        if not all(known):
+        if not all(known) or 0 < known[0] < 240:
             self._transaction_lock(cursor, "Dotmark.RejectedScans")
             cursor.execute("""
                 IF COL_LENGTH('dbo.DotmarkRejectedScans','point') IS NULL
                     ALTER TABLE dbo.DotmarkRejectedScans ADD point nvarchar(120) NULL;
+                ELSE IF COL_LENGTH('dbo.DotmarkRejectedScans','point') BETWEEN 1 AND 239
+                    ALTER TABLE dbo.DotmarkRejectedScans ALTER COLUMN point nvarchar(120) NULL;
                 IF COL_LENGTH('dbo.DotmarkRejectedScans','printer') IS NULL
                     ALTER TABLE dbo.DotmarkRejectedScans ADD printer nvarchar(256) NULL;
                 IF COL_LENGTH('dbo.DotmarkRejectedScans','operator_id') IS NULL
@@ -1056,7 +1066,8 @@ class MSSQLManager:
             if cur.execute("SELECT OBJECT_ID(N'dbo.DotmarkCodeHistory',N'U')").fetchone()[0]:
                 operator_id = "h.operator_id" if has_column("DotmarkCodeHistory","operator_id") else "NULL"
                 barcode = "h.barcode" if has_column("DotmarkCodeHistory","barcode") else "NULL"
-                parts.append(f"""SELECT h.seq,h.ts,h.node_id,h.pc_name,h.point,h.scanner,h.printer,h.operator_name AS operator,
+                point = "h.point" if has_column("DotmarkCodeHistory","point") else "NULL AS point"
+                parts.append(f"""SELECT h.seq,h.ts,h.node_id,h.pc_name,{point},h.scanner,h.printer,h.operator_name AS operator,
                             {operator_id} AS operator_id,b.title AS batch,c.gtin,c.sn,{barcode} AS barcode,
                             h.event,h.status,h.is_copy,h.detail
                      FROM dbo.DotmarkCodeHistory h LEFT JOIN dbo.DotmarkImportCodes c ON c.digest=h.digest
@@ -1105,8 +1116,10 @@ class MSSQLManager:
                 columns = [col[0] for col in cursor.description]
                 scans.extend(dict(zip(columns, row)) for row in rows)
             if cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkRejectedScans', N'U')").fetchone()[0]:
+                has_printer = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkRejectedScans','printer')").fetchone()[0]
+                printer = "printer" if has_printer else "NULL AS printer"
                 rows = cursor.execute(
-                    "SELECT ts,barcode AS shk,NULL AS sn,pc_name,scanner,NULL AS printer,"
+                    f"SELECT ts,barcode AS shk,NULL AS sn,pc_name,scanner,{printer},"
                     "operator_name AS operator,'rejected' AS state,detail "
                     "FROM dbo.DotmarkRejectedScans WHERE batch_id=?", batch_id,
                 )
@@ -1138,22 +1151,26 @@ class MSSQLManager:
                 "SELECT OBJECT_ID(N'dbo.DotmarkCodeAllocations', N'U')"
             ).fetchone()[0]
             if has_allocations:
-                if cursor.execute(
-                    "SELECT COL_LENGTH('dbo.DotmarkCodeAllocations','allocated_at')"
-                ).fetchone()[0]:
-                    allocated = cursor.execute(
-                        "SELECT node_id,allocated_at,pc_name FROM dbo.DotmarkCodeAllocations WHERE digest=?", digest
-                    ).fetchone()
-                    if allocated:
-                        result.append(dict(event="allocated",ts=allocated.allocated_at,
-                                           pc_name=allocated.pc_name or allocated.node_id))
-                else:
-                    allocated = cursor.execute("SELECT node_id FROM dbo.DotmarkCodeAllocations WHERE digest=?",digest).fetchone()
-                    if allocated:
-                        result.append(dict(event="allocated",pc_name=allocated.node_id))
+                lengths = cursor.execute(
+                    "SELECT COL_LENGTH('dbo.DotmarkCodeAllocations','allocated_at'), "
+                    "COL_LENGTH('dbo.DotmarkCodeAllocations','pc_name'), "
+                    "COL_LENGTH('dbo.DotmarkCodeAllocations','point_id')"
+                ).fetchone()
+                projection = ", ".join(
+                    name if length else f"NULL AS {name}"
+                    for name, length in zip(("allocated_at", "pc_name", "point_id"), lengths)
+                )
+                allocated = cursor.execute(
+                    f"SELECT node_id,{projection} FROM dbo.DotmarkCodeAllocations WHERE digest=?", digest
+                ).fetchone()
+                if allocated:
+                    result.append(dict(event="allocated", ts=allocated.allocated_at, point=allocated.point_id,
+                                       pc_name=allocated.pc_name or allocated.node_id))
             if cursor.execute("SELECT OBJECT_ID(N'dbo.DotmarkCodeHistory', N'U')").fetchone()[0]:
+                has_point = cursor.execute("SELECT COL_LENGTH('dbo.DotmarkCodeHistory','point')").fetchone()[0]
+                point = "point" if has_point else "NULL AS point"
                 rows = cursor.execute(
-                    "SELECT ts,event,point,pc_name,scanner,printer,operator_name AS operator,detail,is_copy "
+                    f"SELECT ts,event,{point},pc_name,scanner,printer,operator_name AS operator,detail,is_copy "
                     "FROM dbo.DotmarkCodeHistory WHERE digest=? ORDER BY seq",digest,
                 )
                 columns = [col[0] for col in cursor.description]

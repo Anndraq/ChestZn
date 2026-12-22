@@ -10,6 +10,74 @@ from unittest.mock import patch
 
 
 class ProductionReportTests(unittest.TestCase):
+    def test_missing_server_data_and_legacy_jobs_are_not_zero_totals(self):
+        import production_report as report
+        from production_report_ui import PrintReportDialog
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        dialog = PrintReportDialog(None, "Master", can_server=lambda: True)
+        self.addCleanup(dialog.close)
+        start, end = datetime(2026, 1, 7, 8), datetime(2026, 1, 7, 16)
+        dialog.finish(dialog.generation, ("sql", start, end, []), "")
+        self.assertIn("синхронизац", dialog.status.text())
+        self.assertNotIn("Событий: 0", dialog.status.text())
+        self.assertFalse(dialog.save.isEnabled())
+        self.assertIsNone(dialog.snapshot)
+
+        legacy = dict(event="legacy", status="printed", is_copy=0, point="Склад")
+        dialog.source.setCurrentIndex(0)
+        dialog.finish(dialog.generation, ("local", start, end, [legacy]), "")
+        self.assertEqual(dialog.details.rowCount(), 1)
+        self.assertEqual(dialog.summary.rowCount(), 0)
+        self.assertEqual(report.grouped([legacy]), [])
+
+    def test_two_posts_shift_filters_and_csv_match_both_tabs(self):
+        import production_report as report
+        from production_report_ui import PrintReportDialog
+        from PySide6.QtWidgets import QApplication, QFileDialog
+
+        app = QApplication.instance() or QApplication([])
+        dialog = PrintReportDialog(None, "Master", can_server=lambda: True)
+        self.addCleanup(dialog.close)
+        start, end = datetime(2026, 1, 7, 20), datetime(2026, 1, 8, 8)
+        rows = []
+        for point, node in (("Точка А", "a"), ("Точка Б", "b")):
+            for event, status in (("queued", "queued"), ("failed", "failed"), ("retry", "queued"),
+                                  ("uncertain", "uncertain"), ("printed", "printed")):
+                rows.append(dict(point=point, node_id=node, pc_name=node, operator="Иван", operator_id=1,
+                                 scanner="S", printer="P", ts=start, event=event, status=status, is_copy=0))
+        dialog.finish(dialog.generation, ("sql", start, end, rows), "")
+        self.assertEqual(dialog.summary.rowCount(), 2)
+        for group in report.grouped(rows):
+            self.assertEqual([group[key] for key in report.METRICS], [1, 1, 0, 1, 1, 1, 0, 0])
+
+        def select(key, index):
+            dialog.selectors[key].setCurrentIndex(index)
+
+        select("point", 2)
+        self.assertEqual(dialog.visible_rows, rows[5:])
+        select("operator", 1)
+        self.assertEqual(dialog.visible_rows, [])
+        select("operator", 2)
+        self.assertEqual(dialog.visible_rows, rows[5:])
+        select("status", dialog.selectors["status"].findData("uncertain"))
+        self.assertEqual(dialog.visible_rows, [rows[8]])
+
+        def cells(table):
+            return [[table.item(i, j).text() for j in range(table.columnCount())]
+                    for i in range(table.rowCount())]
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "shift.csv"
+            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(path), "")):
+                dialog.save.click()
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                lines = list(csv.reader(stream, delimiter=";"))
+        self.assertEqual(lines[5:lines.index([])], cells(dialog.summary))
+        self.assertEqual(lines[lines.index(list(report.DETAIL_LABELS)) + 1:], cells(dialog.details))
+        self.assertIn("Точка: Точка Б", lines[2])
+
     def test_journal_preview_filter_and_csv_are_one_snapshot(self):
         import db
         import production_report as r
@@ -37,6 +105,14 @@ class ProductionReportTests(unittest.TestCase):
         start,end=datetime(2008,1,1,8),datetime(2008,1,1,9)
         with patch.object(db,"get_conn",return_value=conn),patch.object(db,"get_node_id",return_value="worker1"):
             data=r.local_events(start,end,"Pskov")
+            for seq, time in enumerate(("07:59:59", "08:00:00", "08:59:59", "09:00:00"), start=10):
+                conn.execute("INSERT INTO code_history(seq,ts,job_id,event,status,is_copy) VALUES (?,?,?,'printed','printed',0)",
+                             (seq, "2008-01-01 " + time, "boundary"))
+            shift = r.local_events(start, end, "Pskov")
+            self.assertEqual([row["seq"] for row in shift if row["event"] == "printed" and not row["is_copy"]],
+                             [12, 11])
+            following = r.local_events(end, datetime(2008, 1, 1, 10), "Pskov")
+            self.assertEqual([row["seq"] for row in following if row["event"] == "printed"], [13])
         self.assertEqual(len(data),9)
         dialog=PrintReportDialog(None,"Pskov"); self.addCleanup(dialog.close)
         dialog.finish(dialog.generation,("local",start,end,data),"")

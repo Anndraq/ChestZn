@@ -118,6 +118,10 @@ class PrintReportDialog(QDialog):
         if error:
             self.status.setText(error);return
         source,start,end,self.rows=payload
+        if source == "sql" and not self.rows:
+            self.status.setText("За этот период с рабочих ПК нет полученных событий. "
+                                "Проверьте синхронизацию или откройте локальную историю на нужном ПК.")
+            return
         self.snapshot=(start,end,report.SERVER if source=="sql" else report.LOCAL)
         for key,_ in self.FIELDS:
             field=self.selectors[key];field.blockSignals(True)

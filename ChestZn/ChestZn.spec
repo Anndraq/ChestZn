@@ -51,7 +51,10 @@ for asset in ('app.ico', 'logo.png', 'brand_header.png', 'installer_banner.png')
         asset_files.append((asset, '.'))
 
 # Embed only operator-facing manuals, never developer audits or local data.
-guide_names = ('README.md', 'requirements.md', 'install-gs.md', 'admin.md', 'operator.md', 'printer.md', 'problems.md', 'database.md', 'backup.md', 'network-upgrade.md')
+guide_names = (
+    'README.md', 'requirements.md', 'install-gs.md', 'admin.md', 'operator.md', 'printer.md',
+    'problems.md', 'database.md', 'backup.md', 'network-upgrade.md', 'Dotmark_Руководство_по_эксплуатации.pdf',
+)
 for name in guide_names:
     guide = Path('docs') / name
     if guide.is_file():

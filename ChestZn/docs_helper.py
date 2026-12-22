@@ -13,6 +13,7 @@ from pathlib import Path, PureWindowsPath
 # ---------- Пути ----------
 APP_DIR  = Path(os.environ.get("APPDATA", Path.home())) / "ChestZn"
 DOCS_DIR = APP_DIR / "docs"
+MANUAL_PDF = "Dotmark_Руководство_по_эксплуатации.pdf"
 
 
 def _project_docs_dirs():
@@ -28,7 +29,7 @@ def _project_docs_dirs():
 def _guide_name(name: str) -> bool:
     p = PureWindowsPath(name)
     return (bool(name) and p.name == name and ":" not in name
-            and p.suffix.lower() in {".md", ".txt"}
+            and (p.suffix.lower() in {".md", ".txt"} or name.casefold() == MANUAL_PDF.casefold())
             and name.lower() != "requirements.txt" and not name.startswith("."))
 
 
@@ -75,7 +76,7 @@ def _copy_guide(src: Path, data: bytes) -> Path:
 
 
 def ensure_docs_copied():
-    """Copy text guides only; preserve user notes and never ship build tools as help."""
+    """Copy text guides and the manual, preserving user notes."""
     for candidates in _guides().values():
         guide = _read_guide(candidates)
         if guide is None:
@@ -105,7 +106,7 @@ def open_doc(name: str) -> bool:
         os.startfile(str(path))
         return True
     except OSError as e:
-        if getattr(e, "winerror", None) == 1155 and os.environ.get("SystemRoot"):
+        if path.suffix.lower() != ".pdf" and getattr(e, "winerror", None) == 1155 and os.environ.get("SystemRoot"):
             notepad = Path(os.environ["SystemRoot"]) / "System32" / "notepad.exe"
             try:
                 subprocess.Popen([str(notepad), str(path)])

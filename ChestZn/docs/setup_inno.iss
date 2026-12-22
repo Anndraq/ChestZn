@@ -41,6 +41,7 @@ Name: "sqlclient"; Description: "Проверить драйвер для пря
 [Files]
 Source: "{#PayloadDir}\Dotmark.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "Dotmark_Руководство_по_эксплуатации.pdf"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "requirements.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "install-gs.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "admin.md"; DestDir: "{app}\docs"; Flags: ignoreversion
