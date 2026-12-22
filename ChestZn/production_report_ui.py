@@ -2,12 +2,108 @@
 from functools import partial
 from threading import Thread
 
-from PySide6.QtCore import QDate, QDateTime, QTime, Qt, Signal
+from PySide6.QtCore import QDate, QDateTime, QEvent, QTime, Qt, Signal, QTimer
+from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (QComboBox, QDateTimeEdit, QDialog, QFileDialog, QGridLayout,
     QHBoxLayout, QLabel, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QAbstractItemView, QHeaderView)
 
 import production_report as report
+
+
+# Compact, multi-line screen headings; CSV retains the full original labels.
+SCREEN_HEADERS = {
+    "node_id": "ID ПК", "operator": "Оператор", "operator_id": "ID\nоператора",
+    "ts": "Время\nсобытия", "batch": "Заказ", "sn": "Серийный\nномер",
+    "accepted": "Принято\nориг.", "confirmed": "Ориг.\nподтв.\nвручную",
+    "uncertain": "Неопред.\nсобытия", "retries": "Попытки\nповтора",
+    "copies": "Принято\nкопий", "copy_confirmed": "Копии\nподтв.\nвручную",
+    "detail": "Детали",
+}
+COLUMN_WEIGHTS = {"ts": 3, "point": 2, "pc_name": 2, "operator": 3,
+                  "scanner": 2, "printer": 2, "batch": 3, "gtin": 2,
+                  "sn": 3, "barcode": 2, "event": 3, "status": 2, "detail": 4}
+
+
+class ReportTable(QTableWidget):
+    """Keep headings legible and fit all columns when the viewport permits."""
+    def __init__(self):
+        super().__init__()
+        self._keys = ()
+        self._fit_pending = False
+        header = self.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Fixed)
+        header.setSectionsMovable(False)
+        header.setStretchLastSection(False)
+        header.setMinimumSectionSize(30)
+        header.setDefaultAlignment(Qt.AlignCenter)
+        header.setTextElideMode(Qt.ElideNone)
+        # Keep the global palette, but give this dense report tighter spacing.
+        header.setStyleSheet("QHeaderView::section { padding: 4px 3px; }")
+        self.setStyleSheet("QTableView::item { padding: 3px 4px; }")
+        self.setTextElideMode(Qt.ElideRight)
+        self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.setWordWrap(False)
+
+    def set_columns(self, headers, keys):
+        self._keys = tuple(keys)
+        self.setColumnCount(len(keys))
+        self.setHorizontalHeaderLabels(
+            [SCREEN_HEADERS.get(key, label) for key, label in zip(keys, headers)])
+        for i, label in enumerate(headers):
+            self.horizontalHeaderItem(i).setToolTip(label)
+        self.schedule_fit()
+
+    def schedule_fit(self):
+        if self._fit_pending:
+            return
+        self._fit_pending = True
+        QTimer.singleShot(0, self, self.fit_columns)
+
+    def fit_columns(self):
+        self._fit_pending = False
+        if not self._keys:
+            return
+        header = self.horizontalHeader()
+        font = header.font()
+        font.setBold(True)
+        fm = QFontMetrics(font)
+        labels = [self.horizontalHeaderItem(i).text().splitlines()
+                  for i in range(self.columnCount())]
+        # The section has 3 px padding per side; allow room for style and DPI.
+        minimums = [max(30, max(fm.horizontalAdvance(line) for line in lines) + 12)
+                    for lines in labels]
+        header.setFixedHeight(max(map(len, labels)) * fm.lineSpacing() + 12)
+        spare = max(0, self.viewport().width() - sum(minimums))
+        # Prefer full timestamps and names before filling less important ID/metric columns.
+        # If the window is too narrow, headings still take priority over cell contents.
+        preferred = {"ts": QFontMetrics(self.font()).horizontalAdvance("2026-12-22 10:25:14") + 12,
+                     "operator": fm.horizontalAdvance("Иванов Иван") + 12,
+                     "point": fm.horizontalAdvance("Склад 1") + 12}
+        for key in ("ts", "operator", "point"):
+            if key in self._keys:
+                i = self._keys.index(key)
+                extra = min(spare, max(0, preferred[key] - minimums[i]))
+                minimums[i] += extra
+                spare -= extra
+        weights = [COLUMN_WEIGHTS.get(k, 1) for k in self._keys]
+        total = sum(weights)
+        used = 0
+        for i, (minimum, weight) in enumerate(zip(minimums, weights)):
+            allocation = spare * weight // total if i != len(weights) - 1 else spare - used
+            used += allocation
+            header.resizeSection(i, minimum + allocation)
+        # On unusually narrow windows scroll instead of clipping a heading.
+
+    def viewportEvent(self, event):
+        result = super().viewportEvent(event)
+        if event.type() == QEvent.Resize and hasattr(self, "_keys"):
+            self.schedule_fit()
+        return result
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.schedule_fit()
 
 
 class PrintReportDialog(QDialog):
@@ -22,7 +118,9 @@ class PrintReportDialog(QDialog):
         self.rows = []; self.visible_rows = []; self.snapshot = None; self.page = self.generation = 0
         self.setWindowTitle("История и отчёт по печати"); self.resize(1080,680)
         layout = QVBoxLayout(self)
-        self.source = QComboBox(); self.source.addItem("Этот ПК (локальная история)","local")
+        self.source = QComboBox(); self.source.setMinimumContentsLength(14)
+        self.source.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.source.addItem("Этот ПК (локальная история)","local")
         if can_server():
             self.source.addItem("SQL Server (назначенные партии всех рабочих ПК)","sql")
             self.source.setCurrentIndex(1)
@@ -37,7 +135,9 @@ class PrintReportDialog(QDialog):
         layout.addLayout(top);layout.addWidget(self.source_note)
         self.selectors = {}; grid=QGridLayout()
         for i,(key,caption) in enumerate(self.FIELDS):
-            field=QComboBox(); field.addItem("Все",None); field.setMinimumContentsLength(6); self.selectors[key]=field
+            field=QComboBox(); field.addItem("Все",None); field.setMinimumContentsLength(6)
+            field.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            self.selectors[key]=field
             r,c=divmod(i,4);grid.addWidget(QLabel(caption),r,c*2); grid.addWidget(field,r,c*2+1)
             field.currentIndexChanged.connect(self.apply)
         layout.addLayout(grid)
@@ -58,16 +158,16 @@ class PrintReportDialog(QDialog):
         self.invalidate()
 
     def _table(self):
-        tab=QTableWidget();tab.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tab=ReportTable();tab.setEditTriggers(QAbstractItemView.NoEditTriggers)
         tab.setSelectionBehavior(QAbstractItemView.SelectRows);tab.setAlternatingRowColors(True)
-        tab.verticalHeader().hide();tab.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        tab.verticalHeader().hide()
         return tab
 
     @staticmethod
     def fill(table, headers, keys, data):
         table.setUpdatesEnabled(False)
         try:
-            table.setColumnCount(len(keys));table.setHorizontalHeaderLabels(headers);table.setRowCount(len(data))
+            table.set_columns(headers,keys);table.setRowCount(len(data))
             for n,item in enumerate(data):
                 for j,key in enumerate(keys):
                     text=str(report.pretty(key,item.get(key)));cell=QTableWidgetItem(text);cell.setToolTip(text);table.setItem(n,j,cell)

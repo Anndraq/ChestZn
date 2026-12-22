@@ -10,6 +10,58 @@ from unittest.mock import patch
 
 
 class ProductionReportTests(unittest.TestCase):
+    def test_report_auto_columns_fit_and_retain_full_captions(self):
+        import production_report as report
+        from production_report_ui import PrintReportDialog
+        from PySide6.QtGui import QFontMetrics
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication, QHeaderView
+        app = QApplication.instance() or QApplication([])
+        dialog = PrintReportDialog(None, "Master")
+        self.addCleanup(dialog.close)
+        start, end = datetime(2026, 1, 7, 8), datetime(2026, 1, 7, 16)
+        row = dict(event="printed", status="printed", is_copy=0,
+                   point="Длинное название точки " * 10, operator="Иванов",
+                   node_id="long-id-" * 20, ts=start, detail="Описание " * 30)
+        dialog.finish(dialog.generation, ("local", start, end, [row]), "")
+        dialog.show()
+        for width in (1080, 1366, 1920, 1080):
+            dialog.resize(width, 680)
+            for index, (table, labels) in enumerate((
+                    (dialog.summary, (*report.GROUP_LABELS, *report.METRIC_LABELS)),
+                    (dialog.details, report.DETAIL_LABELS))):
+                dialog.tabs.setCurrentIndex(index)
+                app.processEvents()
+                table.fit_columns()
+                app.processEvents()
+                header = table.horizontalHeader()
+                font = header.font()
+                font.setBold(True)
+                metrics = QFontMetrics(font)
+                minimum = 0
+                for i, label in enumerate(labels):
+                    item = table.horizontalHeaderItem(i)
+                    self.assertEqual(item.toolTip(), label)
+                    self.assertEqual(header.sectionResizeMode(i), QHeaderView.Fixed)
+                    required = max(30, max(metrics.horizontalAdvance(line)
+                                           for line in item.text().splitlines()) + 12)
+                    minimum += required
+                    self.assertGreaterEqual(table.columnWidth(i), required)
+                    self.assertGreaterEqual(header.height(),
+                                            len(item.text().splitlines()) * metrics.lineSpacing())
+                self.assertFalse(header.sectionsMovable())
+                boundary = header.sectionViewportPosition(1) - 1
+                before = [header.sectionSize(i) for i in range(header.count())]
+                QTest.mousePress(header.viewport(), Qt.LeftButton, pos=QPoint(boundary, header.height() // 2))
+                QTest.mouseMove(header.viewport(), QPoint(boundary + 35, header.height() // 2))
+                QTest.mouseRelease(header.viewport(), Qt.LeftButton, pos=QPoint(boundary + 35, header.height() // 2))
+                self.assertEqual(before, [header.sectionSize(i) for i in range(header.count())])
+                self.assertEqual(header.length(), max(minimum, table.viewport().width()))
+                self.assertEqual(table.item(0, 0 if index == 0 else 1).toolTip(), row["point"])
+        dialog.close()
+        app.processEvents()
+
     def test_missing_server_data_and_legacy_jobs_are_not_zero_totals(self):
         import production_report as report
         from production_report_ui import PrintReportDialog
