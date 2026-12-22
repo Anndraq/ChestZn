@@ -43,6 +43,12 @@ def _resolve_app_icon() -> QIcon:
     return QIcon()
 
 
+def _create_admin_window(store):
+    from admin_window import AdminWindow
+
+    return AdminWindow(store)
+
+
 class MainWindow(QMainWindow):
     point_display_ready = Signal()
 
@@ -490,9 +496,7 @@ class MainWindow(QMainWindow):
         """Создаёт AdminWindow при первом входе администратора, не нагружая старт приложения."""
         if self.admin is not None:
             return
-        from admin_window import AdminWindow
-
-        self.admin = AdminWindow(self.store)
+        self.admin = _create_admin_window(self.store)
         self.tabs.blockSignals(True)
         idx = self.tabs.indexOf(self._admin_placeholder)
         if idx != -1:

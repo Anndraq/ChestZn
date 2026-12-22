@@ -64,7 +64,7 @@ def _exercise(profile):
             (main.MainWindow, "poll_devices_status", lambda self: None),
             (main.MainWindow, "_publish_heartbeat_async", lambda self: None),
             (main, "OperatorWindow", lambda store: _open_operator(store, guards)),
-            (main, "AdminWindow", forbidden),
+            (main, "_create_admin_window", forbidden),
             (main, "LoginWindow", forbidden),
         ):
             guards.enter_context(patch.object(obj, attr, stub))
@@ -77,6 +77,7 @@ def _exercise(profile):
         assert styles.get_current_theme(force_reload=True) == "dark"
         app.setStyleSheet(styles.get_qss())
         window = main.MainWindow(store=store)
+        assert "admin_window" not in sys.modules
         op = window.operator
         toast = window.toast
 
