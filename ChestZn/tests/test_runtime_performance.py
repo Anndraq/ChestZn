@@ -80,6 +80,20 @@ def exercise(profile):
     reported = local_events(datetime(2026,1,1),datetime(2026,1,2),"TEST")
     assert [row["event"] for row in reported] == ["printed","rejected","legacy"], reported
 
+    # Old profiles predate the export marker. Opening one must add the
+    # column before indexing it, without dropping or duplicating jobs.
+    with db.get_conn() as conn:
+        conn.execute("DROP INDEX idx_scan_events_export")
+        conn.execute("ALTER TABLE scan_events DROP COLUMN exported_at")
+    db.close_all_connections()
+    for _ in range(2):
+        db.init_db(force=True)
+        with db.get_conn() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM scan_events WHERE exported_at IS NULL").fetchone()[0] == 6
+            assert conn.execute("PRAGMA index_info(idx_scan_events_export)").fetchone()[2] == "exported_at"
+            assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert local_events(datetime(2026,1,1),datetime(2026,1,2),"TEST") == reported
+
     # Exercise the real application tab insertion function without opening
     # external devices, network services, or a production profile.
     from types import SimpleNamespace

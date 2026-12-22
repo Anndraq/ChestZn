@@ -349,7 +349,6 @@ CREATE TABLE IF NOT EXISTS pallet_contents (
 CREATE INDEX IF NOT EXISTS idx_pallet_contents_code ON pallet_contents(pallet_code);
 CREATE INDEX IF NOT EXISTS idx_scan_events_scanner ON scan_events(scanner_id);
 CREATE INDEX IF NOT EXISTS idx_scan_events_synced  ON scan_events(synced_at);
-CREATE INDEX IF NOT EXISTS idx_scan_events_export  ON scan_events(exported_at);
 CREATE INDEX IF NOT EXISTS idx_scan_events_point   ON scan_events(point_id);
 
 CREATE TABLE IF NOT EXISTS sync_applied (
