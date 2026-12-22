@@ -23,6 +23,7 @@ import re
 import json
 import socket
 import logging
+import math
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -412,6 +413,129 @@ def resolve_label_field_values(
     if record and record[0]:
         fields.update(json.loads(record[0]))
     return label_field_values(gtin=gtin, sn=sn, shk=shk, product_fields=fields, defaults=cfg)
+
+
+
+def is_valid_label_snapshot(snapshot, code, gtin, sn):
+    """A history snapshot belongs to exactly one original marking code."""
+    if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
+        return False
+    try:
+        actual = _marking_identity(code)
+        if actual != (gtin, sn) or (snapshot.get("code"), snapshot.get("gtin"), snapshot.get("sn")) != (code, gtin, sn):
+            return False
+        template = snapshot["template"]
+        values = snapshot["fields"]
+        return (
+            isinstance(template, dict)
+            and bool(template.get("template_code"))
+            and isinstance(template.get("template_code"), str)
+            and isinstance(template.get("template_name"), str)
+            and all(math.isfinite(float(template[k])) and float(template[k]) > 0 for k in ("w", "h", "dpi"))
+            and isinstance(template.get("fields"), list)
+            and bool(template["fields"])
+            and all(isinstance(f, dict) and isinstance(f.get("name"), str) for f in template["fields"])
+            and isinstance(values, dict)
+            and all(isinstance(k, str) and isinstance(v, str) for k, v in values.items())
+            and (values.get("gtin"), values.get("sn"), values.get("serial")) == (gtin, sn, sn)
+            and snapshot.get("language") in ("windows", "zpl", "tspl", "ezpl")
+            and isinstance(snapshot.get("wysiwyg_bitmap"), bool)
+        )
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return False
+
+
+def _label_snapshot(code, identity, template, fields, language, bitmap):
+    return {
+        "version": 1, "code": code, "gtin": identity[0], "sn": identity[1],
+        "template": template, "fields": fields, "language": language,
+        "wysiwyg_bitmap": bitmap,
+    }
+
+
+def _save_label_snapshot(job_id, code, identity, snapshot, previous):
+    """Durably capture the label before transport; never modify a stale job."""
+    import db
+
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        job = conn.execute(
+            "SELECT print_config FROM scan_events WHERE id=? AND status='printing' "
+            "AND cz_code=? AND gtin=? AND sn=?",
+            (job_id, code, identity[0], identity[1]),
+        ).fetchone()
+        if job is None:
+            raise ValueError("Сохранённое задание больше не соответствует коду маркировки.")
+        original = json.loads(job[0])
+        if (not isinstance(original, dict) or original.get("_label_snapshot") != previous
+                or original.get("group_label")):
+            raise ValueError("Сохранённое задание изменилось перед печатью.")
+        conn.execute(
+            "UPDATE scan_events SET print_config=json_set(print_config,'$._label_snapshot',json(?)) WHERE id=?",
+            (json.dumps(snapshot, ensure_ascii=False, allow_nan=False), job_id),
+        )
+
+
+def legacy_history_snapshot(job, config):
+    """Conservatively reconstruct from the stored code, order fields and explicit template.
+
+    The original layout was not archived in older releases. A caller must disclose
+    that reconstruction uses today's saved layout, not claim pixel-for-pixel identity.
+    Never look up current catalogue fields or borrow an active order.
+    """
+    import db
+    from datetime import datetime
+    from string import Formatter
+    from label_text_layout import label_field_values
+
+    code = job.get("cz_code")
+    identity = _marking_identity(code)
+    if identity != (job.get("gtin"), job.get("sn")) or not config.get("template_code"):
+        raise ValueError("Нет исходного кода маркировки или шаблона.")
+    with db.get_conn() as conn:
+        record = conn.execute(
+            "SELECT gtin,sn,label_fields FROM pool_codes WHERE code=?", (code,),
+        ).fetchone()
+    if not record or tuple(record[:2]) != identity:
+        raise ValueError("Исходная запись товара недоступна.")
+    try:
+        product = json.loads(record[2]) if record[2] else {}
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Повреждены сохранённые данные товара.") from exc
+    if not isinstance(product, dict):
+        raise ValueError("Повреждены сохранённые данные товара.")
+    template = get_active_template_spec(gtin=identity[0], template_code=config["template_code"])
+    if template.get("template_code") != config["template_code"]:
+        raise ValueError("Исходный шаблон не найден.")
+    # The original print time, not today's date.
+    try:
+        stamp = datetime.fromisoformat(str(job["printed_at"]))
+    except (ValueError, TypeError) as exc:
+        raise ValueError("У старого задания не записано корректное время печати.") from exc
+    barcode = config.get("barcode") or config.get("shk") or job.get("barcode") or ""
+    defaults = {k: v for k, v in config.items() if not k.startswith("_")}
+    fields = label_field_values(gtin=identity[0], sn=identity[1], shk=barcode,
+                                product_fields=product, defaults=defaults, now=stamp)
+    for field in template["fields"]:
+        name = str(field.get("name") or "").strip().lower()
+        if name == "datamatrix" or field.get("static_text"):
+            continue
+        if name and fields.get(name):
+            continue
+        caption = str(field.get("label") or "")
+        references = [ref for _, ref, _, _ in Formatter().parse(caption) if ref is not None]
+        if not references or any(not fields.get(ref) for ref in references):
+            raise ValueError("Не удалось восстановить поле этикетки из исходных данных товара.")
+    printer_name = str(config.get("printer_name") or config.get("name") or "").strip()
+    printer_ip = str(config.get("printer_ip") or config.get("ip") or "").strip()
+    language = _configured_language(config, printer_name, printer_ip)
+    bitmap = bool(config.get("wysiwyg_bitmap", True)) or any(
+        field.get("rotation") or field.get("exact_dm_size") for field in template["fields"]
+    )
+    snapshot = _label_snapshot(code, identity, template, fields, language, bitmap)
+    if not is_valid_label_snapshot(snapshot, code, *identity):
+        raise ValueError("Невозможно безопасно восстановить исходную этикетку.")
+    return snapshot
 
 
 def _format_field_text(f: Dict[str, Any], field_values: Dict[str, str]) -> str:
@@ -1086,20 +1210,37 @@ def print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs)
 
     try:
         # 1. Подготавливаем значения полей этикетки (GTIN, SN, ШК, Наименование товара)
-        field_values = resolve_label_field_values(code, cfg, identity=identity)
-        gtin_val = field_values.get("gtin", "")
-
-        # 2. Загружаем активный шаблон этикетки из БД
-        tpl_spec = get_active_template_spec(gtin=gtin_val, store=cfg.get("_store"), template_code=str(cfg.get("template_code") or ""))
+        previous_snapshot = cfg.get("_label_snapshot")
+        lang = _configured_language(cfg, pr_name, pr_ip)
+        if lang not in ("windows", "zpl", "ezpl"):
+            lang = "tspl"
+        if previous_snapshot is not None:
+            if not is_valid_label_snapshot(previous_snapshot, code, *identity):
+                raise ValueError("Сохранённый снимок этикетки повреждён или относится к другому коду.")
+            if cfg.get("_history_exact_copy") and previous_snapshot["language"] != lang:
+                raise ValueError("Изменился язык команд исходного принтера.")
+            field_values = previous_snapshot["fields"]
+            tpl_spec = previous_snapshot["template"]
+            use_wysiwyg = previous_snapshot["wysiwyg_bitmap"]
+        else:
+            field_values = resolve_label_field_values(
+                code, {k: v for k, v in cfg.items() if not k.startswith("_history_")}, identity=identity,
+            )
+            gtin_val = field_values.get("gtin", "")
+            tpl_spec = get_active_template_spec(gtin=gtin_val, store=cfg.get("_store"), template_code=str(cfg.get("template_code") or ""))
+            use_wysiwyg = bool(cfg.get("wysiwyg_bitmap", True)) or any(
+                field.get("rotation") or field.get("exact_dm_size") for field in tpl_spec["fields"]
+            )
         primary_section = {
-            "w": tpl_spec["w"],
-            "h": tpl_spec["h"],
-            "dpi": tpl_spec["dpi"],
-            "fields": tpl_spec["fields"],
+            "w": tpl_spec["w"], "h": tpl_spec["h"], "dpi": tpl_spec["dpi"], "fields": tpl_spec["fields"],
         }
         sections = [primary_section]
         copies = max(1, int(cfg.get("copies") or 1))
-        lang = _configured_language(cfg, pr_name, pr_ip)
+        if cfg.get("_history_job_id"):
+            snapshot = _label_snapshot(code, identity, tpl_spec, field_values, lang, use_wysiwyg)
+            if not is_valid_label_snapshot(snapshot, code, *identity):
+                raise ValueError("Не удалось сохранить точные данные этикетки.")
+            _save_label_snapshot(cfg["_history_job_id"], code, identity, snapshot, previous_snapshot)
 
         # 3. Если выбран режим Windows-драйвера (или auto определил GDI-принтер) и печать локальная:
         #    рендерим макет 1-в-1 как в LabelPreviewWidget и отправляем через QPrinter
@@ -1119,9 +1260,6 @@ def print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs)
 
         # 4. Для термопринтеров в режимах ZPL / TSPL / EZPL формируем команды принтера:
         #    для ZPL и TSPL по умолчанию используем WYSIWYG-битмап 1-в-1 (гарантирует кириллицу и точные отступы)
-        use_wysiwyg = bool(cfg.get("wysiwyg_bitmap", True)) or any(
-            field.get("rotation") or field.get("exact_dm_size") for sec in sections for field in sec["fields"]
-        )
         payload_parts: List[bytes] = []
         for sec in sections:
             if lang == "zpl":

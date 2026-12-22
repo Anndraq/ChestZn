@@ -1020,6 +1020,8 @@ def _migrate_schema(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_scan_events_report_ts "
                  "ON scan_events(COALESCE(printed_at, scanned_at)) "
                  "WHERE print_config IS NOT NULL OR status = 'rejected'")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_printed_history_page ON scan_events("
+                 "point_id,node_id,COALESCE(printed_at,scanned_at),id) WHERE status='printed' AND is_copy=0")
     snapshot_columns = {r[1] for r in conn.execute("PRAGMA table_info(scanner_shift_snapshots)")}
     for column in ("operator_rows_json", "operator_since", "operator_snapshot_at"):
         if column not in snapshot_columns:

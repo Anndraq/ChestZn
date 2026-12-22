@@ -343,7 +343,7 @@ def recover_interrupted():
 def unfinished():
     with db.get_conn() as conn:
         return [dict(row) for row in conn.execute(
-            "SELECT id, scanner_id, printer_id, point_id, sn, barcode, batch_name, "
+            "SELECT id, scanner_id, printer_id, point_id, operator_id, sn, barcode, batch_name, "
             "print_config, status, error, retry_count "
             "FROM scan_events WHERE print_config IS NOT NULL "
             "AND status IN ('queued', 'printing', 'failed', 'uncertain') ORDER BY rowid",

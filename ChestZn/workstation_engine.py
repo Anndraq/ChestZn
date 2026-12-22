@@ -1572,7 +1572,7 @@ def install_global_print_router(config_path: str = "devices_config.json"):
 
     def routed_print_code(code: str, cfg: Optional[Dict[str, Any]] = None, *args, **kwargs):
         cfg_copy = dict(cfg or {})
-        code_str = str(code or "").strip()
+        code_str = str(code or "") if cfg_copy.get("_verified_cz_code") else str(code or "").strip()
 
         is_admin_test = (_ADMIN_TEST_PRINT_MARKER in code_str) or bool(cfg_copy.get("_is_test_print"))
         already_verified_cz = bool(cfg_copy.pop("_verified_cz_code", False))
@@ -1951,6 +1951,8 @@ class _PrintJobTask(QRunnable):
                 send_started = True
                 result = print_pallet_label(job["cz_code"], config)
             else:
+                config["_history_job_id"] = job["id"]
+                config["_history_exact_copy"] = bool(config.get("_original_job_id"))
                 send_started = True
                 result = print_code(job["cz_code"], config)
             uncertain = bool(result.get("uncertain"))
@@ -2365,6 +2367,8 @@ class WorkstationEngine(QObject):
             _, route, error = self.print_readiness(key)
         if error:
             return error
+        if config.get("_original_job_id") and route.get("_operator_id") != job.get("operator_id"):
+            return "Оператор исходного поста изменился. Копия не отправлена."
         if print_jobs.printer_target(route) != job["printer_id"]:
             return "Принтер поста изменился. Старое задание не отправлено на другой принтер."
         return ""

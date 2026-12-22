@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QPushButton, QFrame, QTableWidget, QTableWidgetItem, QStyledItemDelegate,
     QHeaderView, QAbstractItemView, QMenu, QProgressBar,
     QDialog, QMessageBox, QApplication, QSizePolicy,
-    QGridLayout, QComboBox, QScrollArea, QStyle
+    QGridLayout, QComboBox, QScrollArea, QStyle, QTabWidget
 )
 from PySide6.QtCore import Qt, QTimer, Slot, QSize, Signal, QRect
 from PySide6.QtGui import QFont, QColor, QBrush, QAction, QCursor
@@ -1515,8 +1515,12 @@ class OperatorWindow(QWidget):
             return
         dialog = QDialog(self)
         dialog.setWindowTitle("Задания печати")
-        dialog.resize(980, 420)
-        layout = QVBoxLayout(dialog)
+        dialog.resize(1050, 480)
+        outer = QVBoxLayout(dialog)
+        tabs = QTabWidget()
+        outer.addWidget(tabs)
+        queue_tab = QWidget()
+        layout = QVBoxLayout(queue_tab)
         hint = QLabel("Если этикетка не вышла, сначала проверьте очередь и сам принтер. Для ошибки "
                       "повторите выбранное задание с тем же кодом; если этикетка уже вышла, подтвердите печать.")
         hint.setWordWrap(True)
@@ -1527,6 +1531,7 @@ class OperatorWindow(QWidget):
         retry_hint.hide()
         layout.addWidget(retry_hint)
         jobs_table = QTableWidget(0, 7)
+        jobs_table.setObjectName("unfinishedJobs")
         jobs_table.setHorizontalHeaderLabels(["Сканер", "Принтер", "Партия", "ШК товара", "Серийный номер", "Статус", "Сообщение"])
         jobs_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         jobs_table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -1539,7 +1544,7 @@ class OperatorWindow(QWidget):
         confirm = QPushButton("Этикетка уже напечатана")
         reroute = QPushButton("Перенести на новый принтер")
         close = QPushButton("Закрыть")
-        for button in (refresh, retry, confirm, reroute, close):
+        for button in (refresh, retry, confirm, reroute):
             actions.addWidget(button)
         layout.addLayout(actions)
         jobs = []
@@ -1672,6 +1677,13 @@ class OperatorWindow(QWidget):
             retry_hint.setText(error)
             retry_hint.setVisible(bool(error))
 
+        from printed_history_ui import PrintedHistory
+        tabs.addTab(PrintedHistory(self), "Напечатанные этикетки")
+        tabs.addTab(queue_tab, "Очередь и ошибки")
+        bottom = QHBoxLayout()
+        bottom.addStretch()
+        bottom.addWidget(close)
+        outer.addLayout(bottom)
         refresh.clicked.connect(refresh_jobs)
         close.clicked.connect(dialog.reject)
         retry.clicked.connect(retry_selected)

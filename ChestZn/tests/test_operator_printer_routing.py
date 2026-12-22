@@ -365,7 +365,7 @@ def verify_retry(window, pair, operator, print_jobs, QDialog, QMessageBox, QPush
     replay = Mock(return_value=True)
 
     def inspect(dialog):
-        grid = dialog.findChild(QTableWidget)
+        grid = dialog.findChild(QTableWidget, "unfinishedJobs")
         buttons = {b.text(): b for b in dialog.findChildren(QPushButton)}
         retry = buttons["Повторить выбранное"]
         pair.operator_id = 0
@@ -412,7 +412,7 @@ def verify_retry(window, pair, operator, print_jobs, QDialog, QMessageBox, QPush
     replacement = {"printer_name": "Device C"}
 
     def inspect_transfer(dialog):
-        grid = dialog.findChild(QTableWidget)
+        grid = dialog.findChild(QTableWidget, "unfinishedJobs")
         buttons = {b.text(): b for b in dialog.findChildren(QPushButton)}
         move = buttons["Перенести на новый принтер"]
         grid.selectRow(0)
