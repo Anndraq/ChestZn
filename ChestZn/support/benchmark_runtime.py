@@ -116,7 +116,14 @@ def probe(profile, app_root, n):
             dialog.invalidate()
             dialog.finish(dialog.generation,("local",*period[:2],expected*25),"")
         result["report_ui_25000"] = measure(report_fixture,3)
-        result["report_filter_25000"] = measure(dialog.apply,5)
+        result["report_unfiltered_25000"] = measure(dialog.apply,5)
+        point=dialog.selectors["point"]
+        assert point.count()>1
+        point.setCurrentIndex(1)
+        expected_count=sum(row.get("point")==point.currentData() for row in expected)*25
+        assert expected_count and len(dialog.visible_rows)==expected_count
+        result["report_filtered_25000"] = measure(dialog.apply,5)
+        assert len(dialog.visible_rows)==expected_count
         dialog.close()
         app.processEvents()
         db.close_all_connections()
