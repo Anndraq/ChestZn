@@ -6,23 +6,44 @@ from PySide6.QtCore import QDate, QDateTime, QEvent, QTime, Qt, Signal, QTimer
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (QComboBox, QDateTimeEdit, QDialog, QFileDialog, QGridLayout,
     QHBoxLayout, QLabel, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget,
-    QVBoxLayout, QAbstractItemView, QHeaderView)
+    QVBoxLayout, QAbstractItemView, QHeaderView, QStyleOptionViewItem, QStyledItemDelegate)
 
 import production_report as report
 
 
 # Compact, multi-line screen headings; CSV retains the full original labels.
 SCREEN_HEADERS = {
-    "node_id": "ID ПК", "operator": "Оператор", "operator_id": "ID\nоператора",
+    "node_id": "ID ПК", "operator": "Оператор\nпри событии", "operator_id": "ID оператора\nна ПК",
     "ts": "Время\nсобытия", "batch": "Заказ", "sn": "Серийный\nномер",
-    "accepted": "Принято\nориг.", "confirmed": "Ориг.\nподтв.\nвручную",
-    "uncertain": "Неопред.\nсобытия", "retries": "Попытки\nповтора",
-    "copies": "Принято\nкопий", "copy_confirmed": "Копии\nподтв.\nвручную",
-    "detail": "Детали",
+    "accepted": "Принято\nоригиналов", "confirmed": "Подтверждено\nвручную\n(ориг.)",
+    "uncertain": "События\nнеопреде-\nлённости", "retries": "Попытки\nповтора",
+    "copies": "Принято\nкопий", "copy_confirmed": "Подтверждено\nкопий\nвручную",
+    "detail": "Подроб-\nности",
 }
 COLUMN_WEIGHTS = {"ts": 3, "point": 2, "pc_name": 2, "operator": 3,
                   "scanner": 2, "printer": 2, "batch": 3, "gtin": 2,
                   "sn": 3, "barcode": 2, "event": 3, "status": 2, "detail": 4}
+
+
+class ReportCellDelegate(QStyledItemDelegate):
+    def __init__(self, table):
+        super().__init__(table)
+        self.table = table
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        keys = self.table._keys
+        if index.column() >= len(keys):
+            return
+        key = keys[index.column()]
+        if key == "ts":
+            # Keep the ISO date and exact time visible on two lines when needed.
+            text = option.text
+            if len(text) >= 19 and text[10] in (" ", "T"):
+                option.text = text[:10] + "\n" + text[11:]
+            option.features |= QStyleOptionViewItem.WrapText
+        elif key == "operator":
+            option.features |= QStyleOptionViewItem.WrapText
 
 
 class ReportTable(QTableWidget):
@@ -39,11 +60,12 @@ class ReportTable(QTableWidget):
         header.setDefaultAlignment(Qt.AlignCenter)
         header.setTextElideMode(Qt.ElideNone)
         # Keep the global palette, but give this dense report tighter spacing.
-        header.setStyleSheet("QHeaderView::section { padding: 4px 3px; }")
+        header.setStyleSheet("QHeaderView { font-size: 12px; } ""QHeaderView::section { font-size: 12px; padding: 4px 2px; }")
         self.setStyleSheet("QTableView::item { padding: 3px 4px; }")
         self.setTextElideMode(Qt.ElideRight)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.setWordWrap(False)
+        self.setItemDelegate(ReportCellDelegate(self))
 
     def set_columns(self, headers, keys):
         self._keys = tuple(keys)
@@ -67,17 +89,26 @@ class ReportTable(QTableWidget):
         header = self.horizontalHeader()
         font = header.font()
         font.setBold(True)
+        font.setPixelSize(12)
         fm = QFontMetrics(font)
         labels = [self.horizontalHeaderItem(i).text().splitlines()
                   for i in range(self.columnCount())]
-        # The section has 3 px padding per side; allow room for style and DPI.
-        minimums = [max(30, max(fm.horizontalAdvance(line) for line in lines) + 12)
+        # The section has 2 px padding per side; allow extra space for style and DPI.
+        minimums = [max(30, max(fm.horizontalAdvance(line) for line in lines) + 8)
                     for lines in labels]
+        cell_metrics = QFontMetrics(self.font())
+        if "ts" in self._keys:
+            i = self._keys.index("ts")
+            minimums[i] = max(minimums[i],
+                              cell_metrics.horizontalAdvance("2026-12-22") + 26)
+        # Two lines for date/time and staff names. Other cells remain single-line
+        # with their full data in the tooltip, so long encoded IDs cannot bloat rows.
+        self.verticalHeader().setDefaultSectionSize(2 * cell_metrics.lineSpacing() + 10)
         header.setFixedHeight(max(map(len, labels)) * fm.lineSpacing() + 12)
         spare = max(0, self.viewport().width() - sum(minimums))
         # Prefer full timestamps and names before filling less important ID/metric columns.
         # If the window is too narrow, headings still take priority over cell contents.
-        preferred = {"ts": QFontMetrics(self.font()).horizontalAdvance("2026-12-22 10:25:14") + 12,
+        preferred = {"ts": cell_metrics.horizontalAdvance("2026-12-22") + 26,
                      "operator": fm.horizontalAdvance("Иванов Иван") + 12,
                      "point": fm.horizontalAdvance("Склад 1") + 12}
         for key in ("ts", "operator", "point"):

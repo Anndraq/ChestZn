@@ -16,7 +16,7 @@ class ProductionReportTests(unittest.TestCase):
         from PySide6.QtGui import QFontMetrics
         from PySide6.QtCore import QPoint, Qt
         from PySide6.QtTest import QTest
-        from PySide6.QtWidgets import QApplication, QHeaderView
+        from PySide6.QtWidgets import QApplication, QHeaderView, QStyleOptionViewItem
         app = QApplication.instance() or QApplication([])
         dialog = PrintReportDialog(None, "Master")
         self.addCleanup(dialog.close)
@@ -38,6 +38,7 @@ class ProductionReportTests(unittest.TestCase):
                 header = table.horizontalHeader()
                 font = header.font()
                 font.setBold(True)
+                font.setPixelSize(12)
                 metrics = QFontMetrics(font)
                 minimum = 0
                 for i, label in enumerate(labels):
@@ -45,7 +46,9 @@ class ProductionReportTests(unittest.TestCase):
                     self.assertEqual(item.toolTip(), label)
                     self.assertEqual(header.sectionResizeMode(i), QHeaderView.Fixed)
                     required = max(30, max(metrics.horizontalAdvance(line)
-                                           for line in item.text().splitlines()) + 12)
+                                           for line in item.text().splitlines()) + 8)
+                    if index == 1 and i == 0:
+                        required = max(required, QFontMetrics(table.font()).horizontalAdvance("2026-12-22") + 26)
                     minimum += required
                     self.assertGreaterEqual(table.columnWidth(i), required)
                     self.assertGreaterEqual(header.height(),
@@ -59,6 +62,12 @@ class ProductionReportTests(unittest.TestCase):
                 self.assertEqual(before, [header.sectionSize(i) for i in range(header.count())])
                 self.assertEqual(header.length(), max(minimum, table.viewport().width()))
                 self.assertEqual(table.item(0, 0 if index == 0 else 1).toolTip(), row["point"])
+                if index == 1:
+                    self.assertEqual(table.item(0, 0).text(), report.pretty("ts", start))
+                    opt = QStyleOptionViewItem()
+                    table.itemDelegate().initStyleOption(opt, table.model().index(0, 0))
+                    self.assertEqual(opt.text, "2026-01-07\n08:00:00")
+                    self.assertGreaterEqual(table.columnWidth(0), QFontMetrics(table.font()).horizontalAdvance("2026-01-07") + 26)
         dialog.close()
         app.processEvents()
 
