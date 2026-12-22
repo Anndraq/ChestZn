@@ -90,13 +90,12 @@ def check_editor_geometry(win, app, select_server_sample):
 
 
 def run_screen(scenario, profile):
-    # QApplication outlives its windows in the release main() as well.
-    global app, win
     assert profile == Path(os.environ['APPDATA']).resolve()
     assert profile == Path(os.environ['LOCALAPPDATA']).resolve()
     sys.path.insert(0, str(ROOT))
-    from PySide6.QtCore import QTimer
+    from PySide6.QtCore import QCoreApplication, QEvent, QTimer
     from PySide6.QtWidgets import QApplication, QMessageBox
+    from shiboken6 import isValid
 
     issues, real_io, calls = [], [], []
 
@@ -108,8 +107,8 @@ def run_screen(scenario, profile):
         traceback.print_exception(kind, value, tb)
         issues.append(str(value))
 
-    sys.excepthook = qt_error
     with ExitStack() as guards:
+        guards.enter_context(patch.object(sys, 'excepthook', qt_error))
         for method in ('connect', 'connect_ex', 'bind', 'sendto'):
             guards.enter_context(patch.object(socket.socket, method, forbid))
         guards.enter_context(patch.object(socket, 'getaddrinfo', forbid))
@@ -165,6 +164,7 @@ def run_screen(scenario, profile):
                            'sn': 'QA001', 'label_fields': {'name_ru': 'QA'}}]))
         app = QApplication([])
         store = Store()
+        guards.callback(db.close_all_connections)
         if scenario not in ('unconfigured', 'fresh-install'):
             # Leave connection state untouched on the fresh profile; put a
             # synthetic, non-resolvable address only in the other test profiles.
@@ -175,6 +175,28 @@ def run_screen(scenario, profile):
         if scenario != 'fresh-install':
             assert store.create_template('qa-local', 'QA local layout', template)['ok']
         win = AdminWindow(store)
+
+        def dispose_window():
+            # close() hides a QWidget; it does not normally destroy it. Drain
+            # pending catalog work while the GUI and I/O guards are still alive.
+            release_old_query.set()
+            closed = win.close()
+            assert closed and not win.isVisible()
+            deadline = time.monotonic() + 6
+            while True:
+                app.processEvents()
+                workers = [t for t in threading.enumerate() if t.name == 'dotmark-template-catalog']
+                if not workers:
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError('catalog workers did not stop')
+                for worker in workers:
+                    worker.join(.01)
+            win.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            assert not isValid(win), 'test window has not been destroyed'
+
+        guards.callback(dispose_window)
         win._dashboard_metrics_timer.stop()
         win.resize(1300, 850)
         win.show()
@@ -185,7 +207,8 @@ def run_screen(scenario, profile):
         else:
             assert win.tpl_list.rowCount() == 0
         ticks = []
-        timer = QTimer()
+        timer = QTimer(win)
+        guards.callback(timer.stop)
         timer.timeout.connect(lambda: ticks.append(1))
         timer.start(15)
 
@@ -234,11 +257,8 @@ def run_screen(scenario, profile):
         assert bool(calls) == (scenario not in ('unconfigured', 'fresh-install'))
         if scenario not in ('fresh-install', 'geometry'):
             assert store.get_template('qa-local')['config'] == template
-        win.close()
-        app.processEvents()
-        assert not win.isVisible() and not issues
-        timer.stop()
-        print('PASS', scenario, flush=True)
+    assert not issues and not real_io, (issues, real_io)
+    print('PASS', scenario, flush=True)
 
 
 class TemplateConnectivity(unittest.TestCase):
@@ -251,17 +271,11 @@ class TemplateConnectivity(unittest.TestCase):
                                        env=env, cwd=temp, capture_output=True, timeout=35,
                                        encoding='utf-8', errors='replace')
                 self.assertEqual(child.returncode, 0, child.stdout + '\n' + child.stderr[-4000:])
+                self.assertIn(f'PASS {scenario}', child.stdout.splitlines())
 
 
 if __name__ == '__main__':
     if len(sys.argv) == 4 and sys.argv[1] == '--scenario':
-        try:
-            run_screen(sys.argv[2], Path(sys.argv[3]).resolve())
-        except BaseException:
-            traceback.print_exc()
-            sys.stderr.flush()
-            os._exit(1)
-        # Qt native wrappers share GUI ownership. The process boundary keeps
-        # each scenario independent; shutdown behavior has its own test suite.
-        os._exit(0)
-    unittest.main()
+        run_screen(sys.argv[2], Path(sys.argv[3]).resolve())
+    else:
+        unittest.main()
