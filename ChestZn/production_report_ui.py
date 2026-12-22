@@ -123,6 +123,7 @@ class PrintReportDialog(QDialog):
                                 "Проверьте синхронизацию или откройте локальную историю на нужном ПК.")
             return
         self.snapshot=(start,end,report.SERVER if source=="sql" else report.LOCAL)
+        node_names={item.get("node_id"):str(item.get("pc_name") or "ПК") for item in self.rows}
         for key,_ in self.FIELDS:
             field=self.selectors[key];field.blockSignals(True)
             def display(value):
@@ -132,7 +133,6 @@ class PrintReportDialog(QDialog):
                 if key=="node_id":
                     return (node_names.get(value) or "Имя не записано")+" · "+str(value or "ID не указан")
                 return str(report.pretty(key,value))
-            node_names={item.get("node_id"):str(item.get("pc_name") or "ПК") for item in self.rows}
             vals={self.keyvalue(row,key) for row in self.rows}
             for val in sorted(vals,key=display): field.addItem(display(val),val)
             field.blockSignals(False)
@@ -146,8 +146,13 @@ class PrintReportDialog(QDialog):
     def apply(self,*_):
         if not self.snapshot:return
         self.page=0
-        self.visible_rows=[row for row in self.rows if all(field.currentIndex()==0 or self.keyvalue(row,key)==field.currentData()
-                           for key,field in self.selectors.items())]
+        # Read Qt selections once, not once per event. Filtering a large
+        # snapshot should only do ordinary Python comparisons.
+        active = [(key, field.currentData()) for key, field in self.selectors.items()
+                  if field.currentIndex() != 0]
+        self.visible_rows = ([row for row in self.rows
+                              if all(self.keyvalue(row, key) == value for key, value in active)]
+                             if active else list(self.rows))
         groups=report.grouped(self.visible_rows)
         self._groups=groups
         self.redraw()

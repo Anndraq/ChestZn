@@ -4,7 +4,7 @@ import os
 import json
 from pathlib import Path
 from html import escape
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QFrame, QMessageBox, QPushButton
@@ -21,7 +21,8 @@ from banner import WarningBanner
 
 from store import Store
 from operator_window import OperatorWindow
-from admin_window import AdminWindow
+if TYPE_CHECKING:
+    from admin_window import AdminWindow
 from styles import get_qss, get_current_theme, set_current_theme, set_state
 from toast import Toast
 from login_window import LoginWindow
@@ -489,6 +490,8 @@ class MainWindow(QMainWindow):
         """Создаёт AdminWindow при первом входе администратора, не нагружая старт приложения."""
         if self.admin is not None:
             return
+        from admin_window import AdminWindow
+
         self.admin = AdminWindow(self.store)
         self.tabs.blockSignals(True)
         idx = self.tabs.indexOf(self._admin_placeholder)
@@ -766,10 +769,12 @@ def _run_first_run_wizard(store) -> bool:
         pc_name = ed_pc_name.text().strip() or socket.gethostname().strip() or "POST-01"
         m_ip = ed_master_ip.text().strip()
 
-        if role == "worker" and m_ip and not AdminWindow._sync_valid_host(m_ip):
-            QMessageBox.warning(dlg, "Адрес Мастер-ПК", "Введите IPv4 или имя Мастер-ПК без порта и http://.")
-            ed_master_ip.setFocus()
-            return
+        if role == "worker" and m_ip:
+            from admin_window import AdminWindow
+            if not AdminWindow._sync_valid_host(m_ip):
+                QMessageBox.warning(dlg, "Адрес Мастер-ПК", "Введите IPv4 или имя Мастер-ПК без порта и http://.")
+                ed_master_ip.setFocus()
+                return
         if role == "worker" and not m_ip:
             if QMessageBox.question(
                 dlg,

@@ -1506,6 +1506,8 @@ class Store:
 
     def migrate_audit_hmac(self):
         with db.get_conn() as conn:
+            if conn.execute("SELECT 1 FROM audit WHERE hmac IS NULL OR hmac = '' LIMIT 1").fetchone() is None:
+                return
             total = conn.execute(
                 "SELECT COUNT(*) AS c FROM audit"
             ).fetchone()["c"]

@@ -856,6 +856,15 @@ def _migrate_schema(conn):
         conn.execute("ALTER TABLE audit ADD COLUMN prev_hmac TEXT")
         log.info("Добавлена колонка audit.prev_hmac")
 
+    # Small partial index: verify whether an old unsigned audit row exists
+    # without reading all signed rows and their encrypted pages at every start.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_unsigned ON audit(id) "
+                 "WHERE hmac IS NULL OR hmac = ''")
+    # These cover filter choices and support equality + ORDER BY id for pages.
+    for column in ("point", "operator", "result"):
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_audit_{column} ON audit({column}) "
+                     f"WHERE {column} IS NOT NULL")
+
     # --- Миграция: добавить config_json в label_templates ---
     cols = [r[1] for r in conn.execute(
         "PRAGMA table_info(label_templates)").fetchall()]
@@ -1008,6 +1017,10 @@ def _migrate_schema(conn):
         "CREATE INDEX IF NOT EXISTS idx_scan_events_operator_report "
         "ON scan_events(node_id,scanned_at) WHERE is_copy=0 AND scanner_id IS NOT NULL"
     )
+    # Report dates refer to completion (when known) or scan, not just scanned_at.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_scan_events_report_ts "
+                 "ON scan_events(COALESCE(printed_at, scanned_at)) "
+                 "WHERE print_config IS NOT NULL OR status = 'rejected'")
     snapshot_columns = {r[1] for r in conn.execute("PRAGMA table_info(scanner_shift_snapshots)")}
     for column in ("operator_rows_json", "operator_since", "operator_snapshot_at"):
         if column not in snapshot_columns:
